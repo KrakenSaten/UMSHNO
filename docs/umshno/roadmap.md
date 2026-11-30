@@ -37,7 +37,7 @@ Principles for every milestone:
 - **Acceptance:** no wire, storage, or identifier change (see branding.md); CI green on the
   new repository.
 
-### M1: Trusted baseline (recommended next)
+### M1: Trusted baseline (merged in #1)
 
 - **Objective:** a baseline UMSHNO can build, test, and trust on its own machines and its own
   GitHub account, with known security issues closed.
@@ -47,7 +47,7 @@ Principles for every milestone:
      key file permissions), and S6 (zeroize X25519 secrets and channel keys), each with a
      regression test, and report S1, S2, S4, and S6 upstream. S3 (APPROTECT and ESP32 flash
      encryption) gets a written plan here, covering DFU, recovery, and support access, and
-     lands in M6 with the first UMSHNO release.
+     lands in M7 with the first UMSHNO release.
   2. Make the host workspace build and test on Windows: a Windows arm for
      `umsh-mobile-core/src/app_core/clock.rs` (`QueryPerformanceCounter` or `std::time::Instant`
      with matching semantics), and SQLite bundling for host builds.
@@ -103,7 +103,7 @@ Open after M1, in order. None changes the wire format.
      advisories checked.
    - *Done when:* `cargo tree` shows no source outside crates.io and the mirrors, and
      CI fails on a new Git source.
-2. **S4 residual: first-boot pairing window** (firmware; first change of M2).
+2. **S4 residual: first-boot pairing window** (firmware; first change of M3).
    - *Impact:* a mesh administrator can factory-reset a device, or reboot one with no
      bonds, into the Just Works window that opens at boot when no PIN is set. Whoever is
      in BLE range can then pair, and through the local binding install an identity. The
@@ -130,11 +130,73 @@ Open after M1, in order. None changes the wire format.
    - make `ChannelKey` non-`Copy` and zeroized;
    - fix the flaky upstream test helper (`sent()` racing the chat engine).
 
-### M2: Hardware verification loop
+### M2: Security hardening and upstream synchronization
+
+- **Objective:** current with upstream UMSH, with the findings of the second security review
+  ([assessment](assessment.md#second-review-m2)) closed.
+- **Scope:**
+  1. Merge `upstream/main` into a synchronization branch, keeping every UMSHNO change and
+     the M1 fixes.
+  2. C1: a mesh administrator may enter only a wired DFU mode.
+  3. C2: with a PIN set, refuse a pairing that was not authenticated.
+  4. C3: keep held peers' receive baselines in a bounded counter store.
+  5. P2: never move an administrator's receive baseline back.
+  6. P1: Route Retry holds a confirmed route in doubt rather than replacing it.
+- **Deliverables:** one pull request for the synchronization and one per fix, each fix with
+  a regression test; specification text for each behavior change; this roadmap, the
+  assessment, and the divergence log in `UPSTREAM.md`.
+- **Acceptance:** each fix's regression test fails without the fix; CI green on every pull
+  request; C1 and C2 checked on one nRF52840 and one ESP32 board before the first UMSHNO
+  release.
+- **Dependencies:** M1.
+- **Progress (2026-11-30):** synchronization in #2 (upstream `916db86e5`); C1 in #3, C2 in
+  #4, C3 in #5, P2 in #6, P1 in #7, each stacked on #2.
+
+#### Protocol behavior changes in M2
+
+None changes the wire format. Each changes what a device does in response to a protocol
+message, and each is to be offered upstream.
+
+- **An administrator may request only a wired DFU method** (C1). `CMD_DFU` with Default or
+  BLE over the administrative binding is answered `STATUS_NOT_PERMITTED`
+  (`docs/protocol-legacy/src/app-node-management.md`, DFU Entry).
+  - *Justification:* the bootloaders do not authenticate images, so wireless DFU hands the
+    device to whoever in range uploads first.
+  - *Compatibility:* clients already handle the refusal; upstream devices behave as before.
+    The remote-management screens in the apps still offer the wireless modes.
+  - *Migration:* none; nothing persisted changes.
+- **With a PIN configured, a pairing must be authenticated** (C2). A new bond whose pairing
+  did not reach an authenticated level is refused (`ulcp-ble.md`, Association Models).
+  - *Justification:* the central chooses its own IO capabilities and can force Just Works.
+  - *Compatibility:* a phone that pairs with the PIN is unaffected; existing bonds stay.
+  - *Migration:* none.
+- **A listed administrator is never resynchronized backward** (P2). Counter
+  resynchronization may only move an administrator's receive baseline forward
+  (`app-node-management.md`, Administrator Frame Counters).
+  - *Justification:* a backward resynchronization re-admits every captured request between
+    the two counters.
+  - *Compatibility:* an administrator that lost its counter state is refused by devices it
+    is now behind, until its counter passes the old baseline or it is listed under a new
+    key. Ordinary peers resynchronize as before.
+  - *Migration:* none; the mark is held in RAM and set at every device-domain sync.
+  - *Upstream:* touches UEP-0007's resynchronization and needs a note there.
+- **Route Retry does not replace a confirmed route** (P1). A first copy carrying Route Retry
+  holds a recently confirmed route in doubt instead of replacing it (`repeater-operation.md`,
+  Lost Acknowledgments).
+  - *Justification:* Route Retry and Trace are dynamic and can be forged on a raced copy.
+  - *Compatibility:* a sender whose path really changed is recovered by its next frame or by
+    the destination's own failed send.
+  - *Migration:* none.
+
+C3 changes only how a device keeps its receive baselines (`umsh_hal::CounterStore::retain`);
+no peer can observe it.
+
+### M3: Hardware verification loop
 
 - **Objective:** know that each supported board works, and keep knowing it.
 - **Scope:** a written per-board acceptance checklist (radio TX/RX, battery reading,
-  buttons, LEDs, sleep, GNSS, BLE pairing, persistence across reboot and update); complete it for
+  buttons, LEDs, sleep, GNSS, BLE pairing with and without a PIN, a refused wireless DFU
+  request over the mesh, persistence across reboot and update); complete it for
   the ThinkNode M6 and the boards UMSHNO maintainers own; a small bench rig (two or three
   radios on USB) driven by `umshctl` scripts that run a send/receive/ACK smoke test.
 - **Dependencies:** M1. Hardware access.
@@ -145,7 +207,7 @@ Open after M1, in order. None changes the wire format.
 - **Security and compatibility:** the smoke test also checks that identity and counters
   survive a firmware update.
 
-### M3: Delivery you can trust (P2)
+### M4: Delivery you can trust (P2)
 
 - **Objective:** a sender always knows whether a message arrived, and failures recover.
 - **Scope:** finish manual retry of a failed fragment (attempt/generation design in
@@ -161,31 +223,31 @@ Open after M1, in order. None changes the wire format.
 - **Protocol changes:** none expected. If the retry design needs a wire change, it gets
   its own UEP section first.
 
-### M4: Android on real hardware (P3)
+### M5: Android on real hardware (P3)
 
 - **Objective:** the existing Android app, verified on phones and radios, at feature parity
   with iOS for everyday use.
 - **Scope:** run each ADR's Pixel checklist; run instrumented tests in CI on an emulator; add
   device setup and provisioning and remote node management, reusing `umsh-mobile-core`.
-- **Dependencies:** M2 (bench radios); M6 decides the shipping identity, but this work does
+- **Dependencies:** M3 (bench radios); M7 decides the shipping identity, but this work does
   not wait for it.
 - **Acceptance:** every Android ADR moves from "emulator-verified" to "verified on hardware"; a
   phone can pair, message, join channels, and configure a repeater.
 - **Security:** confirm StrongBox and TEE key wrapping on hardware (ADR android/0002).
 
-### M5: Mesh infrastructure (P4)
+### M6: Mesh infrastructure (P4)
 
 - **Objective:** repeaters and bridges an operator can deploy and watch.
 - **Scope:** qualify the embedded bridge images; document bridge deployment (systemd unit,
   TLS pinning, rate limits); a health view in `umshctl` and the apps built on existing
   statistics; then a Signal Reports UEP for mesh-wide health, proposed upstream.
-- **Dependencies:** M2.
+- **Dependencies:** M3.
 - **Acceptance:** a two-mesh bridge deployment guide that a new operator can follow; health
   readouts for repeaters reachable by node management.
 - **Protocol changes:** Signal Reports is a protocol addition and needs a UEP and upstream
   review before implementation.
 
-### M6: UMSHNO distribution
+### M7: UMSHNO distribution
 
 - **Objective:** UMSHNO releases users can install.
 - **Scope:** decide the reverse-DNS namespace and signing identities; new iOS bundle ID and
@@ -193,7 +255,7 @@ Open after M1, in order. None changes the wire format.
   upstream apps; a release repository and web flasher; ThinkNode M6 in `scripts/release.py` and
   the board site; a vector master of the UMSHNO mark, app icons from it, and a 1-bit splash for
   the communicators.
-- **Dependencies:** M1, M2, and M4 for Android.
+- **Dependencies:** M1, M2, M3, and M5 for Android.
 - **Acceptance:** a tagged firmware release, a TestFlight build, and a Play internal-test build,
   each installable from UMSHNO's own channels.
 - **Compatibility:** new app IDs are new apps. Moving over is by identity export, tested
@@ -206,19 +268,20 @@ These are not scheduled. Each needs a written design and, where it touches the w
 - **Offline delivery.** Store-and-forward on repeaters or designated nodes for absent
   recipients: storage limits, privacy (what a store node learns), spam resistance.
 - **Adaptive routing.** Remaining routing reliability plan items (M3, M6–M10), evaluated
-  in the M3 simulator before any firmware change.
+  in the M4 simulator before any firmware change.
 - **Mapping and sensors.** Build on the existing GNSS, region database, and environmental
   sensor proposals.
 - **Code health.** Split `umsh-ulcp-device/src/session.rs`, `umsh-mobile-core/src/ulcp.rs`, and
   `firmware/nrf52-tracker/src/main.rs` along existing seams, coordinated with upstream so the
   merge cost stays bounded.
 
-## Recommended next milestone (after M1)
+## Recommended next milestone (after M2)
 
-**M2: Hardware verification loop**, starting with the bench rig and the ThinkNode M6
-checklist. The open S4 residual can only be closed with a firmware change to the pairing
-window, and that change must be verified on real radios, which M2 provides. Run
-dependency hardening (follow-up 1) at the same time: it needs no hardware.
+**M3: Hardware verification loop**, starting with the bench rig and the ThinkNode M6
+checklist. C1 and C2 change what firmware does on the air, and the open S4 residual can only
+be closed with a firmware change to the pairing window; all three must be checked on real
+radios, which M3 provides. Run dependency hardening (M1 follow-up 1) at the same time: it
+needs no hardware.
 
 ## Recommended first engineering milestone (M0 assessment)
 

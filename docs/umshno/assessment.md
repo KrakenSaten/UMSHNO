@@ -209,15 +209,46 @@ test that failed before the change.
 |---|---|---|
 | S1 | **Fixed.** A peer's first baseline is written at the next pass; a power-loss replay test covers it. | `crates/umsh-mac/src/rx_windows.rs` |
 | S2 | **Confirmed, deferred.** Reproduced: after 64 other channel frames, a replay of the first is delivered again. The behavior is the specified one (UEP-0007 accepts unsigned replays once the cache forgets; the coordinator deliberately judges unsigned frames by nothing their claimed source holds), so a fix changes receiver processing and needs a UEP-0007 amendment discussed upstream. Candidate: a reject-only check against the claimed source's existing window, never advanced by unsigned frames. Until then, applications must not act on unsigned channel traffic as if it were fresh. | Design |
-| S3 | **Open.** Needs the APPROTECT and flash-encryption plan (DFU, recovery, support) before any image locks debug access. | Roadmap M6 |
+| S3 | **Open.** Needs the APPROTECT and flash-encryption plan (DFU, recovery, support) before any image locks debug access. C1 below closed the remote path to the secrets it exposes; the S4 residual still lets an administrator wipe a device and leave its first-boot window to whoever is in range. | Roadmap M7 |
 | S4 | **Mitigated, with a residual.** A mesh administrator can no longer write the three Bluetooth pairing properties (wipe bonds and PIN, set the PIN, open a window); the device's own screen and wired applications still can, and the spec says so. **Residual:** an administrator may still factory-reset a device, or reboot one with no bonds, and the firmware then opens its first-boot window, which is Just Works when no PIN is set, so whoever is in range can pair. That path erases the device identity rather than replacing it, which is the first-pairing exposure listed under Informational; closing it means requiring a button press or a PIN for the boot window, a firmware change for a hardware-tested milestone. The apps and `umshctl manage ble pair/clear` keep their remote controls, since upstream UMSH devices still accept the writes; against UMSHNO firmware they report "not permitted". | `crates/umsh-ulcp/src/ids.rs`, `docs/protocol-legacy/src/app-node-management.md` |
 | S5 | **Fixed.** New seeds are created 0600 at open; an existing exposed seed is tightened and keeps its identity. | `tools/umshctl/src/mesh.rs` |
 | S6 | **Fixed for X25519.** `x25519-dalek`'s zeroize feature is on. `ChannelKey` is still `Copy` without zeroization: a wider change, left for its own pull request. | `Cargo.toml`, `crates/umsh-crypto` |
 | S7–S9 | **Open.** Low severity; not in M1's scope. | |
 
+### Second review (M2)
+
+An independent review after M1 looked at the paths the first one did not: firmware
+update, BLE pairing, the counter store behind the MAC, counter resynchronization, and route
+learning. It also corrected three statements above: shipped images size the duplicate
+cache, and with it S2's first-copy cache, at 32 entries, not 64
+(`umsh-ulcp-runtime/src/device_node.rs`); there are 25 fuzz targets, all run nightly; and a
+multi-node simulator exists (`umsh_mac::test_support::ModeledNetwork`, which runs the real
+MAC over modeled links) but is used only for scenarios of up to six nodes.
+
+| ID | Severity | Finding | Status | Where |
+|---|---|---|---|---|
+| C1 | High | A mesh administrator could put a device into BLE DFU. No bootloader authenticates its image, so whoever in range uploaded first owned the device and could read the identity DFU leaves in flash: S3, reached remotely. | **Fixed.** An administrator may request only a wired DFU mode. | `crates/umsh-ulcp-device/src/session.rs` |
+| C2 | Medium-High | With a PIN set, a central declaring no IO capabilities still got Just Works, and the bond it got opened ULCP. The PIN and its lockout were bypassed. | **Fixed.** With a PIN set, a pairing below `EncryptedAuthenticated` is refused in both firmware families, at `PairingComplete` and at the protected GATT edge, which also persists bonds and so is judged too; a bond the store already holds keeps working. | `crates/umsh-ulcp-runtime/src/ble_security.rs`, `crates/umsh-journal-store/src/ble.rs`, both firmwares' BLE connection handling |
+| C3 | Medium | The device counter map made room by silently dropping the least recently used RX baseline, which could be a quiet peer the MAC still held. Newcomers proving fresh keys could arrange that, and after a restart the peer's captured frames replayed: S1 at scale. | **Fixed.** The MAC retains every held baseline before writing a new one. | `crates/umsh-mac/src/coordinator.rs`, `crates/umsh-hal` |
+| P1 | Medium | A first copy carrying Route Retry, which anyone can add with a forged trace, replaced even a confirmed route. | **Fixed.** It holds a confirmed route in doubt instead. Residual: whoever outraces the sender again settles the doubt, and a forged trace with inflated signal entries can outscore a route without Route Retry; both need an authenticated route report. | `crates/umsh-mac/src/peers.rs` |
+| P2 | Medium | Counter resynchronization moved a baseline backward when a sender restarted below it, so an administrator that lost its counter state reopened its captured requests to replay. | **Fixed.** A listed administrator's baseline moves forward only. | `crates/umsh-mac/src/coordinator.rs`, `crates/umsh-ulcp-runtime/src/device_node.rs` |
+
+Each fix carries a regression test of the behavior it removes; for C2 the test covers the
+shared policy, and the wiring is in the two firmware images. The protocol behavior each fix
+changes is listed in the roadmap under M2.
+
+**Still open from the second review:** forwarding amplification and the missing
+per-neighbor fairness (S9, with Route Retry copies as fresh dedup keys and no repeater-side
+hop cap); unknown keys costing an X25519 and the global signature budget being exhaustible
+through the bridge or the LAN bearer; the repeater table keyed only by the 3-byte hint;
+stranger windows forgotten after an hour or a reboot; flash wear from counter flushes with
+no time floor; a watchdog fed only by the LED task; no fuzz targets for the journal
+decoders; and remote-management screens that still offer wireless DFU against UMSHNO
+firmware.
+
 ## Technical debt, ranked
 
-1. Security findings S1, S2, S4 (code fixes) and S3 (release hardening).
+1. Security findings S2 (needs a UEP-0007 amendment) and S3 (release hardening).
 2. No hardware-in-the-loop; board and Android verification is manual or missing.
 3. Mesh-level offline delivery is undesigned.
 4. Very large source files in the device session, mobile ULCP, MAC coordinator, and firmware
