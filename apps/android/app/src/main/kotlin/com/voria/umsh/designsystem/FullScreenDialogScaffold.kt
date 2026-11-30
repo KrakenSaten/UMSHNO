@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,20 +58,24 @@ fun FullScreenDialogScaffold(
     onNavigate: () -> Unit,
     action: DialogAction?,
     modifier: Modifier = Modifier,
+    /** Icon actions before the text action (the place picker's My location). */
+    iconActions: @Composable () -> Unit = {},
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val radioControl = LocalTopBarRadioControl.current
     Scaffold(
         modifier = modifier,
         topBar = {
+            ReportPaneTitle(title)
             TopAppBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() }) },
                 navigationIcon = {
                     IconButton(onClick = onNavigate, modifier = Modifier.testTag(Tags.DIALOG_CLOSE)) {
                         Icon(painterResource(navigationIcon), contentDescription = navigationDescription)
                     }
                 },
                 actions = {
+                    iconActions()
                     if (action != null) {
                         if (action.busy) {
                             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {

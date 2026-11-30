@@ -14,7 +14,8 @@ use umsh_communicator::settings::{SAVE_DELAY_MS, STATISTICS_READ_MS};
 use umsh_communicator::task::Command;
 use umsh_communicator::task::{Arrival, AskWay, HeldRoute, Learned, Secrecy};
 use umsh_communicator::{
-    ChannelCrypto, Clock, CommunicatorNode, FlashMap, FlashMapStore, MemoryStore, Quota, Seeds,
+    ChannelCrypto, ChatStore, Clock, CommunicatorNode, FlashMap, FlashMapStore, MemoryStore, Quota,
+    Seeds,
 };
 use umsh_core::options::HopSignal;
 use umsh_core::{
@@ -75,10 +76,19 @@ const LOCAL: PublicKey = PublicKey([0x42; 32]);
 
 /// A node over `sim`, with its settings read, and the clock it reads.
 fn node(sim: &Rc<RefCell<SimulatedDevice>>) -> (CommunicatorNode<Port>, &'static TestClock) {
+    node_with(sim, MemoryStore::new())
+}
+
+/// A node over `sim` keeping its chats in `store`, with its settings read,
+/// and the clock it reads.
+fn node_with<S: ChatStore>(
+    sim: &Rc<RefCell<SimulatedDevice>>,
+    store: S,
+) -> (CommunicatorNode<Port, S>, &'static TestClock) {
     let clock: &'static TestClock = Box::leak(Box::new(TestClock(AtomicU64::new(0))));
     let node = CommunicatorNode::new(
         Port(sim.clone()),
-        MemoryStore::new(),
+        store,
         ChannelCrypto::software(),
         &std::alloc::System,
         clock,
@@ -95,7 +105,7 @@ fn node(sim: &Rc<RefCell<SimulatedDevice>>) -> (CommunicatorNode<Port>, &'static
 
 /// Answers what the chats ask the device node to measure, as the run loop
 /// would: room for a whole text frame.
-fn measure<S: umsh_communicator::ChatStore>(node: &CommunicatorNode<Port, S>) {
+fn measure<S: ChatStore>(node: &CommunicatorNode<Port, S>) {
     for query in node.budget_queries() {
         node.learn_budget(query.conversation(), Some(umsh_text::engine::MAX_FRAME));
     }
@@ -109,18 +119,27 @@ fn identify(sim: &Rc<RefCell<SimulatedDevice>>) {
 /// A node over a device with an identity, whose chats have started, with
 /// what it first said taken.
 fn started(sim: &Rc<RefCell<SimulatedDevice>>) -> (CommunicatorNode<Port>, &'static TestClock) {
+    started_with(sim, MemoryStore::new())
+}
+
+/// A node over a device with an identity, keeping its chats in `store`,
+/// whose chats have started, with what it first said taken.
+fn started_with<S: ChatStore>(
+    sim: &Rc<RefCell<SimulatedDevice>>,
+    store: S,
+) -> (CommunicatorNode<Port, S>, &'static TestClock) {
     identify(sim);
-    let (node, clock) = node(sim);
+    let (node, clock) = node_with(sim, store);
     assert!(node.started());
     events(&node);
     (node, clock)
 }
 
-fn events(node: &CommunicatorNode<Port>) -> Vec<NodeEvent> {
+fn events<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> Vec<NodeEvent> {
     core::iter::from_fn(|| node.next_event()).collect()
 }
 
-fn chats(node: &CommunicatorNode<Port>) -> Chats {
+fn chats<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> Chats {
     let mut chats = Chats::new();
     node.chats(&mut chats);
     chats
@@ -364,7 +383,8 @@ fn brightness_and_the_keyboard_are_device_settings() {
         KeyboardSettings {
             capitalize: true,
             period: true,
-            light: true
+            light: true,
+            repeat: node.keyboard().repeat,
         }
     );
     let before = sim.borrow().saved_snapshot().unwrap().to_vec();
@@ -373,6 +393,7 @@ fn brightness_and_the_keyboard_are_device_settings() {
         capitalize: false,
         period: true,
         light: false,
+        ..node.keyboard()
     };
     node.set_keyboard(keyboard);
     assert_eq!(node.brightness(), 0);
@@ -383,6 +404,45 @@ fn brightness_and_the_keyboard_are_device_settings() {
     assert_eq!(node.keyboard(), keyboard);
     // Saved with the rest, as a switch at the device is.
     assert_ne!(sim.borrow().saved_snapshot().unwrap(), &before[..]);
+}
+
+/// Key repeat reaches the device's session, and is saved with the rest.
+#[cfg(feature = "key-repeat")]
+#[test]
+fn key_repeat_is_a_saved_device_setting() {
+    use umsh_ux_communicator::model::KeyRepeat;
+    let sim = device();
+    let (node, clock) = node(&sim);
+    assert_eq!(
+        node.keyboard().repeat,
+        Some(KeyRepeat {
+            delay: umsh_ulcp::ids::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+            interval: umsh_ulcp::ids::DEFAULT_KEYBOARD_REPEAT_INTERVAL_MS,
+        })
+    );
+    let before = sim.borrow().saved_snapshot().unwrap().to_vec();
+    let repeat = Some(KeyRepeat {
+        delay: 0,
+        interval: 33,
+    });
+    node.set_keyboard(KeyboardSettings {
+        repeat,
+        ..node.keyboard()
+    });
+    clock.set(1_000);
+    node.pump();
+    assert_eq!(node.keyboard().repeat, repeat);
+    assert_ne!(sim.borrow().saved_snapshot().unwrap(), &before[..]);
+}
+
+/// Built for a keyboard whose keys do not repeat, the communicator has no
+/// key repeat to offer.
+#[cfg(not(feature = "key-repeat"))]
+#[test]
+fn without_key_repeat_there_is_none_to_offer() {
+    let sim = device();
+    let (node, _) = node(&sim);
+    assert_eq!(node.keyboard().repeat, None);
 }
 
 #[cfg(feature = "sound")]
@@ -1077,7 +1137,7 @@ fn text(body: &str) -> ComposeIntent<'_> {
 }
 
 /// The chat on Public, once something has been heard on it.
-fn public_chat(node: &CommunicatorNode<Port>) -> u32 {
+fn public_chat<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> u32 {
     chats(node)
         .iter()
         .find(|chat| chat.name == "Public")
@@ -1086,14 +1146,14 @@ fn public_chat(node: &CommunicatorNode<Port>) -> u32 {
 }
 
 /// Each row's message of `chat`, oldest first.
-fn row_ids(node: &CommunicatorNode<Port>, chat: u32) -> Vec<u32> {
+fn row_ids<S: ChatStore>(node: &CommunicatorNode<Port, S>, chat: u32) -> Vec<u32> {
     (0..node.rows(chat))
         .map(|row| node.row_id(chat, row).unwrap())
         .collect()
 }
 
 /// Each row's text of `chat`, oldest first.
-fn row_texts(node: &CommunicatorNode<Port>, chat: u32) -> Vec<String> {
+fn row_texts<S: ChatStore>(node: &CommunicatorNode<Port, S>, chat: u32) -> Vec<String> {
     (0..node.rows(chat))
         .map(|row| String::from(&*node.row_message(chat, row).unwrap().text))
         .collect()
@@ -1336,7 +1396,10 @@ fn reading_a_row_for_its_neighbors_allocates_nothing() {
         _ = node.latest_sent(chat);
     });
     assert_eq!(taken, 0);
-    // The whole message, its reactions with it, does.
+    // The whole message, its reactions with it, is kept from when it was
+    // read above; it is taken again only once something changes.
+    assert_eq!(allocations(|| _ = node.row_message(chat, 0)), 0);
+    node.react(chat, node.row_id(chat, 0).unwrap(), None);
     assert!(allocations(|| _ = node.row_message(chat, 0)) > 0);
 }
 
@@ -1489,6 +1552,17 @@ fn node_on(
     sim: &Rc<RefCell<SimulatedDevice>>,
     flash: &SharedFlash,
 ) -> CommunicatorNode<Port, FlashMapStore<SharedFlash>> {
+    node_and_clock_on(sim, flash).0
+}
+
+/// As [`node_on`], with the clock the node reads.
+fn node_and_clock_on(
+    sim: &Rc<RefCell<SimulatedDevice>>,
+    flash: &SharedFlash,
+) -> (
+    CommunicatorNode<Port, FlashMapStore<SharedFlash>>,
+    &'static TestClock,
+) {
     let clock: &'static TestClock = Box::leak(Box::new(TestClock(AtomicU64::new(0))));
     let buffer = Box::leak(vec![0u8; umsh_communicator::FLASH_BUFFER_LEN].into_boxed_slice());
     let size = flash.0.borrow().bytes().len() as u32;
@@ -1512,7 +1586,7 @@ fn node_on(
     assert!(node.started());
     while node.next_event().is_some() {}
     measure(&node);
-    node
+    (node, clock)
 }
 
 /// A node started again over the same flash has its chats, and carries a
@@ -3380,10 +3454,12 @@ fn known_repeaters_come_most_recent_first_less_those_listed() {
     let (node, clock) = started(&sim);
     let heard = |key: PublicKey, identity: NodeIdentityPayload, at: u64| {
         clock.set(at);
+        let mut buf = [0u8; 128];
+        let len = identity.encode(&mut buf).unwrap();
         node.arrive(Arrival::Identity {
             key,
             identity,
-            payload: Vec::new(),
+            payload: buf[..len].to_vec(),
             update: IdentityUpdate::Replace,
             rx: rx(1),
         });
@@ -3473,4 +3549,1373 @@ fn typed_text_is_read_as_the_repeater_hints_it_fixes() {
     assert!(reads[..reads.len() - 1].iter().all(|read| !read.hex));
     assert!(node.hint_reads("3D9").is_empty());
     assert!(node.hint_reads("zzzz").iter().all(|read| !read.hex));
+}
+
+// ─── The rows kept between builds ───────────────────────────────────
+
+/// A store that counts what is read of it.
+struct Counted {
+    store: MemoryStore,
+    reads: Rc<Cell<usize>>,
+}
+
+impl Counted {
+    fn new() -> (Self, Rc<Cell<usize>>) {
+        let reads = Rc::new(Cell::new(0));
+        let store = Self {
+            store: MemoryStore::new(),
+            reads: reads.clone(),
+        };
+        (store, reads)
+    }
+
+    fn read(&self) -> &MemoryStore {
+        self.reads.set(self.reads.get() + 1);
+        &self.store
+    }
+}
+
+mod counted {
+    use umsh_communicator::{
+        Batch, ChannelChange, ChannelRecord, ChatChange, ChatId, ChatRecord, ChatStore, Committed,
+        MessageId, MessageMeta, MessageRecord, PeerChange, PeerFilter, PeerId, PeerRecord,
+        ReactorRecord, StoreError, Usage, WireAlias,
+    };
+    use umsh_core::{ChannelTag, NodeHint, PublicKey, RepeaterHint};
+    use umsh_text::ConversationKey;
+    use umsh_text::engine::{ArchiveKey, StreamCheckpoint};
+
+    use super::Counted;
+
+    impl ChatStore for Counted {
+        fn commit(&mut self, batch: &Batch<'_>) -> Result<Committed, StoreError> {
+            self.store.commit(batch)
+        }
+        fn messages(
+            &self,
+            chat: ChatId,
+            before: Option<MessageId>,
+        ) -> impl Iterator<Item = Result<MessageRecord, StoreError>> + '_ {
+            self.read().messages(chat, before)
+        }
+        fn message(&self, id: MessageId) -> Result<Option<MessageRecord>, StoreError> {
+            self.read().message(id)
+        }
+        fn message_count(&self, chat: ChatId) -> usize {
+            self.read().message_count(chat)
+        }
+        fn message_id_at(&self, chat: ChatId, index: usize) -> Option<MessageId> {
+            self.read().message_id_at(chat, index)
+        }
+        fn message_meta(&self, id: MessageId) -> Result<Option<MessageMeta>, StoreError> {
+            self.read().message_meta(id)
+        }
+        fn body<'b>(
+            &self,
+            id: MessageId,
+            out: &'b mut [u8],
+        ) -> Result<Option<&'b str>, StoreError> {
+            self.read().body(id, out)
+        }
+        fn reactors(&self, id: MessageId) -> impl Iterator<Item = ReactorRecord> + '_ {
+            self.read().reactors(id)
+        }
+        fn resolve_wire(&self, alias: &WireAlias) -> Option<MessageId> {
+            self.read().resolve_wire(alias)
+        }
+        fn archive<'b>(
+            &self,
+            key: &ArchiveKey,
+            out: &'b mut [u8],
+        ) -> Result<Option<&'b [u8]>, StoreError> {
+            self.read().archive(key, out)
+        }
+        fn checkpoint(&self, conversation: &ConversationKey) -> Option<StreamCheckpoint> {
+            self.read().checkpoint(conversation)
+        }
+        fn recent_checkpoints(&self, limit: usize) -> impl Iterator<Item = StreamCheckpoint> + '_ {
+            self.read().recent_checkpoints(limit)
+        }
+        fn chats(&self) -> impl Iterator<Item = Result<ChatRecord, StoreError>> + '_ {
+            self.read().chats()
+        }
+        fn chat(&self, chat: ChatId) -> Option<ChatRecord> {
+            self.read().chat(chat)
+        }
+        fn chat_count(&self) -> usize {
+            self.read().chat_count()
+        }
+        fn chat_at(&self, index: usize) -> Option<ChatId> {
+            self.read().chat_at(index)
+        }
+        fn unread_chats(&self) -> usize {
+            self.read().unread_chats()
+        }
+        fn chat_for(&self, conversation: &ConversationKey) -> Option<ChatId> {
+            self.read().chat_for(conversation)
+        }
+        fn draft<'b>(
+            &self,
+            chat: ChatId,
+            out: &'b mut [u8],
+        ) -> Result<Option<&'b str>, StoreError> {
+            self.read().draft(chat, out)
+        }
+        fn update_chat(
+            &mut self,
+            chat: ChatId,
+            change: ChatChange<'_>,
+        ) -> Result<ChatId, StoreError> {
+            self.store.update_chat(chat, change)
+        }
+        fn evicted(&self) -> &[ChatId] {
+            self.read().evicted()
+        }
+        fn peer(&self, key: &PublicKey) -> Result<Option<PeerRecord>, StoreError> {
+            self.read().peer(key)
+        }
+        fn peers_with_hint(&self, hint: NodeHint) -> impl Iterator<Item = PublicKey> + '_ {
+            self.read().peers_with_hint(hint)
+        }
+        fn peers_with_repeater_hint(
+            &self,
+            hint: RepeaterHint,
+        ) -> impl Iterator<Item = PublicKey> + '_ {
+            self.read().peers_with_repeater_hint(hint)
+        }
+        fn peers(
+            &self,
+            filter: PeerFilter,
+        ) -> impl Iterator<Item = Result<PeerRecord, StoreError>> + '_ {
+            self.read().peers(filter)
+        }
+        fn update_peer(
+            &mut self,
+            key: &PublicKey,
+            change: PeerChange<'_>,
+        ) -> Result<PeerId, StoreError> {
+            self.store.update_peer(key, change)
+        }
+        fn channels(&self) -> impl Iterator<Item = Result<ChannelRecord, StoreError>> + '_ {
+            self.read().channels()
+        }
+        fn update_channel(
+            &mut self,
+            tag: &ChannelTag,
+            change: ChannelChange<'_>,
+        ) -> Result<(), StoreError> {
+            self.store.update_channel(tag, change)
+        }
+        fn device_lists<'b>(&self, out: &'b mut [u8]) -> Result<Option<&'b [u8]>, StoreError> {
+            self.read().device_lists(out)
+        }
+        fn keep_device_lists(&mut self, record: Option<&[u8]>) -> Result<(), StoreError> {
+            self.store.keep_device_lists(record)
+        }
+        fn recent_picks<'b>(&self, out: &'b mut [u8]) -> Result<Option<&'b [u8]>, StoreError> {
+            self.read().recent_picks(out)
+        }
+        fn keep_recent_picks(&mut self, record: Option<&[u8]>) -> Result<(), StoreError> {
+            self.store.keep_recent_picks(record)
+        }
+        fn forward_secrecy_records<'b>(
+            &self,
+            out: &'b mut [u8],
+        ) -> Result<Option<&'b [u8]>, StoreError> {
+            self.read().forward_secrecy_records(out)
+        }
+        fn keep_forward_secrecy_records(
+            &mut self,
+            record: Option<&[u8]>,
+        ) -> Result<(), StoreError> {
+            self.store.keep_forward_secrecy_records(record)
+        }
+        fn interrupt(&mut self) -> Result<(), StoreError> {
+            self.store.interrupt()
+        }
+        fn usage(&self) -> Usage {
+            self.read().usage()
+        }
+        fn erase(&mut self) -> Result<(), StoreError> {
+            self.store.erase()
+        }
+    }
+}
+
+/// What one build of the history reads of `rows` of `chat`, as
+/// `view::conversation::history` reads it, and what each row shows.
+fn build<S: ChatStore>(
+    node: &CommunicatorNode<Port, S>,
+    chat: u32,
+    rows: std::ops::Range<usize>,
+) -> Vec<(umsh_ux_communicator::model::Message, Option<u32>, bool)> {
+    _ = node.rows(chat);
+    _ = node.latest_sent(chat);
+    let mut shown = Vec::new();
+    for row in rows {
+        _ = node.row_id(chat, row);
+        let Some(message) = node.row_message(chat, row) else {
+            continue;
+        };
+        let before = node.time_before(chat, row);
+        let previous = row.checked_sub(1).and_then(|p| node.neighbor(chat, p));
+        let next = node.neighbor(chat, row + 1);
+        let same = previous.is_some_and(|p| p.sender == message.sender);
+        _ = next;
+        shown.push((message, before, same));
+    }
+    shown
+}
+
+/// How many times the store was read while `read` ran.
+fn store_reads(reads: &Rc<Cell<usize>>, read: impl FnOnce()) -> usize {
+    let before = reads.get();
+    read();
+    reads.get() - before
+}
+
+/// A long channel conversation: `count` messages from three members, by
+/// name, each a second after the last, and every fifth of them mine.
+fn long_public<S: ChatStore>(
+    node: &CommunicatorNode<Port, S>,
+    clock: &TestClock,
+    count: usize,
+) -> u32 {
+    let public = WellKnownChannels::derive().public;
+    let mut members: Vec<(PublicKey, ChatFacade, ConversationKey)> =
+        [(0x37, "Robin"), (0x38, "Ash"), (0x39, "Kit")]
+            .into_iter()
+            .map(|(byte, name)| {
+                let key = PublicKey([byte; 32]);
+                let (facade, conversation) = member_session(key, public, name);
+                (key, facade, conversation)
+            })
+            .collect();
+    let mut chat = None;
+    for at in 0..count {
+        clock.set(1_000 * (at as u64 + 1));
+        if at % 5 == 4 {
+            let chat = *chat.get_or_insert_with(|| public_chat(node));
+            node.send(chat, &format!("mine {at}"), None, false).unwrap();
+            continue;
+        }
+        let (key, facade, conversation) = &mut members[at % 3];
+        let (_, payload) = spoken(facade, *conversation, text(&format!("message {at}")));
+        node.arrive(Arrival::Text(received(&public, *key, &payload)));
+    }
+    events(node);
+    chat.unwrap_or_else(|| public_chat(node))
+}
+
+/// A build of rows read before reads nothing of the store, and turning by
+/// a row reads only the row it brings in.
+#[test]
+fn a_build_read_again_reads_nothing_from_the_store() {
+    let sim = device();
+    let (store, reads) = Counted::new();
+    let (node, clock) = started_with(&sim, store);
+    let chat = long_public(&node, clock, 60);
+    assert_eq!(node.rows(chat), 60);
+
+    let window = 20..50;
+    let first = store_reads(&reads, || _ = build(&node, chat, window.clone()));
+    let mut shown = Vec::new();
+    let again = store_reads(&reads, || shown = build(&node, chat, window.clone()));
+    eprintln!("store reads: first build {first}, again {again}");
+    assert!(first > 0);
+    assert_eq!(again, 0);
+    assert_eq!(shown.len(), 30);
+    assert_eq!(&*shown[0].0.text, "message 20");
+    assert_eq!(shown[1].1, Some(STARTED + 21));
+    assert_eq!(&*shown[4].0.text, "mine 24");
+
+    let turned = store_reads(&reads, || _ = build(&node, chat, 21..51));
+    eprintln!("store reads: turned a row {turned}");
+    assert!(turned > 0 && turned * 10 < first, "{turned} of {first}");
+    assert_eq!(store_reads(&reads, || _ = build(&node, chat, 21..51)), 0);
+}
+
+/// Asking for the ids of rows not built, as the engine does for the heights
+/// it remembers and as it seeks a focus request through every row, keeps
+/// none of them: the rows built stay kept.
+#[test]
+fn ids_asked_for_do_not_push_out_the_rows_built() {
+    let sim = device();
+    let (store, reads) = Counted::new();
+    let (node, clock) = started_with(&sim, store);
+    let chat = long_public(&node, clock, 60);
+    let window = 20..50;
+    _ = build(&node, chat, window.clone());
+
+    // A seek through every row, twice: the second reads only the ids of
+    // rows not built.
+    let seek = |node: &CommunicatorNode<Port, Counted>| {
+        (0..node.rows(chat))
+            .map(|row| node.row_id(chat, row).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let ids = seek(&node);
+    let unbuilt = node.rows(chat) - window.len();
+    assert!(store_reads(&reads, || _ = seek(&node)) <= unbuilt);
+    for row in [0, 19, 20, 49, 50, 59] {
+        assert_eq!(node.row_message(chat, row).unwrap().id, ids[row]);
+    }
+
+    _ = build(&node, chat, window.clone());
+    _ = seek(&node);
+    assert_eq!(
+        store_reads(&reads, || _ = build(&node, chat, window.clone())),
+        0
+    );
+}
+
+/// Every change that can alter what a row shows is shown by the next read
+/// of the rows, read before it.
+#[test]
+fn each_change_shows_at_the_next_read() {
+    let sim = device();
+    let (store, reads) = Counted::new();
+    let (node, clock) = started_with(&sim, store);
+    let public = WellKnownChannels::derive().public;
+    let robin = PublicKey([0x37; 32]);
+    let (mut facade, conversation) = member_session(robin, public, "Robin");
+    let hear = |payload: &[u8]| node.arrive(Arrival::Text(received(&public, robin, payload)));
+    clock.set(1_000);
+    let (asked, payload) = spoken(
+        &mut facade,
+        conversation,
+        text("Anyone near the trailhead?"),
+    );
+    let asked = asked.unwrap();
+    hear(&payload);
+    let chat = public_chat(&node);
+    let all = |node: &CommunicatorNode<Port, Counted>| build(node, chat, 0..node.rows(chat));
+    let row = |row: usize| node.row_message(chat, row).unwrap();
+    // Read once and kept: read again, the store is not.
+    let reread = |node: &CommunicatorNode<Port, Counted>| {
+        all(node);
+        assert_eq!(store_reads(&reads, || _ = all(node)), 0);
+    };
+    reread(&node);
+
+    // A new message.
+    clock.set(2_000);
+    let (_, payload) = spoken(&mut facade, conversation, text("Two of us"));
+    hear(&payload);
+    assert_eq!(
+        row_texts(&node, chat),
+        ["Anyone near the trailhead?", "Two of us"]
+    );
+    assert!(node.neighbor(chat, 1).is_some());
+    reread(&node);
+
+    // A reaction.
+    let (_, payload) = spoken(
+        &mut facade,
+        conversation,
+        ComposeIntent::Reply {
+            body: "+1",
+            regarding: asked,
+            status: true,
+        },
+    );
+    hear(&payload);
+    assert_eq!(row(0).reactions.len(), 1);
+    reread(&node);
+
+    // An edit.
+    let RegardingRef::Handle(handle) = asked else {
+        panic!("asked by handle");
+    };
+    let original = umsh_text::engine::ComposeRef::Handle(handle);
+    let (_, payload) = spoken(
+        &mut facade,
+        conversation,
+        ComposeIntent::Edit {
+            original,
+            body: "Anyone at the trailhead?",
+        },
+    );
+    hear(&payload);
+    assert!(row(0).edited);
+    assert_eq!(&*row(0).text, "Anyone at the trailhead?");
+    reread(&node);
+
+    // A deletion.
+    let (_, payload) = spoken(
+        &mut facade,
+        conversation,
+        ComposeIntent::Delete { original },
+    );
+    hear(&payload);
+    assert!(row(0).deleted);
+    reread(&node);
+
+    // A message arriving in parts.
+    let long = "Trail report: ".to_string() + &"mud past the second bridge, ".repeat(20);
+    let batch = facade
+        .compose(conversation, 2, text(&long), None, 0)
+        .unwrap();
+    let outbound = facade.commit(batch).unwrap();
+    let parts: Vec<Vec<u8>> = outbound
+        .transmissions()
+        .iter()
+        .map(|part| part.payload.to_vec())
+        .collect();
+    assert!(parts.len() > 1);
+    hear(&parts[0]);
+    let last = node.rows(chat) - 1;
+    assert!(node.row_message(chat, last).unwrap().parts.is_some());
+    all(&node);
+    for part in &parts[1..] {
+        hear(part);
+    }
+    let whole = node.row_message(chat, last).unwrap();
+    assert_eq!(whole.parts, None);
+    assert_eq!(&*whole.text, long);
+    reread(&node);
+
+    // The sender given an alias, and their own name again.
+    let message = node.row_id(chat, 1).unwrap();
+    let member = node.member(chat, message).unwrap();
+    let peer = node.save_peer(&member).unwrap().id;
+    all(&node);
+    node.set_peer_alias(peer, Some("Rob"));
+    assert_eq!(row(1).sender.unwrap().name, "Rob");
+    assert_eq!(node.neighbor(chat, 1).unwrap().sender.unwrap().name, "Rob");
+    all(&node);
+    node.set_peer_alias(peer, None);
+    assert_eq!(row(1).sender.unwrap().name, "Robin");
+    reread(&node);
+
+    // Mine, failing, sent again, and failing again.
+    let mine = node.send(chat, "On my way", None, false).unwrap();
+    let at = node.rows(chat) - 1;
+    assert_eq!(node.latest_sent(chat), Some(mine.id));
+    assert_eq!(row(at).delivery, Delivery::Sending);
+    all(&node);
+    let departure = node.depart().unwrap();
+    assert!(node.departed(departure, Sent::Unsendable));
+    assert_eq!(row(at).delivery, Delivery::Undelivered);
+    all(&node);
+    assert!(node.retry(chat, mine.id));
+    assert_eq!(row(at).delivery, Delivery::Sending);
+    all(&node);
+    let departure = node.depart().unwrap();
+    assert!(node.departed(departure, Sent::Unsendable));
+    assert_eq!(row(at).delivery, Delivery::Undelivered);
+    reread(&node);
+
+    // Mine, deleted.
+    node.delete_message(chat, mine.id);
+    assert!(row(at).deleted);
+    reread(&node);
+
+    // Our name changed, as our status messages open with it.
+    node.send(chat, "/me nods", None, false).unwrap();
+    let nods = node.rows(chat) - 1;
+    let before = row(nods).status.unwrap();
+    all(&node);
+    node.set_name("Trail Boss");
+    node.pump();
+    let after = row(nods).status.unwrap();
+    assert_ne!(*before, *after);
+    assert_eq!(&*after, "Trail Boss");
+    reread(&node);
+
+    // The chat renamed: what reads the chat's name reads it again.
+    node.rename_chat(chat, Some("Trailhead"));
+    assert!(store_reads(&reads, || _ = all(&node)) > 0);
+
+    // Another chat opened, and this one again.
+    let avatar = node.avatar();
+    let direct = node
+        .direct_chat(&address_of(&robin), "Robin", &avatar)
+        .unwrap()
+        .id;
+    let theirs = node
+        .send(direct, "Meet at the bridge", None, false)
+        .unwrap();
+    assert_eq!(node.row_id(direct, 0), Some(theirs.id));
+    assert_eq!(
+        &*node.row_message(direct, 0).unwrap().text,
+        "Meet at the bridge"
+    );
+    assert_eq!(row_texts(&node, chat)[1], "Two of us");
+    assert_eq!(node.row_id(direct, 0), Some(theirs.id));
+
+    // Cleared.
+    all(&node);
+    node.clear_chat(chat);
+    assert_eq!(node.rows(chat), 0);
+    assert_eq!(node.row_message(chat, 0), None);
+}
+
+/// A member known only by their hint is shown by their address once their
+/// identity is learned.
+#[test]
+fn a_member_learned_is_shown_at_the_next_read() {
+    let sim = device();
+    let (store, reads) = Counted::new();
+    let (node, clock) = started_with(&sim, store);
+    let crew = ChannelKey([0x5C; 32]);
+    phone_inserts(&sim, prop::DEV_CHANNEL_KEYS, &crew.0);
+    clock.set(1_000);
+    node.pump();
+    let robin = PublicKey([0x37; 32]);
+    let payload = composed(robin, crew, "", "hello");
+    node.arrive(Arrival::Text(channel_frame(&crew, robin, false, &payload)));
+    let Some(NodeEvent::Arrived { chat, .. }) = events(&node)
+        .into_iter()
+        .find(|event| matches!(event, NodeEvent::Arrived { .. }))
+    else {
+        panic!("nothing arrived");
+    };
+    let by_hint = node.row_message(chat, 0).unwrap().sender.unwrap();
+    let neighbor = node.neighbor(chat, 0).unwrap().sender.unwrap();
+    assert_eq!(by_hint, neighbor);
+    assert_eq!(store_reads(&reads, || _ = build(&node, chat, 0..1)), 0);
+
+    clock.set(3_000);
+    node.arrive(Arrival::Identity {
+        key: robin,
+        identity: chatter("Robin"),
+        payload: Vec::new(),
+        update: IdentityUpdate::Replace,
+        rx: rx(2),
+    });
+    let learned = node.row_message(chat, 0).unwrap().sender.unwrap();
+    assert_ne!(learned, by_hint);
+    assert_eq!(node.neighbor(chat, 0).unwrap().sender.unwrap(), learned);
+    let lettering = &address_of(&robin)[..4];
+    assert_eq!(learned.name, format!("Member {lettering}").as_str());
+}
+
+/// A message of mine can be edited for four hours after it was sent,
+/// counted on the uptime clock, and deleted as long as it stands. An edit
+/// replaces its words and starts its delivery over, the edit's word being
+/// the message's; words that change nothing, or none, are no edit.
+#[test]
+fn my_message_is_edited_within_its_window() {
+    use umsh_ux_communicator::model::Revisable;
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let chat = public_chat(&node);
+    let mine = node.send(chat, "ETA 20 min", None, false).unwrap();
+    let delivery = || node.message(chat, mine.id).unwrap().delivery;
+    let departure = node.depart().unwrap();
+    assert!(node.departed(departure, Sent::Unsendable));
+    assert_eq!(delivery(), Delivery::Undelivered);
+    let both = Revisable {
+        edit: true,
+        delete: true,
+    };
+    assert_eq!(node.revisable(chat, mine.id), both);
+
+    assert!(!node.edit_message(chat, mine.id, "ETA 20 min", false));
+    assert!(!node.edit_message(chat, mine.id, "  ", false));
+    assert!(!node.message(chat, mine.id).unwrap().edited);
+    assert!(node.edit_message(chat, mine.id, "ETA 35 min", false));
+    let edited = node.message(chat, mine.id).unwrap();
+    assert!(edited.edited);
+    assert_eq!(&*edited.text, "ETA 35 min");
+    assert_eq!(edited.delivery, Delivery::Sending);
+    let departure = node.depart().unwrap();
+    let edit = umsh_text::codec::parse(departure.payload()).unwrap();
+    assert!(edit.editing.is_some());
+    assert_eq!(edit.body, b"ETA 35 min");
+    assert!(node.departed(departure, Sent::Unsendable));
+    assert_eq!(delivery(), Delivery::Undelivered);
+
+    // Sent again, an edited message goes again as its edit.
+    assert!(node.retry(chat, mine.id));
+    assert_eq!(delivery(), Delivery::Sending);
+    let departure = node.depart().unwrap();
+    let again = umsh_text::codec::parse(departure.payload()).unwrap();
+    assert!(again.editing.is_some());
+    assert_eq!(again.body, b"ETA 35 min");
+    assert!(node.departed(departure, Sent::Unsendable));
+    assert_eq!(delivery(), Delivery::Undelivered);
+    let still = node.message(chat, mine.id).unwrap();
+    assert!(still.edited);
+    assert_eq!(&*still.text, "ETA 35 min");
+
+    clock.set(4 * 60 * 60 * 1000);
+    assert_eq!(node.revisable(chat, mine.id), both);
+    clock.set(4 * 60 * 60 * 1000 + 1);
+    assert_eq!(
+        node.revisable(chat, mine.id),
+        Revisable {
+            edit: false,
+            delete: true,
+        }
+    );
+    assert!(!node.edit_message(chat, mine.id, "ETA an hour", false));
+    assert_eq!(&*node.message(chat, mine.id).unwrap().text, "ETA 35 min");
+
+    node.delete_message(chat, mine.id);
+    assert!(node.message(chat, mine.id).unwrap().deleted);
+    assert_eq!(node.revisable(chat, mine.id), Revisable::default());
+}
+
+/// A message edited before its own frame went: word of that frame is no
+/// word of the message, whose delivery is its edit's.
+#[test]
+fn an_edit_replaces_the_word_on_what_it_edits() {
+    let sim = device();
+    let (node, _) = started(&sim);
+    let chat = public_chat(&node);
+    let mine = node.send(chat, "ETA 20 min", None, false).unwrap();
+    assert!(node.edit_message(chat, mine.id, "ETA 35 min", false));
+    let delivery = || node.message(chat, mine.id).unwrap().delivery;
+
+    let original = node.depart().unwrap();
+    assert_eq!(
+        umsh_text::codec::parse(original.payload()).unwrap().editing,
+        None
+    );
+    assert!(node.departed(original, Sent::Unsendable));
+    assert_eq!(delivery(), Delivery::Sending);
+
+    let edit = node.depart().unwrap();
+    assert!(
+        umsh_text::codec::parse(edit.payload())
+            .unwrap()
+            .editing
+            .is_some()
+    );
+    assert!(node.departed(edit, Sent::Unsendable));
+    assert_eq!(delivery(), Delivery::Undelivered);
+}
+
+// ─── The map's places ───────────────────────────────────────────────
+
+mod places {
+    use super::*;
+    use umsh_communicator::task::NeighborsBody;
+    use umsh_node::location::NodeLocation;
+    use umsh_node::mac_command::{PeerRepeaterEntry, PeerRepeatersResponseBuilder};
+    use umsh_ux_communicator::model::{Filters, PlaceId, PlaceSource, Placed, Recency};
+
+    const ANY: Filters<'static> = Filters {
+        recency: Recency::Any,
+        saved_only: false,
+        name: "",
+    };
+
+    /// A cell of about 40 m at `lat`, `lon`.
+    fn at(lat: f32, lon: f32) -> NodeLocation {
+        NodeLocation::from_lat_lon(lat, lon, 5)
+    }
+
+    /// `key` is heard at `ms` saying it is a chatting node named `name`,
+    /// at `place` when it says.
+    fn hear<S: ChatStore>(
+        node: &CommunicatorNode<Port, S>,
+        clock: &TestClock,
+        key: PublicKey,
+        name: &str,
+        place: Option<NodeLocation>,
+        ms: u64,
+    ) {
+        hear_over(node, clock, key, name, place, ms, 1);
+    }
+
+    /// As [`hear`], `hops` away.
+    fn hear_over<S: ChatStore>(
+        node: &CommunicatorNode<Port, S>,
+        clock: &TestClock,
+        key: PublicKey,
+        name: &str,
+        place: Option<NodeLocation>,
+        ms: u64,
+        hops: u8,
+    ) {
+        hear_signed(node, clock, key, name, place, ms, hops, Some([7; 64]));
+    }
+
+    /// As [`hear_over`], signed with `signature` or, as an answer to an
+    /// identity request in a sealed unicast is, not at all.
+    #[allow(clippy::too_many_arguments)]
+    fn hear_signed<S: ChatStore>(
+        node: &CommunicatorNode<Port, S>,
+        clock: &TestClock,
+        key: PublicKey,
+        name: &str,
+        place: Option<NodeLocation>,
+        ms: u64,
+        hops: u8,
+        signature: Option<[u8; 64]>,
+    ) {
+        let identity = NodeIdentityPayload {
+            role: NodeRole::Chat,
+            capabilities: NodeCapabilities::TEXT_MESSAGES,
+            name: Some(name.into()),
+            location: place,
+            altitude_m: None,
+            timestamp: None,
+            supported_regions: None,
+            nonce: None,
+            signature,
+        };
+        let mut buf = [0u8; 128];
+        let len = identity.encode(&mut buf).unwrap();
+        clock.set(ms);
+        node.arrive(Arrival::Identity {
+            key,
+            identity,
+            payload: buf[..len].to_vec(),
+            update: IdentityUpdate::Replace,
+            rx: rx(hops),
+        });
+    }
+
+    /// An entry of a listing: `hint`, named `name`, heard a minute before
+    /// the read, at `place`.
+    fn entry<'a>(
+        hint: &'a [u8],
+        name: Option<&'a str>,
+        place: Option<NodeLocation>,
+    ) -> PeerRepeaterEntry<'a> {
+        PeerRepeaterEntry {
+            hint,
+            name,
+            last_heard_min: Some(1),
+            location: place,
+            ..PeerRepeaterEntry::default()
+        }
+    }
+
+    /// `repeater`'s listing is read at `ms`, four entries a page.
+    fn listing(
+        node: &CommunicatorNode<Port>,
+        clock: &TestClock,
+        repeater: PublicKey,
+        entries: &[PeerRepeaterEntry<'_>],
+        ms: u64,
+    ) {
+        clock.set(ms);
+        let address = address_of(&repeater);
+        let pages: Vec<&[PeerRepeaterEntry<'_>]> = if entries.is_empty() {
+            vec![&[]]
+        } else {
+            entries.chunks(4).collect()
+        };
+        for (at, page) in pages.iter().enumerate() {
+            node.ask_listing(&address, at > 0, &[], None);
+            let nonce = Cell::new(0);
+            assert!(asks(node, |c| match c {
+                Command::AskNeighbors { nonce: n, .. } => {
+                    nonce.set(*n);
+                    true
+                }
+                _ => false,
+            }));
+            let mut builder = PeerRepeatersResponseBuilder::new(160).nonce(nonce.get());
+            if at + 1 < pages.len() {
+                builder = builder.cursor(&[0, 0, at as u8 + 1]);
+            }
+            for entry in page.iter() {
+                assert!(builder.try_push(entry).unwrap());
+            }
+            node.arrive(Arrival::Neighbors {
+                repeater,
+                body: NeighborsBody::from_slice(&builder.build().unwrap()).unwrap(),
+            });
+        }
+    }
+
+    fn all<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> Vec<Placed> {
+        (0..node.placed_count())
+            .map(|i| node.placed(i).unwrap())
+            .collect()
+    }
+
+    fn names<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> Vec<String> {
+        all(node).iter().map(|p| p.name.to_string()).collect()
+    }
+
+    fn own_key<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> [u8; 32] {
+        umsh_core::base58::decode(node.address().as_bytes()).unwrap()
+    }
+
+    fn reporter(placed: &Placed) -> Option<String> {
+        match &placed.source {
+            PlaceSource::Own => None,
+            PlaceSource::Reported { repeater, .. } => Some(repeater.to_string()),
+        }
+    }
+
+    const R1: PublicKey = PublicKey([0x52; 32]);
+    const R2: PublicKey = PublicKey([0x53; 32]);
+
+    /// A node's own position wins over what any listing says of it, and
+    /// the device is never placed, however a listing names it.
+    #[test]
+    fn a_nodes_own_position_wins_and_the_device_is_never_placed() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let robin = PublicKey([0x37; 32]);
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 1_000);
+        let me = own_key(&node);
+        listing(
+            &node,
+            clock,
+            R1,
+            &[
+                entry(&[0x37, 0x37, 0x37], None, Some(at(45.5, -122.5))),
+                entry(&me[..3], Some("Me"), Some(at(45.6, -122.6))),
+                entry(&me[..2], Some("Me too"), Some(at(45.7, -122.7))),
+            ],
+            2_000,
+        );
+        // The device saying where it is is not a pin either.
+        node.sort_placed(None, &ANY);
+        let placed = all(&node);
+        assert_eq!(placed.len(), 1, "{:?}", names(&node));
+        assert_eq!(
+            placed[0].id,
+            PlaceId::Node(address_of(&robin).as_str().try_into().unwrap())
+        );
+        assert_eq!(placed[0].source, PlaceSource::Own);
+        assert_eq!(placed[0].position, at(45.01, -122.0).center());
+        // Projected from the cell's center in double precision.
+        let ((south, west), (north, east)) = at(45.01, -122.0).bounds();
+        assert_eq!(
+            placed[0].world,
+            umsh_ux_communicator::map::World::from_degrees(
+                (f64::from(south) + f64::from(north)) / 2.0,
+                (f64::from(west) + f64::from(east)) / 2.0,
+            )
+        );
+        assert!(placed[0].cell_m > 0 && !placed[0].coarse());
+        assert_eq!(placed[0].hops, Some(1));
+        assert!(!placed[0].saved);
+    }
+
+    /// Without a position of its own, a node has one pin, from the
+    /// freshest listing that reports it under any of its hints; a hint
+    /// matched to no node is a subject of its own. When the freshest has
+    /// no position, there is no pin, not an older one's.
+    #[test]
+    fn the_freshest_listing_places_a_node_by_its_key_or_its_hint() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let quiet = PublicKey([0x33; 32]);
+        hear(&node, clock, quiet, "Quiet", None, 1_000);
+        let unknown = [0xAB, 0xCD, 0xEF];
+        listing(
+            &node,
+            clock,
+            R1,
+            &[
+                entry(&[0x33, 0x33, 0x33], None, Some(at(45.1, -122.1))),
+                entry(&unknown, Some("Far"), Some(at(45.2, -122.2))),
+            ],
+            10_000,
+        );
+        listing(
+            &node,
+            clock,
+            R2,
+            &[
+                entry(&[0x33, 0x33], None, Some(at(45.3, -122.3))),
+                entry(&unknown, Some("Far"), Some(at(45.4, -122.4))),
+            ],
+            20_000,
+        );
+        node.sort_placed(None, &ANY);
+        let placed = all(&node);
+        assert_eq!(names(&node), ["Far", "Quiet"]);
+        let (far, quiet_pin) = (&placed[0], &placed[1]);
+        assert_eq!(far.id, PlaceId::Hint(unknown, 3));
+        assert_eq!(far.position, at(45.4, -122.4).center());
+        assert_eq!(reporter(far), Some(address_of(&R2)));
+        assert_eq!(
+            quiet_pin.id,
+            PlaceId::Node(address_of(&quiet).as_str().try_into().unwrap())
+        );
+        assert_eq!(quiet_pin.position, at(45.3, -122.3).center());
+        assert_eq!(reporter(quiet_pin), Some(address_of(&R2)));
+
+        // Read again, R2 reports both without positions: neither has a pin,
+        // though R1 still places them.
+        listing(
+            &node,
+            clock,
+            R2,
+            &[
+                entry(&[0x33, 0x33], None, None),
+                entry(&unknown, Some("Far"), None),
+            ],
+            30_000,
+        );
+        node.sort_placed(None, &ANY);
+        assert_eq!(names(&node), Vec::<String>::new());
+
+        // Equally fresh, the first in hint order wins: here the shorter.
+        listing(
+            &node,
+            clock,
+            R1,
+            &[entry(&[0x33, 0x33, 0x33], None, Some(at(45.1, -122.1)))],
+            40_000,
+        );
+        listing(
+            &node,
+            clock,
+            R2,
+            &[entry(&[0x33, 0x33], None, Some(at(45.3, -122.3)))],
+            40_000,
+        );
+        node.sort_placed(None, &ANY);
+        let placed = all(&node);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(reporter(&placed[0]), Some(address_of(&R2)));
+    }
+
+    /// The map shows nodes as recent as asked, saved ones alone when
+    /// asked, and those whose names match.
+    #[test]
+    fn places_are_filtered_by_recency_saved_and_name() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let (robin, _) = saved_robin(&sim, &node, clock);
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 3_000);
+        hear(
+            &node,
+            clock,
+            PublicKey([0x38; 32]),
+            "Wren",
+            Some(at(45.02, -122.0)),
+            3_000,
+        );
+        clock.set(2 * 60 * 60 * 1_000);
+        hear(
+            &node,
+            clock,
+            PublicKey([0x39; 32]),
+            "Lark",
+            Some(at(45.03, -122.0)),
+            2 * 60 * 60 * 1_000,
+        );
+        let sorted = |recency, saved_only, name| {
+            node.sort_placed(
+                Some((45.0, -122.0)),
+                &Filters {
+                    recency,
+                    saved_only,
+                    name,
+                },
+            );
+            names(&node)
+        };
+        assert_eq!(sorted(Recency::Any, false, ""), ["Robin", "Wren", "Lark"]);
+        assert_eq!(sorted(Recency::Hour, false, ""), ["Lark"]);
+        assert_eq!(sorted(Recency::Day, true, ""), ["Robin"]);
+        assert_eq!(sorted(Recency::Any, false, "wr"), ["Wren"]);
+        assert_eq!(all(&node)[0].heard.as_str(), "1h");
+    }
+
+    /// No more than [`MAX_PLACED`] are placed, after the filters, the
+    /// nearest the fix kept; without one, the nearest the node heard most
+    /// recently.
+    #[test]
+    fn the_nearest_are_kept_past_the_cap() {
+        use umsh_ux_communicator::model::MAX_PLACED;
+        let sim = device();
+        let (node, clock) = started(&sim);
+        // 32 heard, northward from the fix, the farthest heard last.
+        for i in 1..=32u8 {
+            let lat = 45.0 + f32::from(i) * 0.01;
+            hear(
+                &node,
+                clock,
+                PublicKey([i; 32]),
+                &format!("N{i:02}"),
+                Some(at(lat, -122.0)),
+                u64::from(i) * 1_000,
+            );
+        }
+        // 32 more, farther still, reported by two repeaters.
+        let hints: Vec<[u8; 3]> = (33..=64u8).map(|i| [0xE0, i, 0]).collect();
+        let names_of: Vec<String> = (33..=64u8).map(|i| format!("H{i:02}")).collect();
+        let reported = |range: core::ops::Range<usize>| -> Vec<PeerRepeaterEntry<'_>> {
+            range
+                .map(|n| {
+                    let lat = 45.0 + (33 + n) as f32 * 0.01 + 0.003;
+                    entry(&hints[n], Some(names_of[n].as_str()), Some(at(lat, -122.0)))
+                })
+                .collect()
+        };
+        listing(&node, clock, R1, &reported(0..16), 100_000);
+        listing(&node, clock, R2, &reported(16..32), 100_000);
+        events(&node);
+
+        node.sort_placed(Some((45.0, -122.0)), &ANY);
+        let near = names(&node);
+        assert_eq!(near.len(), MAX_PLACED);
+        assert_eq!(near.first().map(String::as_str), Some("N01"));
+        assert_eq!(near.last().map(String::as_str), Some("H48"));
+
+        // The filters come first: past the cap no longer, all are placed.
+        node.sort_placed(Some((45.0, -122.0)), &Filters { name: "h", ..ANY });
+        assert_eq!(node.placed_count(), 32);
+
+        // Without a fix, the nearest N32, heard last, are kept, by name.
+        node.sort_placed(None, &ANY);
+        let near = names(&node);
+        assert_eq!(near.len(), MAX_PLACED);
+        let mut by_name = near.clone();
+        by_name.sort();
+        assert_eq!(near, by_name);
+        assert!(near.contains(&"N32".to_string()) && near.contains(&"H33".to_string()));
+        assert!(!near.contains(&"N01".to_string()) && !near.contains(&"H64".to_string()));
+    }
+
+    /// The generation changes when what is placed does, not when the same
+    /// is gathered again a while later.
+    #[test]
+    fn the_generation_changes_only_with_what_is_placed() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        hear(
+            &node,
+            clock,
+            PublicKey([0x37; 32]),
+            "Robin",
+            Some(at(45.01, -122.0)),
+            1_000,
+        );
+        node.sort_placed(None, &ANY);
+        let first = node.placed_generation();
+        assert_eq!(node.placed(0).unwrap().heard.as_str(), "now");
+        clock.set(10 * 60 * 1_000);
+        node.sort_placed(None, &ANY);
+        assert_eq!(node.placed_generation(), first, "only older");
+        assert_eq!(node.placed(0).unwrap().heard.as_str(), "9m");
+        clock.set(15 * 60 * 1_000);
+        assert_eq!(
+            node.placed(0).unwrap().heard.as_str(),
+            "14m",
+            "aged as read"
+        );
+
+        hear(
+            &node,
+            clock,
+            PublicKey([0x38; 32]),
+            "Wren",
+            Some(at(45.02, -122.0)),
+            15 * 60 * 1_000,
+        );
+        node.sort_placed(None, &ANY);
+        let second = node.placed_generation();
+        assert_ne!(second, first);
+        hear(
+            &node,
+            clock,
+            PublicKey([0x38; 32]),
+            "Wren",
+            Some(at(45.05, -122.0)),
+            16 * 60 * 1_000,
+        );
+        node.sort_placed(None, &ANY);
+        assert_ne!(node.placed_generation(), second, "Wren moved");
+    }
+
+    /// A node advertising a new position, a listing that places nodes, and
+    /// a placed peer forgotten each call for the places to be gathered
+    /// again; the same position again does not.
+    #[test]
+    fn what_changes_the_places_says_so() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let changed =
+            |node: &CommunicatorNode<Port>| events(node).contains(&NodeEvent::PlacesChanged);
+        let (robin, peer) = saved_robin(&sim, &node, clock);
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 3_000);
+        assert!(changed(&node));
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 4_000);
+        assert!(!changed(&node), "where it was");
+        hear(&node, clock, robin, "Robin", Some(at(45.02, -122.0)), 5_000);
+        assert!(changed(&node));
+        hear(&node, clock, PublicKey([0x38; 32]), "Wren", None, 5_000);
+        assert!(!changed(&node), "nowhere");
+        hear(
+            &node,
+            clock,
+            PublicKey([0x39; 32]),
+            "Lark",
+            Some(at(45.03, -122.0)),
+            6_000,
+        );
+        assert!(changed(&node), "a heard node too");
+
+        listing(&node, clock, R1, &[entry(&[0xAB, 0xCD], None, None)], 7_000);
+        assert!(!changed(&node), "nothing placed");
+        listing(
+            &node,
+            clock,
+            R1,
+            &[entry(&[0xAB, 0xCD], None, Some(at(45.4, -122.0)))],
+            8_000,
+        );
+        assert!(changed(&node));
+        listing(&node, clock, R1, &[entry(&[0xAB, 0xCD], None, None)], 9_000);
+        assert!(changed(&node), "no longer placed");
+
+        node.forget_peer(peer);
+        let after = events(&node);
+        assert!(after.contains(&NodeEvent::PeerRemoved(peer)));
+        assert!(after.contains(&NodeEvent::PlacesChanged));
+        node.sort_placed(None, &ANY);
+        let robin_pin = all(&node)
+            .into_iter()
+            .find(|p| p.name.as_str() == "Robin")
+            .unwrap();
+        assert!(!robin_pin.saved, "heard still, no longer saved");
+    }
+
+    /// A node heard again where it was shows how it was heard now without
+    /// the places gathered again; heard after a quiet spell, it may now be
+    /// recent enough, and the places say so.
+    #[test]
+    fn a_node_heard_again_shows_it_at_once() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let robin = PublicKey([0x37; 32]);
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 1_000);
+        node.sort_placed(None, &ANY);
+        events(&node);
+        let generation = node.placed_generation();
+        clock.set(10 * 60 * 1_000);
+        assert_eq!(all(&node)[0].heard.as_str(), "9m");
+        hear_over(
+            &node,
+            clock,
+            robin,
+            "Robin",
+            Some(at(45.01, -122.0)),
+            10 * 60 * 1_000,
+            3,
+        );
+        assert!(!events(&node).contains(&NodeEvent::PlacesChanged));
+        let placed = all(&node);
+        assert_eq!(placed[0].heard.as_str(), "now");
+        assert_eq!(placed[0].hops, Some(3));
+        assert_eq!(placed[0].bars, None, "not heard directly");
+        assert_eq!(node.placed_generation(), generation);
+        // Unheard for the narrowest recency, then heard: the map gathers
+        // again, as it may now admit it.
+        let later = 10 * 60 * 1_000 + 60 * 60 * 1_000;
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), later);
+        assert!(events(&node).contains(&NodeEvent::PlacesChanged));
+        // One not placed says nothing, however long it was quiet.
+        hear(&node, clock, PublicKey([0x38; 32]), "Wren", None, later);
+        assert!(!events(&node).contains(&NodeEvent::PlacesChanged));
+    }
+
+    /// A node's answer to an identity request comes unsigned, in a sealed
+    /// unicast: its location places it all the same.
+    #[test]
+    fn an_unsigned_answer_places_the_node() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let robin = PublicKey([0x37; 32]);
+        hear_signed(
+            &node,
+            clock,
+            robin,
+            "Robin",
+            Some(at(45.01, -122.0)),
+            1_000,
+            1,
+            None,
+        );
+        assert!(events(&node).contains(&NodeEvent::PlacesChanged));
+        node.sort_placed(None, &ANY);
+        assert_eq!(names(&node), ["Robin"]);
+        assert_eq!(all(&node)[0].position, at(45.01, -122.0).center());
+    }
+
+    /// Whatever the filters leave, the node heard most recently is where
+    /// an empty map looks.
+    #[test]
+    fn the_latest_place_is_kept_whatever_the_filters() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        hear_over(
+            &node,
+            clock,
+            PublicKey([0x37; 32]),
+            "Robin",
+            Some(at(45.01, -122.0)),
+            1_000,
+            1,
+        );
+        hear_over(
+            &node,
+            clock,
+            PublicKey([0x38; 32]),
+            "Wren",
+            Some(at(46.5, -121.0)),
+            9_000,
+            1,
+        );
+        node.sort_placed(
+            None,
+            &Filters {
+                saved_only: true,
+                ..ANY
+            },
+        );
+        assert_eq!(node.placed_count(), 0);
+        let latest = node.latest_place().expect("heard with a position");
+        assert_eq!(latest.name.as_str(), "Wren");
+        assert_eq!(latest.position, at(46.5, -121.0).center());
+    }
+
+    /// A repeater's saturated last-heard figure is no age to show, and
+    /// older than any recency but "any time".
+    #[test]
+    fn a_saturated_figure_is_long_ago() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let hint = [0xAB, 0xCD, 0xEF];
+        let mut long_ago = entry(&hint, Some("Far"), Some(at(45.2, -122.2)));
+        long_ago.last_heard_min = Some(u16::MAX);
+        listing(&node, clock, R1, &[long_ago], 10_000);
+        node.sort_placed(None, &ANY);
+        let placed = all(&node);
+        assert_eq!(names(&node), ["Far"]);
+        assert!(placed[0].heard.is_empty(), "{}", placed[0].heard);
+        for recency in [Recency::Hour, Recency::Day, Recency::Week] {
+            node.sort_placed(None, &Filters { recency, ..ANY });
+            assert_eq!(node.placed_count(), 0, "{recency:?}");
+        }
+    }
+
+    /// A listing entry under a hint the device has is the device, though
+    /// a peer shares the hint: that peer is never put where the device is.
+    #[test]
+    fn a_hint_the_device_has_never_places_a_peer() {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let me = own_key(&node);
+        let mut twin = [0x99; 32];
+        twin[..2].copy_from_slice(&me[..2]);
+        hear(&node, clock, PublicKey(twin), "Twin", None, 1_000);
+        listing(
+            &node,
+            clock,
+            R1,
+            &[entry(&me[..2], None, Some(at(45.7, -122.7)))],
+            2_000,
+        );
+        node.sort_placed(None, &ANY);
+        assert_eq!(names(&node), Vec::<String>::new());
+    }
+
+    /// A node outside the places is found once, then read from what was
+    /// found until what places nodes changes.
+    #[test]
+    fn a_node_located_outside_the_places_is_gathered_once() {
+        let sim = device();
+        let (store, reads) = Counted::new();
+        let (node, clock) = started_with(&sim, store);
+        let robin = PublicKey([0x37; 32]);
+        let wren = PublicKey([0x38; 32]);
+        hear(&node, clock, robin, "Robin", Some(at(45.01, -122.0)), 1_000);
+        hear(&node, clock, wren, "Wren", None, 1_000);
+        events(&node);
+        // Robin is left out by name; Wren is placed nowhere.
+        node.sort_placed(None, &Filters { name: "zz", ..ANY });
+        assert_eq!(node.placed_count(), 0);
+        let id = |key: &PublicKey| PlaceId::Node(address_of(key).as_str().try_into().unwrap());
+        for key in [robin, wren] {
+            let first = store_reads(&reads, || _ = node.locate(&id(&key)));
+            assert!(first > 0);
+            let again = store_reads(&reads, || _ = node.locate(&id(&key)));
+            assert_eq!(again, 0);
+        }
+        assert!(node.locate(&id(&wren)).is_none());
+        // Wren places itself: once that is taken, it is found.
+        hear(&node, clock, wren, "Wren", Some(at(45.02, -122.0)), 2_000);
+        assert!(events(&node).contains(&NodeEvent::PlacesChanged));
+        let found = node.locate(&id(&wren)).expect("placed now");
+        assert_eq!(found.position, at(45.02, -122.0).center());
+        assert_eq!(found.heard.as_str(), "now");
+    }
+}
+
+/// The payload of each frame `facade` sends of `intent`.
+fn spoken_in_parts(
+    facade: &mut ChatFacade,
+    conversation: ConversationKey,
+    intent: ComposeIntent<'_>,
+) -> Vec<Vec<u8>> {
+    let batch = facade.compose(conversation, 1, intent, None, 0).unwrap();
+    let outbound = facade.commit(batch).unwrap();
+    outbound
+        .transmissions()
+        .iter()
+        .map(|transmission| transmission.payload.to_vec())
+        .collect()
+}
+
+/// Only the first part of a member's long message came before the node
+/// stopped. Started again, it asks the member, by the key it kept, for
+/// every part, and the message fills in where it was.
+#[test]
+fn the_missing_parts_of_a_message_are_asked_for_after_a_restart() {
+    let sim = device();
+    identify(&sim);
+    let flash = SharedFlash::new(64 * 4096);
+    let public = WellKnownChannels::derive().public;
+    let key = PublicKey([0x37; 32]);
+    let (mut robin, conversation) = member_session(key, public, "Robin");
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    let parts = spoken_in_parts(&mut robin, conversation, text(&said));
+    assert!(parts.len() >= 2, "{}", parts.len());
+
+    let first = node_on(&sim, &flash);
+    first.arrive(Arrival::Text(received(&public, key, &parts[0])));
+    let chat = public_chat(&first);
+    let partial = first.row_id(chat, 0).unwrap();
+    assert!(first.row_message(chat, 0).unwrap().parts.is_some());
+    drop(first);
+
+    let (second, clock) = node_and_clock_on(&sim, &flash);
+    assert!(second.repairable(chat, partial));
+    assert!(second.request_repair(chat, partial));
+    assert!(!second.repairable(chat, partial), "asked already");
+    let shown = second.message(chat, partial).unwrap();
+    assert_eq!(
+        shown.parts.map(|parts| parts.lost),
+        Some(0),
+        "awaited again"
+    );
+
+    let mut asked = Vec::new();
+    for second_of in 1..=2 * parts.len() as u64 + 2 {
+        clock.set(second_of * 1_000);
+        second.tick();
+        while let Some(departure) = second.depart() {
+            let request = umsh_text::codec::parse(departure.payload()).unwrap();
+            assert!(request.channel_group_resend);
+            asked.extend(request.sequence.and_then(|sequence| sequence.fragment));
+            second.departed(departure, Sent::Unsendable);
+        }
+    }
+    let asked: Vec<u8> = asked.iter().map(|fragment| fragment.index).collect();
+    assert_eq!(asked, (0..parts.len() as u8).collect::<Vec<_>>());
+
+    for part in &parts {
+        second.arrive(Arrival::Text(received(&public, key, part)));
+    }
+    let whole = second.message(chat, partial).unwrap();
+    assert_eq!(&*whole.text, said.as_str());
+    assert_eq!(whole.parts, None);
+    assert_eq!(second.rows(chat), 1, "{:?}", row_ids(&second, chat));
 }

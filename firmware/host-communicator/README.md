@@ -34,7 +34,7 @@ From the repository root:
 make run-simulator-communicator
 ```
 
-That builds the release binary and runs the instance named `default`, a T-Deck.
+That builds the binary with the `simulator` profile and runs the instance named `default`, a T-Deck.
 The device boots locked, as the boards do: click it to unlock it.
 
 To run two devices on one computer, give each a name:
@@ -47,8 +47,8 @@ make run-simulator-communicator NAME=bob SIMULATOR_ARGS="--board pager"
 The binary takes the same arguments directly:
 
 ```sh
-target/release/host-communicator alice
-target/release/host-communicator bob --board pager --host-local
+target/simulator/host-communicator alice
+target/simulator/host-communicator bob --board pager --host-local
 ```
 
 `host-communicator --help` lists every option.
@@ -195,8 +195,9 @@ board's clock.
 | `alt-down`, `alt-up` | Holds or lets go of Alt |
 | `lock` | The lock button |
 | `dark`, `lit` | The panel goes dark, which locks it a second later, and lights again |
-| `wait SECONDS` | The board's clock moves on, and the demo's with it |
+| `wait SECONDS` | The board's clock moves on, the interface's and the demo's with it |
 | `battery PERCENT [charging]` | A battery reading |
+| `shutting-down` | The card shown as the board turns off as asked |
 | `battery-empty [off]` | The empty battery's blink; `off` is its dark half |
 | `airtime SECONDS` | Airtime spent that returns in that long; 0 for none |
 | `first-run` | Starts first-run setup |
@@ -205,16 +206,25 @@ board's clock.
 | `say TEXT` | The other end of the open chat says TEXT (demo only) |
 | `react EMOJI` | The other end of the open chat reacts to the newest message sent there (demo only) |
 | `sink N` | Moves the open chat to place N of the chat list, counting from 0 (demo only) |
+| `crowd N` | Adds N quiet direct chats, each with a message unread (demo only) |
 | `meet asks\|accepts\|declines\|same\|different\|leaves` | The demo's other party in a contact exchange (demo only) |
 | `shot NAME` | Writes `NAME.png` once everything has settled |
 | `peek MS NAME` | Writes `NAME.png` MS milliseconds into what the last steps started |
 
-The scripts in [`tours/`](tours/) walk through the whole interface on the
-Pager, so run one with `--board pager`. To run them all into `target/tours/`:
+The scripts in [`tours/`](tours/) walk through the whole interface, written
+for the Pager's wheel and keys; those in [`tours/tdeck/`](tours/tdeck/) use the
+T-Deck's touchscreen. Those in [`tours/tiles/`](tours/tiles/) and
+[`tours/tdeck/tiles/`](tours/tdeck/tiles/) run with `--tiles card`. To run them
+all into `target/tours/`, the shared ones on both boards:
 
 ```sh
 make simulator-communicator-tours
 ```
+
+To see what a change does to them, run them into `target/tours-before/` first
+(`TOURS_OUT=target/tours-before`), then again after the change, and compare:
+`make compare-simulator-communicator-tours` lists each shot whose pixels
+changed, with how many.
 
 ## With umshctl and the iOS app
 
@@ -239,6 +249,12 @@ The iOS app reaches the group the same way, through its LAN virtual radio.
   bring-up, every frame it processes, and what the session does.
 - `--bench N` turns the wheel N times over the demo and reports the mean layout
   and paint time of a frame, for timing and for a profiler to watch.
+- `--tiles DIR` reads map tiles from DIR laid out as the board's SD card is,
+  `DIR/tiles/{z}/{x}/{y}.png`, through the loader a board runs: tiles arrive
+  while the map is shown, a few rows at a time between frames.
+  [`card/`](card/) holds a synthetic set for the demo's area, written by
+  `scripts/map_tile_card.py`; it is no map, and leaves levels 14, 16, and 17
+  out so that enlarged tiles and the grid show.
 
 ## Troubleshooting
 

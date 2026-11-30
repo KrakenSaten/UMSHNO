@@ -19,6 +19,7 @@
 	build-tlora-pager flash-tlora-pager \
 	build-xiao-esp32s3 flash-xiao-esp32s3 \
 	build-tdeck flash-tdeck crate-notices crate-notices-check \
+	android-crate-notices android-crate-notices-check \
 	build-tdeck-keyboard flash-tdeck-keyboard backup-tdeck-keyboard test-tdeck-keyboard \
 	esp-toolchain-check espflash-check build-all-firmware \
 	dfu-zip-techo dfu-zip-t1000e dfu-zip-sensecap-solar \
@@ -29,10 +30,11 @@
 	release-artifacts release-stage release-publish release-mirror \
 	ios-mobile-core ios-archive ios-upload \
 	android-mobile-core android-debug android-release android-test \
-	android-install android-avd android-emulator android-connected-test android-notification-ask-test android-bridge android-bridge-config \
-	android-ble-peripheral ble-test-peripheral-check ble-test-vectors \
+	android-install android-avd android-emulator android-connected-test android-notification-ask-test android-shots android-bridge android-bridge-config \
+	android-ble-peripheral android-ble-device ble-test-peripheral-check ble-test-vectors \
 	build-simulator-communicator run-simulator-communicator \
 	run-simulator-communicator-demo simulator-communicator-tours \
+	compare-simulator-communicator-tours \
 	install-umshctl install-umsh-bridge install-dissector install-extcap \
 	install-colorfilters clean-workspaces
 
@@ -442,6 +444,10 @@ flash-heltec-v2: espflash-check build-heltec-v2
 	espflash flash --monitor $(ESPFLASH_PORT_ARG) $(ESPFLASH_PARTITIONS) \
 		$(ESP32_TARGET_DIR)/firmware-heltec-v2
 
+# The communicator's boards check a 32 KiB reserve over each frame, the
+# room main.rs keeps on the main stack for nested calls (see its heap). The
+# check also reports what the device task's construction leaves, the
+# tightest bound.
 build-tlora-pager: esp-toolchain-check
 	$(ESP_ENV) cd firmware-esp32/firmware/tlora-pager && cargo build --release $(ESP32_CARGO_FLAGS)
 	$(ESP_ENV) python3 scripts/check_xtensa_stack.py $(ESP32S3_TARGET_DIR)/firmware-tlora-pager --reserve 32768 --communicator
@@ -473,7 +479,8 @@ flash-xiao-esp32s3: espflash-check build-xiao-esp32s3
 	espflash flash --monitor $(ESPFLASH_PORT_ARG) $(ESPFLASH_PARTITIONS) \
 		$(ESP32S3_TARGET_DIR)/firmware-xiao-esp32s3
 
-# The Pager's shape: the communicator, BLE, Wi-Fi coex, and PSRAM.
+# The Pager's shape: the communicator, BLE, Wi-Fi coex, and PSRAM, and its
+# 32 KiB reserve.
 build-tdeck: esp-toolchain-check
 	$(ESP_ENV) cd firmware-esp32/firmware/tdeck && cargo build --release $(ESP32_CARGO_FLAGS)
 	$(ESP_ENV) python3 scripts/check_xtensa_stack.py $(ESP32S3_TARGET_DIR)/firmware-tdeck --reserve 32768 --communicator
@@ -524,6 +531,15 @@ crate-notices: esp-toolchain-check
 
 crate-notices-check: esp-toolchain-check
 	$(ESP_ENV) python3 scripts/crate_notices.py --check
+
+# The crates About UMSH › Open-source licenses lists: what `umsh-mobile-core`
+# links on Android, committed as an asset so the Gradle build runs no Python,
+# and regenerated when the core's dependencies change.
+android-crate-notices:
+	python3 scripts/crate_notices.py --android
+
+android-crate-notices-check:
+	python3 scripts/crate_notices.py --android --check
 
 # The single-file image the web flasher writes at offset 0: second-stage
 # bootloader, partition table, and application merged together.
@@ -763,8 +779,9 @@ android-release:
 android-test:
 	$(GRADLE) testDebugUnitTest :lint-rules:test
 
-# The emulators: umsh-api31 (Android 12's small default screen) and
-# umsh-api36 (a Pixel 7), drawn by the Mac's GPU and taking its keyboard.
+# The emulators: umsh-api31 (Android 12's small default screen), umsh-api36
+# (a Pixel 7) and umsh-tablet (a Pixel Tablet), drawn by the Mac's GPU and
+# taking its keyboard.
 # `android-avd` makes any that are missing and sets each up;
 # `android-emulator` starts one with a window (ANDROID_AVD, umsh-api36 by
 # default) and keeps its screen on.
@@ -804,6 +821,32 @@ android-notification-ask-test:
 	done
 	$(GRADLE) :app:connectedDebugAndroidTest \
 		-Pandroid.testInstrumentationRunnerArguments.class=com.voria.umsh.features.NotificationAskTest
+
+# Screenshots (and, with A11Y=1, accessibility check results beside them)
+# from the Shots classes in CLASS (comma-separated, simple names), on one
+# emulator (ANDROID_SERIAL), through scripts/android/bounded-run.sh: a hard
+# alarm (SHOTS_TIMEOUT seconds), logcat kept, every display setting put back
+# after. SHOTS names the appearance the device is set to; LOCALE (API 33+),
+# FONTSCALE, WINDOW (phone, tablet, medium, fold, landscape; without it, the
+# device's own) and A11Y go to the tests' ShotRule; DENSITY is the Display
+# size. The files land in SHOTS_OUT; the target fails when any test does.
+#   make android-shots CLASS=ChannelsShots
+#   make android-shots CLASS=ChannelsShots,PeersShots LOCALE=ar-XB A11Y=1
+SHOTS ?= light
+SHOTS_TIMEOUT ?= 1800
+SHOTS_OUT ?= build/android-shots
+SHOTS_ARGS = -e shots $(SHOTS) \
+	$(if $(LOCALE),-e locale $(LOCALE)) \
+	$(if $(FONTSCALE),-e fontScale $(FONTSCALE)) \
+	$(if $(WINDOW),-e window $(WINDOW)) \
+	$(if $(A11Y),-e a11y $(A11Y))
+
+android-shots:
+	@test -n "$(CLASS)" || { echo "android-shots: name the classes, CLASS=ChannelsShots,..."; exit 2; }
+	$(GRADLE) :app:assembleDebug :app:assembleDebugAndroidTest
+	$(ADB) $(if $(ANDROID_SERIAL),-s $(ANDROID_SERIAL)) install -r -t apps/android/app/build/outputs/apk/debug/app-debug.apk
+	$(ADB) $(if $(ANDROID_SERIAL),-s $(ANDROID_SERIAL)) install -r -t apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+	SHOTS_OUT=$(SHOTS_OUT) DENSITY=$(DENSITY) scripts/android/bounded-run.sh $(SHOTS_TIMEOUT) shots-$(SHOTS) $(CLASS) $(SHOTS_ARGS)
 
 # A two-node mesh on this machine for the emulator, with no radio: a
 # `umsh-bridge` serving two host interfaces on the loopback. The debug app's
@@ -845,6 +888,10 @@ android-bridge-config:
 		'name = "peer"' \
 		'listen = "127.0.0.1:21839"' \
 		'max_frames_per_minute = 600' \
+		'[[server.hosts]]' \
+		'name = "device"' \
+		'listen = "127.0.0.1:21840"' \
+		'max_frames_per_minute = 600' \
 		> $(ANDROID_BRIDGE_DIR)/config.toml
 	@if [ -n "$(ANDROID_BRIDGE_LAN)" ]; then \
 		printf '%s\n' '[server.lan]' >> $(ANDROID_BRIDGE_DIR)/config.toml; \
@@ -871,6 +918,25 @@ android-ble-peripheral: android-bridge-config
 	@cd $(ANDROID_BRIDGE_DIR) && { cargo run -q -p umsh-bridge -- run -c config.toml & \
 		bridge=$$!; trap 'kill $$bridge 2>/dev/null' EXIT INT TERM; \
 		cd $(CURDIR) && $(BLE_PERIPHERAL) --state build/ble-test-peripheral $(BLE_PERIPHERAL_ARGS); }
+
+# A second device for administrative sessions beside the companion: another
+# Bumble peripheral on the same netsim, with its own IRK and bonds in
+# build/ble-test-device, carrying its frames to the bridge's "device" host
+# interface. It starts no bridge: run it beside `make android-ble-peripheral`,
+# which does. It opens in its pairing window; commands on stdin as above, and
+# on 127.0.0.1:21841, where the gated `-e ble admin` instrumented test sends
+# them (the emulator's 10.0.2.2). The host interface comes up with no device
+# identity, which firmware never does (it makes one at first boot), so one is
+# made first: a device that reports no `PROP_DEV_KEY` is never offered to Peers.
+BLE_DEVICE_ARGS ?=
+
+android-ble-device:
+	@command -v uv >/dev/null 2>&1 || \
+		{ echo "uv not found. Install it from https://docs.astral.sh/uv/"; exit 1; }
+	cargo run -q -p umshctl -- --tcp 127.0.0.1:21840 identity generate
+	$(BLE_PERIPHERAL) --state build/ble-test-device --transport android-netsim:name=umsh-device \
+		--bridge 127.0.0.1:21840 --control 127.0.0.1:21841 --name "Heltec 9C1E" --model-id 7 \
+		--pairing-window $(BLE_DEVICE_ARGS)
 
 # The peripheral's codecs against the committed vectors, and its lint.
 ble-test-peripheral-check:
@@ -903,33 +969,63 @@ install-umsh-bridge:
 # A communicator on the host (firmware/host-communicator): the T-Deck's or
 # the T-LoRa Pager's interface in a window, over the Pager's own session and
 # device node, with the UMSH-over-IP-Multicast group as its radio. Needs SDL2
-# (`brew install sdl2`). Built for release: unoptimized, layout and painting
-# lag the input. See firmware/host-communicator/README.md.
+# (`brew install sdl2`). Built with the `simulator` profile: optimized enough
+# that layout and painting keep up with the input, and quick to rebuild. See
+# firmware/host-communicator/README.md.
 #
 # NAME picks the instance (each is its own device, kept under
 # ~/.config/umsh-host-communicator/NAME); SIMULATOR_ARGS passes anything else:
 #   make run-simulator-communicator NAME=alice
 #   make run-simulator-communicator NAME=bob SIMULATOR_ARGS="--board pager"
 #   make run-simulator-communicator-demo
-#   make simulator-communicator-tours    # the Pager's walkthroughs
+#   make simulator-communicator-tours    # the walkthroughs, on both boards
+#
+# The tours in tours/ run on both boards, those in tours/tdeck/ on the T-Deck
+# alone, and those in tours/long/ on both boards with the public channel's
+# long history, each into $(TOURS_OUT)/BOARD/TOUR/. Those in tours/tiles/ (both
+# boards) and tours/tdeck/tiles/ (the T-Deck) read map tiles from the synthetic
+# card in $(TOURS_CARD), which scripts/map_tile_card.py writes. To see what a change did to
+# them, keep a run from before it and compare (changed pixels per shot):
+#   make simulator-communicator-tours TOURS_OUT=target/tours-before
+#   make simulator-communicator-tours compare-simulator-communicator-tours
+#
+# SIMULATOR_FEATURES builds it with features of its own.
 
+SIMULATOR_FEATURES ?=
+SIMULATOR_CARGO_FEATURES := $(if $(SIMULATOR_FEATURES),--features $(SIMULATOR_FEATURES))
 TOURS_OUT ?= target/tours
+TOURS_BASELINE ?= target/tours-before
+TOURS_DIR := firmware/host-communicator/tours
+TOURS_CARD := firmware/host-communicator/card
 
 build-simulator-communicator:
-	cargo build --release -p firmware-host-communicator
+	cargo build --profile simulator -p firmware-host-communicator $(SIMULATOR_CARGO_FEATURES)
 
 run-simulator-communicator:
-	cargo run --release -p firmware-host-communicator -- $(NAME) $(SIMULATOR_ARGS)
+	cargo run --profile simulator -p firmware-host-communicator $(SIMULATOR_CARGO_FEATURES) -- $(NAME) $(SIMULATOR_ARGS)
 
 run-simulator-communicator-demo:
-	cargo run --release -p firmware-host-communicator -- --demo $(SIMULATOR_ARGS)
+	cargo run --profile simulator -p firmware-host-communicator $(SIMULATOR_CARGO_FEATURES) -- --demo $(SIMULATOR_ARGS)
 
 simulator-communicator-tours: build-simulator-communicator
-	@for tour in firmware/host-communicator/tours/*.txt; do \
-		name=$$(basename $$tour .txt); \
-		echo "tour $$name"; \
-		target/release/host-communicator --demo --board pager $(SIMULATOR_ARGS) --script $$tour --out $(TOURS_OUT)/$$name || exit 1; \
+	@for board in pager tdeck; do \
+		tours="$(TOURS_DIR)/*.txt $(TOURS_DIR)/tiles/*.txt"; \
+		if [ $$board = tdeck ]; then tours="$$tours $(TOURS_DIR)/tdeck/*.txt $(TOURS_DIR)/tdeck/tiles/*.txt"; fi; \
+		tours="$$tours $(TOURS_DIR)/long/*.txt"; \
+		for tour in $$tours; do \
+			name=$$(basename $$tour .txt); \
+			extra=""; \
+			case $$tour in \
+				*/long/*) extra=--long-history;; \
+				*/tiles/*) extra="--tiles $(TOURS_CARD)";; \
+			esac; \
+			echo "tour $$board $$name"; \
+			target/simulator/host-communicator --demo $$extra --board $$board $(SIMULATOR_ARGS) --script $$tour --out $(TOURS_OUT)/$$board/$$name > /dev/null || exit 1; \
+		done; \
 	done
+
+compare-simulator-communicator-tours:
+	python3 scripts/compare_tours.py $(TOURS_BASELINE) $(TOURS_OUT)
 
 # ─── Wireshark ───────────────────────────────────────────────────────────────
 #

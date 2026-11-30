@@ -27,11 +27,13 @@ class AndroidTimeFormatting(
 
     // Built on first use: an age needs only the relative formatter.
     private val timeOfDay by lazy { formatter(time) }
+    private val timeOfDaySeconds by lazy { formatter("${time}s") }
     private val weekday by lazy { formatter("EEE") }
     private val monthDay by lazy { formatter("MMMd") }
     private val monthDayYear by lazy { formatter("yMMMd") }
     private val monthDayTime by lazy { formatter("MMMd$time") }
     private val monthDayYearTime by lazy { formatter("yMMMd$time") }
+    private val monthDayYearTimeSeconds by lazy { formatter("yMMMd${time}s") }
     private val relative by lazy { relativeFormatter(RelativeDateTimeFormatter.Style.SHORT) }
     private val relativeSpoken by lazy { relativeFormatter(RelativeDateTimeFormatter.Style.LONG) }
 
@@ -50,11 +52,13 @@ class AndroidTimeFormatting(
     private fun SimpleDateFormat.of(at: Instant): String = format(Date.from(at))
 
     override fun timeOfDay(at: Instant) = timeOfDay.of(at)
+    override fun timeOfDaySeconds(at: Instant) = timeOfDaySeconds.of(at)
     override fun weekday(at: Instant) = weekday.of(at)
     override fun monthDay(at: Instant) = monthDay.of(at)
     override fun monthDayYear(at: Instant) = monthDayYear.of(at)
     override fun monthDayTime(at: Instant) = monthDayTime.of(at)
     override fun monthDayYearTime(at: Instant) = monthDayYearTime.of(at)
+    override fun monthDayYearTimeSeconds(at: Instant) = monthDayYearTimeSeconds.of(at)
 
     override fun ago(count: Long, unit: AgeUnit): String = relative.of(count, unit)
 

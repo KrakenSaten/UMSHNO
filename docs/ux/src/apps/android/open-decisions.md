@@ -658,8 +658,8 @@ in a toolbar menu.
 phones, which never covers the navigation bar, and a side sheet in the list
 pane's place on expanded widths. The filters are three chips over the map, as
 on Peers: Show, Heard, and Capabilities. A chip that differs from the default
-is filled, so the header no longer needs to name the filters, though it still
-does for TalkBack.
+is filled, and the sheet's header also names the filters in text, as boards 3
+and 6 draw it.
 
 ### No node card on the map
 
@@ -757,18 +757,21 @@ also holds **Hide contents on the lock screen** (batch 2) and a link to all of
 UMSH's notification settings. With notifications off for the app, a card at
 the top says so, with **Turn on**.
 
-### Diagnostics and About are new
+### Diagnostics follows iOS, and About is new
 
 The iOS spec asks for diagnostics with a redaction preview and an About page.
-iOS has neither.
+iOS has since built Diagnostics over the system log; neither app had About.
 
-**Recommendation:**
-- **Diagnostics:** versions; the radio's capabilities, by name; a radio log;
-  and **Share diagnostics…**. Its preview leaves out addresses, locations, and
-  message text until each is turned on, and never includes keys.
-- **About UMSH:** the version, umsh.dev, and the open-source licenses.
-
-iOS adds both. The radio log and the shared file need the core change below.
+**Recommendation** (Diagnostics revised 2026-11-25):
+- **Diagnostics:** what iOS built: versions, with the radio's capabilities as a
+  count; this app's log, newest first, with **All** and **Errors**; and **Share
+  diagnostics**, which hands one text file to the Sharesheet. There is no share
+  preview: the app keeps no log of its own (see
+  [A diagnostics log](#a-diagnostics-log)), and a release build never writes
+  addresses, locations, or message text, so nothing is left to redact.
+  Settings board 7 is redrawn and the share preview's board is dropped.
+- **About UMSH:** the version, umsh.dev, and the open-source licenses,
+  including the region data's sources.
 
 ### iOS copy shortened
 
@@ -783,12 +786,91 @@ iOS adds both. The radio log and the shared file need the core change below.
 Dialogs and errors keep iOS's words. The one exception is the Reach warning,
 titled "More than 10 hops?" instead of "Warning".
 
+## Large screens
+
+Batch 6a. The phone boards stay the specification for each screen's content;
+these questions are about where a screen sits on a wide window.
+
+### Short dialogs in a surface, flows beside the rail
+
+At tablet width a full-screen dialog covers the rail and the context behind
+it, and a short form stretched across 1,280 dp reads poorly.
+
+**Recommendation:** from 840 dp wide and 480 dp tall, the short forms open in
+a dialog surface at most 640 dp wide, over a scrim on the content area only:
+Join channel, New channel, a device's Wi-Fi network, Regions for this place,
+and Choose a radio. Flows and long-running work (Device setup, DFU, and
+Manual path with the pages it pushes) draw beside the rail in a 600 dp column
+instead, since several pages and a long wait fit a page better than a box.
+The place picker and the QR scanner take the whole content area beside the
+rail. Tapping the scrim does nothing, so a form with edits or a running DFU
+never closes by accident; Back and Esc go through the same guards as on a
+phone.
+
+### App-level pages beside the rail
+
+The product structure shows the rail at every width from 600 dp, but Radio
+Detail, linked peer pages and what they push, and the full-screen dialogs
+were built over the whole window.
+
+**Recommendation:** from 600 dp they draw in the content area beside the
+rail, in a 600 dp column with the top bar across the content area. The
+destination that was showing stays selected in the rail. Selecting a rail
+destination closes them first, through their guards, then shows that
+destination as it was left.
+
+### One radio control beside the rail
+
+**Recommendation:** wherever the rail shows, the rail header's radio control
+is the only one: no dialog, surface, or app-level page beside it carries its
+own. Tapping it while a dialog is open opens Radio Detail above the dialog,
+and Back returns to the dialog with its text. This keeps "the radio control
+never moves" on rail layouts.
+
+### The problem banner under a dialog
+
+**Recommendation:** while the dialog surface is open, the banner stays in its
+slot at the top of the content area, under the scrim, and is not read by
+TalkBack. The rail header's control shows the radio's state and stays live,
+so the state is never hidden.
+
+### A phone in landscape keeps one pane
+
+A phone in landscape is wider than 840 dp but about 411 dp tall, too short for
+two panes or a dialog surface.
+
+**Recommendation:** two panes and the dialog surface also need a window at
+least 480 dp tall. A landscape phone gets the rail and one pane, and its
+full-screen dialogs fill the content area beside the rail. The map's side
+sheet keeps the width rule alone: beside the map it reads better than a
+bottom sheet in 411 dp of height.
+
+### The hinge sets the split
+
+**Recommendation:** on an unfolded foldable, flat or half open like a book,
+the split between the panes sits on the hinge and there is no drag handle.
+Half open like a book, a short form opens in the content area as it does at
+medium width, not in the dialog surface, which would cross the hinge.
+Tabletop posture and a map that avoids the hinge wait for real devices.
+
+### Management pages in a detail pane
+
+**Recommendation:** Manage device and its pages draw the detail pane's card,
+like every other page beside a list. On the app stack, beside the rail, they
+draw without one.
+
 ## Protocol and core changes
 
-Batch 4 adds no protocol or core changes. Batch 5 adds no protocol changes,
-and one core change:
+Batch 4 and batch 6a add no protocol or core changes. Batch 5 adds no
+protocol changes, and proposed one core change, since superseded:
 
 ### A diagnostics log
+
+**Superseded (2026-11-20).** The logging decision replaced this: the core
+logs through the platform's system log, with identifying values as private
+fields, and keeps no log of its own, in memory or on file. Each app's
+Diagnostics page reads the system log itself. What follows is the proposal as
+it stood.
 
 Diagnostics needs a bounded log of radio and session events and a way to export
 it with chosen kinds of detail left out. Neither app keeps one today.
@@ -846,14 +928,15 @@ counts these bytes like any other.
 
 ## Reconciling the shared chapters
 
-The shared chapters still describe three destinations, with a map inside
+Some shared chapters still describe three destinations, with a map inside
 **Network**, and a PFS ring on peer avatars. Both apps have four destinations,
-and PFS shows as a bubble color. These edits bring the chapters in line; they
-are not made yet.
+and PFS shows as a bubble color. These edits bring the chapters in line.
+Items 1–4 are made (Android Phase 4) and item 5 with batch 6; 6–11 are not made
+yet.
 
-1. **`mobile-guidelines.md`, "Stable information architecture":** replace "The
-   compact mobile interface has three top-level destinations:" and its table
-   with:
+1. **Done. `mobile-guidelines.md`, "Stable information architecture":**
+   replace "The compact mobile interface has three top-level destinations:" and
+   its table with:
 
    > The compact mobile interface has four top-level destinations, in this
    > order:
@@ -865,8 +948,8 @@ are not made yet.
    > | **Map** | Nodes with usable location, with their reported precision and age | Nodes without a location |
    > | **Settings** | User identity and its channels, radios, regions and radio presets, notifications, storage, diagnostics | Frequently used send or discovery actions |
 
-2. **Same section:** replace "Network is broader than Contacts." with "Peers
-   is broader than Contacts.", and replace the paragraph beginning "Map is a
+2. **Done. Same section:** replace "Network is broader than Contacts." with
+   "Peers is broader than Contacts.", and replace the paragraph beginning "Map is a
    presentation of Network" with:
 
    > Map shows the same nodes as Peers, placed where they report themselves.
@@ -874,13 +957,13 @@ are not made yet.
    > discovery. A map must show the precision and age of reported positions
    > and must not turn a coarse location cell into a misleading exact pin.
 
-3. **`mobile-guidelines.md`, "Reveal trust at the decision point":** "across
-   Conversations, Network, maps, details, and notifications" becomes "across
-   Conversations, Peers, Map, details, and notifications".
-4. **`mobile-guidelines.md`, "Global actions":** "reachable from both
+3. **Done. `mobile-guidelines.md`, "Reveal trust at the decision point":**
+   "across Conversations, Network, maps, details, and notifications" becomes
+   "across Conversations, Peers, Map, details, and notifications".
+4. **Done. `mobile-guidelines.md`, "Global actions":** "reachable from both
    Conversations and Network" becomes "reachable from both Conversations and
    Peers".
-5. **`mobile-guidelines.md`, "Radio status always includes power state":**
+5. **Done. `mobile-guidelines.md`, "Radio status always includes power state":**
    after "immediately below the top toolbar and above the screen title or
    content", add:
 

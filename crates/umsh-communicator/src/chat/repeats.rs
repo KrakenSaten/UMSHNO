@@ -44,7 +44,7 @@ impl<S: ChatStore> Chats<S> {
         now_ms: u64,
         events: &mut dyn FnMut(NodeEvent),
     ) {
-        let Some(&id) = self.handles.get(&repeats.handle) else {
+        let Some(id) = self.kept(repeats.handle) else {
             return;
         };
         let Some(heard) = self.heard_entry(id, now_ms) else {
@@ -56,6 +56,7 @@ impl<S: ChatStore> Chats<S> {
         heard.progress_ms = now_ms;
         heard.confirming = false;
         let chat = heard.chat;
+        self.store.changed();
         events(NodeEvent::MessageChanged {
             chat,
             message: id.0,
@@ -65,9 +66,10 @@ impl<S: ChatStore> Chats<S> {
     /// Takes in what became of one of a message's fragments. Sending one,
     /// again or for the first time, starts its wait over.
     pub(super) fn heard_delivery(&mut self, delivery: &Delivery, now_ms: u64) {
-        let Some(&id) = self.handles.get(&delivery.handle) else {
+        let Some(id) = self.kept(delivery.handle) else {
             return;
         };
+        self.store.changed();
         match delivery.state {
             DeliveryState::Sent => {
                 if let Some(heard) = self.heard_entry(id, now_ms) {
@@ -94,6 +96,7 @@ impl<S: ChatStore> Chats<S> {
                 && now_ms.saturating_sub(heard.progress_ms) >= SETTLE_MS
             {
                 heard.confirming = true;
+                self.store.changed();
                 events(NodeEvent::MessageChanged {
                     chat: heard.chat,
                     message: id.0,
@@ -145,6 +148,7 @@ impl<S: ChatStore> Chats<S> {
     /// and not kept yet.
     fn heard_entry(&mut self, id: MessageId, now_ms: u64) -> Option<&mut Heard> {
         if !self.heard.contains_key(&id) {
+            self.store.changed();
             let record = self.store.message(id).ok()??;
             let direct = matches!(
                 self.conversation(record.chat.0)?,

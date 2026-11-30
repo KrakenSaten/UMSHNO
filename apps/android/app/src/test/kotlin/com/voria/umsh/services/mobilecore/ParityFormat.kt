@@ -6,6 +6,7 @@ import com.voria.umsh.models.ChannelKind
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.ConversationPreview
 import com.voria.umsh.models.DeliveryState
+import com.voria.umsh.models.MapNode
 import com.voria.umsh.models.MessageRef
 import com.voria.umsh.models.Octets
 import com.voria.umsh.models.PeerRole
@@ -119,6 +120,25 @@ object ParityFormat {
         "reported_at" to value.reportedAtMs.toString(),
         "peer" to opt(value.peerAddress?.takeIf { address -> state.peers.any { it.address == address } }, ::str),
     )
+
+    // endregion
+
+    // region Map
+
+    /** A pin as the map draws it ([MapNode]), as iOS's `ReadMappingParityTests` renders its own `MapNode`. */
+    fun mapLine(node: MapNode) =
+        "map kind=${if (node.reportedBy == null) "own" else "reported"}" +
+            " address=${opt(node.peer?.address, ::str)}" +
+            " hint=${bytes(node.hint.octets)}" +
+            " hint_text=${str(node.hint.text)}" +
+            " reporter=${opt(node.reportedBy?.address, ::str)}" +
+            " relayed_name=${opt(node.relayedName, ::str)}" +
+            " latitude=${float(node.latitude)} longitude=${float(node.longitude)}" +
+            " cell=${opt(node.cellMeters, ::float)}" +
+            " reported_at=${opt(node.reportedAtMs) { it.toString() }}" +
+            " last_heard=${opt(node.lastHeardAtMs) { it.toString() }}" +
+            " heard_as_of=${opt(node.heardAsOfMs) { it.toString() }}" +
+            " capabilities=${node.capabilities.bits} attributable=${node.isAttributable}"
 
     // endregion
 

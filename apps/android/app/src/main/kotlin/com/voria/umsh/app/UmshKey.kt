@@ -1,7 +1,18 @@
 package com.voria.umsh.app
 
 import androidx.navigation3.runtime.NavKey
+import com.voria.umsh.core.UlcpManageCategory
+import com.voria.umsh.features.regions.RegionRequest
+import com.voria.umsh.features.regions.RegionsOutcome
+import com.voria.umsh.features.remotemanagement.ManageTarget
+import com.voria.umsh.features.remotemanagement.WifiDialogKind
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 /**
  * Every page the shell's back stacks hold. Serializable, so the stacks
@@ -127,9 +138,121 @@ sealed interface UmshKey : NavKey {
     @Serializable
     data class Scanner(val target: ScanTarget, val destination: Destination) : UmshKey
 
+    /**
+     * Manage device (`manage-device.svg` 1–2, 10) for [target], pushed on
+     * the stack of the page that opened it ([destination]; null above the
+     * shell), as Route is (D12). Its categories push after it.
+     */
+    @Serializable
+    data class ManageDevice(val target: ManageTarget, val destination: Destination?) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /** One of [target]'s categories (`manage-device.svg` 3–8), above its Manage device page. */
+    @Serializable
+    data class ManageCategory(
+        val target: ManageTarget,
+        @Serializable(with = ManageCategorySerializer::class) val category: UlcpManageCategory,
+        val destination: Destination?,
+    ) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /** Enter DFU mode (`manage-device.svg` 9): a full-screen dialog above the shell, from Maintenance. */
+    @Serializable
+    data class ManageDfu(val target: ManageTarget) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /**
+     * Join network, Add network or Edit network (`manage-connectivity.svg`
+     * 3): a full-screen dialog above the shell, from [target]'s Wi-Fi page.
+     * [ssid] is the network's name as lowercase hex (empty for one the
+     * operator names); [offered] the security modes a scan heard it offer.
+     */
+    @Serializable
+    data class ManageWifiNetwork(
+        val target: ManageTarget,
+        val ssid: String,
+        val kind: WifiDialogKind,
+        val offered: Int? = null,
+    ) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /**
+     * The searchable list of time zones (iOS `RemoteTimeZonePicker`), above
+     * [target]'s Time page on the same stack. [rule] is the zone the page
+     * holds, checked in the list. A zone chosen goes back to the Time page
+     * ([ShellState.deliverZone]), which takes it as an edit.
+     */
+    @Serializable
+    data class ManageTimeZones(val target: ManageTarget, val destination: Destination?, val rule: String) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /**
+     * MeshCore (iOS `RemoteMeshCoreScreen`): above [target]'s Repeater
+     * page on the same stack, editing the MeshCore half of its category.
+     */
+    @Serializable
+    data class ManageMeshCore(val target: ManageTarget, val destination: Destination?) : UmshKey, PeerPageKey {
+        override val peerAddress: String? get() = (target as? ManageTarget.Peer)?.address
+    }
+
+    /**
+     * Regions for this place (`region-suggestion.svg`): a full-screen
+     * dialog above the shell, from a repeater editor's Update based on
+     * location. What it suggests goes back to [origin], the editor that
+     * opened it ([ShellState.deliverRegions]); nothing is sent from here.
+     */
+    @Serializable
+    data class RegionSuggestion(val origin: String, val request: RegionRequest) : UmshKey {
+        /** Where Choose on map hands its place back: this dialog. */
+        val pickerOrigin: String get() = "regions/$origin"
+    }
+
+    /**
+     * Choose a place (`place-picker.svg`): a full-screen dialog above the
+     * shell. It opens at [latitude], [longitude] when both are given, else on
+     * the world; [precision] draws the cell and offers the Cell choice, and
+     * null offers none. The place chosen goes back to [origin], the page
+     * that opened it ([ShellState.deliverPlace]); nothing is sent from here.
+     */
+    @Serializable
+    data class PlacePicker(val origin: String, val latitude: Double?, val longitude: Double?, val precision: Int?) : UmshKey
+
+    /**
+     * Set up a device (`device-setup.svg`): a full-screen flow above the
+     * shell, from Settings, with its own inner stack. Nothing of the flow
+     * is restored: after process death it opens at the goal chooser.
+     */
+    @Serializable
+    data object DeviceSetup : UmshKey
+
     /** Settings › Notifications. */
     @Serializable
     data object Notifications : UmshKey
+
+    /** Settings › Routing (`settings.svg` 3–4): this phone's default reach. */
+    @Serializable
+    data object Routing : UmshKey
+
+    /** Settings › Storage (`settings.svg` 6): the space used, and Start over. */
+    @Serializable
+    data object Storage : UmshKey
+
+    /** Settings › About UMSH (`settings.svg` 8). */
+    @Serializable
+    data object About : UmshKey
+
+    /** Settings › Diagnostics (`settings.svg` 7, P4-D14): versions, this app's log, Share diagnostics. */
+    @Serializable
+    data object Diagnostics : UmshKey
+
+    /** About UMSH › Open-source licenses: above About, in the same pane. */
+    @Serializable
+    data object Licenses : UmshKey
 
     /** Settings › Channels (`channels.svg` 1–3): the channels this phone joined. */
     @Serializable
@@ -194,5 +317,50 @@ enum class ScanTarget {
     JoinChannelField,
 }
 
-/** A code the scanner recognized, waiting for the page the scan began on. */
-data class PendingScan(val target: ScanTarget, val destination: Destination, val text: String)
+/**
+ * What a page above another hands back to it (§2.3), waiting until the
+ * page it is for ([origin]) takes it. Saved with the stacks.
+ */
+sealed interface PendingResult {
+    val origin: String
+
+    /** A code the scanner recognized, waiting for the page the scan began on. */
+    data class Scan(val target: ScanTarget, val destination: Destination, val text: String) : PendingResult {
+        override val origin: String get() = origin(target, destination)
+
+        companion object {
+            fun origin(target: ScanTarget, destination: Destination) = "scan/${target.name}/${destination.name}"
+        }
+    }
+
+    /**
+     * A place the picker chose: the crosshair unrounded, and the grid chosen
+     * for it (null where none was offered). Absolute, so it always applies.
+     */
+    data class Place(override val origin: String, val latitude: Double, val longitude: Double, val precision: Int?) : PendingResult
+
+    /** A time zone chosen from the list: the rule a device holds. Absolute, so it always applies. */
+    data class Zone(override val origin: String, val rule: String) : PendingResult
+
+    /**
+     * Regions for this place's choice: a complete list and tag, adopted
+     * only while the editor still holds the base it was computed against.
+     */
+    data class Regions(override val origin: String, val outcome: RegionsOutcome) : PendingResult
+}
+
+/**
+ * A category in a key, by its name: the bindings' enum carries no
+ * serializer of its own. A name this build no longer has restores as Power
+ * rather than failing the whole stack's restore.
+ */
+object ManageCategorySerializer : KSerializer<UlcpManageCategory> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("com.voria.umsh.ManageCategory", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: UlcpManageCategory) = encoder.encodeString(value.name)
+
+    override fun deserialize(decoder: Decoder): UlcpManageCategory {
+        val name = decoder.decodeString()
+        return UlcpManageCategory.entries.firstOrNull { it.name == name } ?: UlcpManageCategory.POWER
+    }
+}

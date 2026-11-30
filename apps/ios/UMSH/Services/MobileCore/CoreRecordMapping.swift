@@ -181,6 +181,8 @@ struct MappedApplicationState {
     var channelConversations: [ChannelConversationSummary]
     /// `nil` when the read asked for conversations only.
     var neighborReports: [PeerRepeaterNeighborReport]?
+    /// `nil` when the read asked for conversations only.
+    var mapNodes: [MapNode]?
     var advertisedName: String?
 
     init(_ record: MobileAppStateRecord, chatRevisions: [String: Int]) {
@@ -216,6 +218,7 @@ struct MappedApplicationState {
                 }
             }
         }
+        mapNodes = record.mapNodes.map { MapNode.nodes($0, peers: peers ?? []) }
         advertisedName = record.advertisedName
     }
 }
@@ -300,7 +303,8 @@ extension MessageActions {
             resend: record.resend,
             react: record.react,
             reply: record.reply,
-            requestMissing: record.requestMissing
+            requestMissing: record.requestMissing,
+            requestParts: record.requestParts
         )
     }
 }

@@ -1,16 +1,17 @@
 //! What the screens show: plain data the device fills in from its node,
 //! chat store, and peripherals, kept separate from how it is drawn.
 
-use buoyant::primitives::Point;
-use buoyant::view::EditBuffer;
 use heapless::{String, Vec};
+use umsh_embedded_gui::EditBuffer;
+use umsh_embedded_gui::Point;
 pub use umsh_hal::tz::Rule;
+pub use umsh_map_tiles::{SharedTiles, Wanted};
 pub use umsh_sound::Cue;
 
 use crate::avatar::{AvatarStyle, BuiltinChannel, Title, channel_title};
 use crate::board::{Board, Metrics};
 use crate::clock::Local;
-use crate::keyboard::{Aids, Keyboard};
+use crate::keyboard::{Aids, Field, Keyboard};
 use crate::lock::Lock;
 use crate::nav::{Certified, DevicePage, Screen, Unsent, keys};
 use crate::picker::{Picker, RecentText, Recents};
@@ -815,7 +816,27 @@ pub struct KeyboardSettings {
     pub period: bool,
     /// The keyboard is lit while the screen is.
     pub light: bool,
+    /// How held keys repeat, on a keyboard whose keys can.
+    pub repeat: Option<KeyRepeat>,
 }
+
+/// How a held key repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRepeat {
+    /// How long a key is held before it repeats, in milliseconds: 0 is
+    /// never.
+    pub delay: u16,
+    /// The time between its repeats, in milliseconds.
+    pub interval: u16,
+}
+
+/// The holds Repeat delay offers, in milliseconds, in the order listed: 0
+/// is off.
+pub const REPEAT_DELAY_CHOICES: [u16; 5] = [0, 250, 500, 750, 1000];
+
+/// The rates Repeat rate offers, as the time between repeats in
+/// milliseconds, slowest first: 10 to 30 a second.
+pub const REPEAT_INTERVAL_CHOICES: [u16; 5] = [100, 67, 50, 40, 33];
 
 /// The directions a directional control, such as a trackball, acts in: a
 /// bit each, laid out as `PROP_DIRECTIONS_ENABLED` lays them out.
@@ -1502,6 +1523,16 @@ impl Message {
     }
 }
 
+/// What can still be done to a message of mine. Nothing can be done to
+/// someone else's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Revisable {
+    /// Its words can be replaced: for a while after it was written.
+    pub edit: bool,
+    /// It can be deleted for everyone: as long as it stands.
+    pub delete: bool,
+}
+
 /// How a message reached this device, or how mine went, for its details.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
@@ -1635,6 +1666,175 @@ pub fn meters_between(a: (f32, f32), b: (f32, f32)) -> u32 {
     let haversine = libm::sinf(half_lat) * libm::sinf(half_lat)
         + libm::cosf(lat_a) * libm::cosf(lat_b) * libm::sinf(half_lon) * libm::sinf(half_lon);
     (2.0 * EARTH_RADIUS_M * libm::asinf(libm::sqrtf(haversine.clamp(0.0, 1.0)))) as u32
+}
+
+/// The most nodes the map places, nearest kept.
+pub const MAX_PLACED: usize = 48;
+
+/// A node the map places.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaceId {
+    /// A node known by its address: saved, heard, or resolved from a
+    /// listing.
+    Node(String<44>),
+    /// A listing's entry known only by its hint: the first `len` bytes.
+    Hint([u8; 3], u8),
+}
+
+/// Where a placed node's position came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaceSource {
+    /// The node placed itself.
+    Own,
+    /// A repeater's listing placed it.
+    Reported {
+        /// The repeater's address, whose listing holds it.
+        repeater: String<44>,
+        /// What the repeater is called, by name, else its hint.
+        by: String<24>,
+    },
+}
+
+/// A node with a position, as the map shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub id: PlaceId,
+    pub name: String<32>,
+    pub avatar: AvatarStyle,
+    /// Where it is on the map.
+    pub world: crate::map::World,
+    /// Its latitude and longitude, in degrees: for distance and bearing.
+    pub position: (f32, f32),
+    /// How wide its cell is, in meters: [`map::COARSE_M`] or more is a
+    /// rough area.
+    ///
+    /// [`map::COARSE_M`]: crate::map::COARSE_M
+    pub cell_m: u32,
+    pub source: PlaceSource,
+    /// How long ago it was last heard, such as `5m`.
+    pub heard: Age,
+    /// How many hops away it is, when known: one when heard directly.
+    pub hops: Option<u8>,
+    /// Of four bars, how strongly it is heard, when direct.
+    pub bars: Option<u8>,
+    /// It is a saved peer.
+    pub saved: bool,
+}
+
+impl Placed {
+    /// Its position is a rough area: drawn hollow, and left out of the
+    /// overview's framing.
+    #[must_use]
+    pub const fn coarse(&self) -> bool {
+        self.cell_m >= crate::map::COARSE_M
+    }
+}
+
+/// How recently a node must have been heard for the map to show it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recency {
+    Hour,
+    #[default]
+    Day,
+    Week,
+    Any,
+}
+
+impl Recency {
+    /// The oldest admitted, in minutes; `None` admits any age.
+    #[must_use]
+    pub const fn minutes(self) -> Option<u32> {
+        match self {
+            Self::Hour => Some(60),
+            Self::Day => Some(24 * 60),
+            Self::Week => Some(7 * 24 * 60),
+            Self::Any => None,
+        }
+    }
+
+    /// What the map's menu and card call it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hour => "Past hour",
+            Self::Day => "Past day",
+            Self::Week => "Past week",
+            Self::Any => "Any time",
+        }
+    }
+}
+
+/// Which placed nodes the map shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filters<'a> {
+    pub recency: Recency,
+    pub saved_only: bool,
+    /// Matched by [`word_match`] against the name; empty matches all.
+    pub name: &'a str,
+}
+
+impl Filters<'_> {
+    /// Whether a node called `name`, heard `minutes` ago (`None` when that
+    /// is not known), and saved or not, is shown. A node of unknown age is:
+    /// without a clock, nothing else would be after a restart.
+    #[must_use]
+    pub fn admits(&self, name: &str, minutes: Option<u32>, saved: bool) -> bool {
+        (saved || !self.saved_only)
+            && self
+                .recency
+                .minutes()
+                .zip(minutes)
+                .is_none_or(|(most, age)| age <= most)
+            && (self.name.is_empty() || word_match(name, self.name).is_some())
+    }
+}
+
+/// The map's tiles, as far as they have been read: 256 by 256 pixels of
+/// big-endian RGB565 each.
+///
+/// Tiles are read by a task beside the interface; a tile is lent to the
+/// painter for the length of one call, never kept.
+pub trait Tiles {
+    /// The zoom levels the card holds: bit `z` set when it holds level `z`.
+    fn zooms(&self) -> u32;
+
+    /// Runs `paint` over tile (`z`, `x`, `y`) when it has been read.
+    /// Returns whether it had.
+    fn with_tile(&self, z: u8, x: u32, y: u32, paint: &mut dyn FnMut(&[u8])) -> bool;
+
+    /// What the map on screen shows, at its own zoom; `None` while no map
+    /// is, so nothing is read.
+    fn want(&self, view: Option<Wanted>);
+}
+
+/// No tiles: where the board reads none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoTiles;
+
+impl Tiles for NoTiles {
+    fn zooms(&self) -> u32 {
+        0
+    }
+
+    fn with_tile(&self, _z: u8, _x: u32, _y: u32, _paint: &mut dyn FnMut(&[u8])) -> bool {
+        false
+    }
+
+    fn want(&self, _view: Option<Wanted>) {}
+}
+
+impl Tiles for SharedTiles {
+    fn zooms(&self) -> u32 {
+        SharedTiles::zooms(self)
+    }
+
+    fn with_tile(&self, z: u8, x: u32, y: u32, paint: &mut dyn FnMut(&[u8])) -> bool {
+        self.tile(z, x, y, paint).is_some()
+    }
+
+    fn want(&self, view: Option<Wanted>) {
+        self.show(view);
+    }
 }
 
 /// The most repeaters a path names: as many as a source route can.
@@ -1867,6 +2067,9 @@ pub enum NodeEvent {
     RouteChanged(PeerId),
     /// What a repeater reports hearing changed, or how asking it goes.
     ListingChanged,
+    /// A node's position changed, or a node gained or lost one: what
+    /// [`Node::sort_placed`] gathers is to be gathered again.
+    PlacesChanged,
     /// Settings were applied, as set or adjusted.
     SettingsChanged,
     /// A setting was refused, and stays as it was.
@@ -1903,6 +2106,7 @@ impl NodeEvent {
             Self::Settled { message, .. } => (13, message),
             Self::RouteChanged(peer) => (14, peer),
             Self::ListingChanged => (15, 0),
+            Self::PlacesChanged => (16, 0),
         }
     }
 }
@@ -1997,6 +2201,40 @@ pub trait Node {
     /// The saved peer `peer`, as the list shows them. `None` once they are
     /// no longer saved.
     fn peer(&self, peer: PeerId) -> Option<PeerSummary>;
+
+    /// Gathers the nodes with a position that `filters` admits, for
+    /// [`Node::placed`]: nearest `anchor` (a latitude and longitude in
+    /// degrees) first, else by name, and no more than [`MAX_PLACED`] of
+    /// them, the nearest kept.
+    fn sort_placed(&self, _anchor: Option<(f32, f32)>, _filters: &Filters<'_>) {}
+
+    /// How many nodes [`Node::sort_placed`] gathered.
+    fn placed_count(&self) -> usize {
+        0
+    }
+
+    /// The node `index` places down what [`Node::sort_placed`] gathered.
+    fn placed(&self, _index: usize) -> Option<Placed> {
+        None
+    }
+
+    /// Changes whenever what [`Node::sort_placed`] gathered does.
+    fn placed_generation(&self) -> u32 {
+        0
+    }
+
+    /// The node with a position heard most recently, whatever the map's
+    /// filters, as [`Node::sort_placed`] last found it: where a map with
+    /// nothing else to show looks.
+    fn latest_place(&self) -> Option<Placed> {
+        None
+    }
+
+    /// The node `id` names, where it has a position, whatever the map's
+    /// filters: a saved peer's page offers the map from it.
+    fn locate(&self, _id: &PlaceId) -> Option<Placed> {
+        None
+    }
 
     /// The message `message` of `chat`. `None` once it is gone.
     fn message(&self, chat: ChatId, message: MessageId) -> Option<Message>;
@@ -2280,11 +2518,31 @@ pub trait Node {
     /// it is on its way.
     fn retry(&self, chat: ChatId, message: MessageId) -> bool;
 
-    /// Asks again for `message` in `chat`, which is missing here and waits
-    /// for the user to ask for it ([`Presence::Missing`]). Returns whether
-    /// the request is on its way. What becomes of it comes as
-    /// [`NodeEvent::MessageChanged`].
+    /// Asks again for `message` in `chat`: one missing here that waits for
+    /// the user to ask for it ([`Presence::Missing`]), or the missing parts
+    /// of one that came in part. Returns whether the request is on its way.
+    /// What becomes of it comes as [`NodeEvent::MessageChanged`].
     fn request_repair(&self, chat: ChatId, message: MessageId) -> bool;
+
+    /// Whether the missing parts of `message` in `chat`, which came in
+    /// part, can be asked for now.
+    fn repairable(&self, chat: ChatId, message: MessageId) -> bool;
+
+    /// What can still be done to my `message` in `chat`, as of now.
+    fn revisable(&self, chat: ChatId, message: MessageId) -> Revisable;
+
+    /// Replaces the words of my `message` in `chat` with `text`, for
+    /// everyone; with `forward_secret`, as the composer showed it, under a
+    /// session with forward secrecy or not at all, as [`Node::send`] does.
+    /// Returns whether the edit is on its way; what becomes of it comes as
+    /// [`NodeEvent::MessageChanged`].
+    fn edit_message(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        text: &str,
+        forward_secret: bool,
+    ) -> bool;
 
     /// Deletes my `message` in `chat` for everyone. What becomes of it
     /// comes as [`NodeEvent::MessageChanged`].
@@ -2548,6 +2806,7 @@ pub enum Section {
     #[default]
     Chats,
     Peers,
+    Map,
     Device,
 }
 
@@ -2576,6 +2835,8 @@ pub struct State {
     /// The screens, the one shown last. The Chats screen is always first.
     pub screens: Vec<Screen, MAX_SCREENS>,
     pub node: &'static dyn Node,
+    /// The map's tiles, as the board has read them.
+    pub tiles: &'static dyn Tiles,
     /// Seconds until sending is allowed again, while the airtime it may use
     /// is spent.
     pub airtime_wait: Option<u16>,
@@ -2602,6 +2863,10 @@ pub struct State {
     pub keyboard: Keyboard,
     /// The character picker, while it is open.
     pub picker: Option<Picker>,
+    /// The character picker just closed, fading out until the time with
+    /// it: what the engine draws it from as it goes. Nothing reaches it;
+    /// input tests [`picker`](Self::picker) alone.
+    pub(crate) picker_closing: Option<(Picker, u64)>,
     /// The field a screen just opened on starts being edited, once focus
     /// has reached it.
     pub(crate) edit_opened: bool,
@@ -2611,13 +2876,15 @@ pub struct State {
     pub glance: Option<Glance>,
     /// The wheel is down, since this press began.
     pub press: Option<Press>,
+    /// What the key last pressed typed, for its repeats to type again,
+    /// until another input than a modifier comes.
+    pub repeating: Option<Repeating>,
     /// A finger is on the screen, since this touch began.
     pub touch: Option<TouchHold>,
-    /// What is being taken in is a touch: a tap on a message selects it,
-    /// and holding it opens what a press would.
-    pub touching: bool,
     /// What Add peer shows, while it is open.
     pub meet: MeetState,
+    /// What the nodes placed were last gathered for.
+    pub(crate) places_sort: crate::nav::places::PlacesSort,
     /// The board this runs on.
     pub board: &'static Board,
     /// The firmware's release tag, or its commit for a development build.
@@ -2625,6 +2892,16 @@ pub struct State {
     /// The sound to play for what happened since the board last took one:
     /// see [`State::take_cue`].
     cue: Option<Cue>,
+}
+
+/// What a held key's repeats type into the field being edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeating {
+    /// The character its press typed, as typed: modifiers its press used up
+    /// still apply.
+    Character(char),
+    /// Backspace.
+    Erase,
 }
 
 /// The wheel held down. What it presses is pressed when it comes back up,
@@ -2711,7 +2988,6 @@ impl core::fmt::Debug for State {
             .field("glance", &self.glance)
             .field("press", &self.press)
             .field("touch", &self.touch)
-            .field("touching", &self.touching)
             .field("meet", &self.meet)
             .finish_non_exhaustive()
     }
@@ -2737,6 +3013,7 @@ impl State {
             conversation: None,
             screens,
             node,
+            tiles: &NoTiles,
             airtime_wait: None,
             emergency_certified: false,
             banner: None,
@@ -2747,13 +3024,15 @@ impl State {
             ending: None,
             keyboard: Keyboard::new(board.controls.keyboard),
             picker: None,
+            picker_closing: None,
             edit_opened: false,
             recents: Recents::default(),
             glance: None,
             press: None,
+            repeating: None,
             touch: None,
-            touching: false,
             meet: MeetState::default(),
+            places_sort: crate::nav::places::PlacesSort::default(),
             board,
             firmware: "",
             cue: None,
@@ -2965,6 +3244,7 @@ impl State {
         self.refresh_peer();
         self.refresh_ping(None);
         self.refresh_members();
+        self.refresh_places();
         self.node.meet(&mut self.meet);
     }
 
@@ -3016,6 +3296,7 @@ impl State {
             NodeEvent::SettingsChanged | NodeEvent::SettingRefused(_) => self.refresh_settings(),
             NodeEvent::Airtime { wait } => self.airtime_wait = wait,
             NodeEvent::MeetChanged => self.refresh_meet(),
+            NodeEvent::PlacesChanged => self.refresh_places(),
             NodeEvent::Resync => self.reload(),
         }
         false
@@ -3130,6 +3411,7 @@ impl State {
         if self.conversation.as_ref().is_some_and(|c| c.chat == chat) {
             self.leave_chats();
         }
+        self.settle_places();
         if let Some(Screen::Chats { menu, .. }) = self.screens.first_mut()
             && menu.is_some_and(|m| m.chat() == chat)
         {
@@ -3193,15 +3475,15 @@ impl State {
         self.node.react(chat, message, mine);
     }
 
-    /// Asks again for `message` of the open chat, missing here and waiting
-    /// for the user to ask for it.
+    /// Asks again for `message` of the open chat: missing here and waiting
+    /// for the user to ask for it, or come in part.
     pub fn ask_for_missing(&mut self, message: MessageId) {
         let Some(chat) = self.conversation.as_ref().map(|c| c.chat) else {
             return;
         };
         if !self
             .open_message(message)
-            .is_some_and(|m| m.presence == Presence::Missing)
+            .is_some_and(|m| m.presence == Presence::Missing || m.parts.is_some())
         {
             return;
         }
@@ -3223,7 +3505,14 @@ impl State {
             return;
         };
         if target.forward_secret {
-            if let Some(Screen::Conversation { unsent, focus, .. }) = self.screens.last_mut() {
+            if let Some(Screen::Conversation {
+                actions,
+                unsent,
+                focus,
+                ..
+            }) = self.screens.last_mut()
+            {
+                *actions = None;
                 *unsent = Some(Unsent::Resend(message));
                 focus.request(keys::RESEND);
             }
@@ -3243,11 +3532,24 @@ impl State {
     /// to send it again, or its Delete's confirmation. Focuses the message
     /// and returns it.
     pub fn cancel_resend(&mut self) -> Option<MessageId> {
-        let Some(Screen::Conversation { unsent, focus, .. }) = self.screens.last_mut() else {
+        let Some(Screen::Conversation {
+            unsent,
+            focus,
+            edit,
+            ..
+        }) = self.screens.last_mut()
+        else {
             return None;
         };
         let message = unsent.take()?.message();
-        focus.request(message.map_or(keys::COMPOSER, keys::message));
+        // An emptied edit's deletion, turned down, goes back to the edit,
+        // ready to type in.
+        let editing = edit.is_some();
+        focus.request(match message {
+            Some(message) if !editing => keys::message(message),
+            _ => keys::COMPOSER,
+        });
+        self.edit_opened |= editing;
         message
     }
 
@@ -3456,7 +3758,19 @@ impl State {
     pub fn open_picker(&mut self) {
         let node = self.node;
         self.recents.load(|| node.recent_picks());
-        self.picker = Some(Picker::default());
+        let over_conversation = self.keyboard.field() == Some(Field::Prose);
+        self.picker = Some(Picker::to_type(over_conversation));
+        self.picker_closing = None;
+    }
+
+    /// Closes the character picker, which fades out as it was, over the
+    /// picker's motion from now.
+    pub(crate) fn close_picker(&mut self) {
+        let fade = crate::view::PICKER_MOTION.duration.as_millis() as u64;
+        self.picker_closing = self
+            .picker
+            .take()
+            .map(|picker| (picker, self.uptime + fade));
     }
 
     /// Opens the character picker to react to `message` with an emoji.
@@ -3468,7 +3782,7 @@ impl State {
     /// How the picker's grid is laid out on this board.
     #[must_use]
     pub fn picker_geometry(&self) -> crate::picker::Geometry {
-        crate::ui::picker_geometry(self.metrics())
+        crate::view::picker_geometry(self.metrics())
     }
 
     /// When the screen next changes by itself, on the board's clock.
@@ -3481,6 +3795,7 @@ impl State {
             self.press.and_then(|p| p.hold_until),
             self.touch.and_then(|t| t.hold_until),
             self.picker.as_ref().and_then(Picker::coasting_until),
+            self.picker_closing.as_ref().map(|&(_, until)| until),
             self.recents.save_at,
             self.screen_deadline(),
         ]
@@ -3498,6 +3813,13 @@ impl State {
         }
         if self.glance.is_some_and(|g| g.until() <= now) {
             self.glance = None;
+        }
+        if self
+            .picker_closing
+            .as_ref()
+            .is_some_and(|&(_, until)| until <= now)
+        {
+            self.picker_closing = None;
         }
         if let Some(mut press) = self.press
             && press.hold_until.is_some_and(|until| until <= now)

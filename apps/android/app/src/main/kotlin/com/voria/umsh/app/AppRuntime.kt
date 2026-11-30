@@ -1,7 +1,7 @@
 package com.voria.umsh.app
 
-import com.voria.umsh.core.MobileAppCore
 import com.voria.umsh.core.MobileAppChatRequest
+import com.voria.umsh.core.MobileAppCore
 import com.voria.umsh.core.MobileAppException
 import com.voria.umsh.core.MobileAppLearnedPathOffer
 import com.voria.umsh.core.MobileAppLifecycle
@@ -10,18 +10,28 @@ import com.voria.umsh.core.MobileAppPositionReading
 import com.voria.umsh.core.MobileAppStartFailure
 import com.voria.umsh.core.MobileAppStatusRecord
 import com.voria.umsh.core.MobileAppTranscriptPageRecord
+import com.voria.umsh.core.MobileDeviceSetup
 import com.voria.umsh.core.MobileException
+import com.voria.umsh.core.MobileLimitsRecord
 import com.voria.umsh.core.MobileNotificationEventRecord
+import com.voria.umsh.core.MobileRadioDriver
+import com.voria.umsh.core.MobileRadioPhase
+import com.voria.umsh.core.MobileSetupCompanionRecord
+import com.voria.umsh.core.MobileSetupGoal
 import com.voria.umsh.core.MobileStoredChatCursorRecord
 import com.voria.umsh.core.PublicIdentityRecord
+import com.voria.umsh.features.devicesetup.SetupDevice
 import com.voria.umsh.features.peers.HopNames
 import com.voria.umsh.features.peers.NeighborSource
+import com.voria.umsh.features.remotemanagement.ManageTarget
+import com.voria.umsh.features.remotemanagement.ManagedDeviceLease
 import com.voria.umsh.models.AppStateSnapshot
 import com.voria.umsh.models.ChannelPreview
 import com.voria.umsh.models.JoinedChannel
 import com.voria.umsh.models.KeyProtection
 import com.voria.umsh.models.LocalIdentity
 import com.voria.umsh.models.ManualPath
+import com.voria.umsh.models.MapNode
 import com.voria.umsh.models.MeetExchange
 import com.voria.umsh.models.MeetState
 import com.voria.umsh.models.MessageRef
@@ -33,7 +43,9 @@ import com.voria.umsh.models.RepeaterListing
 import com.voria.umsh.models.RouteSummary
 import com.voria.umsh.models.TranscriptCursor
 import com.voria.umsh.models.TranscriptPage
+import com.voria.umsh.services.format.PhoneZone
 import com.voria.umsh.services.identity.IdentityOperations
+import com.voria.umsh.services.identity.IdentityVaultException
 import com.voria.umsh.services.location.CoreSettingsSink
 import com.voria.umsh.services.location.LocationGate
 import com.voria.umsh.services.location.LocationGrant
@@ -42,9 +54,9 @@ import com.voria.umsh.services.location.PhoneFix
 import com.voria.umsh.services.location.PhoneLocationSource
 import com.voria.umsh.services.location.PositionSource
 import com.voria.umsh.services.location.SharedPrecision
-import com.voria.umsh.services.identity.IdentityVaultException
 import com.voria.umsh.services.mobilecore.AppLog
 import com.voria.umsh.services.mobilecore.CoreErrors
+import com.voria.umsh.services.mobilecore.CoreLimits
 import com.voria.umsh.services.mobilecore.CoreWake
 import com.voria.umsh.services.mobilecore.RecordMapping
 import com.voria.umsh.services.mobilecore.ReloadCoalescer
@@ -73,6 +85,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,7 +93,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -92,6 +107,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 sealed interface FailureNotice {
     /** This phone's identity did not start, for [reason]. */
     data class StartFailed(val reason: MobileAppStartFailure) : FailureNotice
+}
+
+/**
+ * Which radio the host handed a runtime's core, by its link ID: what a
+ * [ManageTarget.Radio] page names. Unlike [AppRuntime.radio], whose null
+ * before the core reports can mean a radio still attaching, [Held]'s null
+ * means the host holds none.
+ */
+sealed interface HeldRadio {
+    /** The host has not said yet. */
+    data object Unknown : HeldRadio
+
+    data class Held(val linkId: String?) : HeldRadio
 }
 
 /**
@@ -131,6 +159,12 @@ class AppRuntime(
     private val positions: PositionSource = PositionSource.of(location),
     /** The precisions the core sizes, and the approximate clamp. */
     val sharedPrecision: SharedPrecision = SharedPrecision.core,
+    /**
+     * Whether the companion is held over Bluetooth (iOS `radioConnection is
+     * CoreBluetoothRadioConnection`): what a device managed over its link is
+     * told of its transport. False for the staged radio and the debug TCP link.
+     */
+    private val companionUsesBluetooth: () -> Boolean = { false },
 ) : NeighborSource {
     val ownerAddress: String = owner.canonicalAddress
 
@@ -156,6 +190,14 @@ class AppRuntime(
 
     /** Peers, channels and conversations; null until the first read. */
     val appState: StateFlow<AppStateSnapshot?> = _appState.asStateFlow()
+
+    /**
+     * Every node with somewhere to be drawn, from the same state answer as
+     * [appState]'s peers (P4-D1), so a pin and the row it joins to never
+     * come from two reads; null until the first read.
+     */
+    val mapNodes: StateFlow<List<MapNode>?> =
+        _appState.map { it?.mapNodes }.stateIn(scope, SharingStarted.Eagerly, null)
 
     private val _peersRevision = MutableStateFlow(0L)
 
@@ -185,6 +227,63 @@ class AppRuntime(
 
     private val _emergencyCertified = MutableStateFlow(false)
     val emergencyCertified: StateFlow<Boolean> = _emergencyCertified.asStateFlow()
+
+    /** Per `MobileManagedDevice` id, how many drains have named it. */
+    private val managedRevisions = MutableStateFlow<Map<ULong, Long>>(emptyMap())
+
+    /**
+     * The `MobileManagedDevice` ids whose snapshot moved since this
+     * collector last heard: each handle named reads `snapshot()` again.
+     * The first batch names every id that ever moved. Collected in the
+     * runtime's scope by whoever holds the handle, never by a page, so an
+     * answer that lands while the page is in the background still counts.
+     * A slow collector gets the ids of every drain it missed in one batch,
+     * never fewer, and never holds up the drain.
+     */
+    val managedChanges: Flow<Set<ULong>> = flow {
+        var seen = emptyMap<ULong, Long>()
+        managedRevisions.collect { revisions ->
+            val moved = revisions.filter { (id, revision) -> seen[id] != revision }.keys
+            seen = revisions
+            if (moved.isNotEmpty()) emit(moved)
+        }
+    }
+
+    /** The core's limits and recommendations, which the app's ranges and defaults follow. */
+    val limits: MobileLimitsRecord get() = CoreLimits.record
+
+    private val _openManagementLeases = MutableStateFlow(0)
+
+    /**
+     * Management leases opened and not yet released: each holds a native
+     * handle on a managed device. Pages release theirs as they leave; the
+     * tests hold it to the pages open.
+     */
+    val openManagementLeases: StateFlow<Int> = _openManagementLeases.asStateFlow()
+
+    private val _heldRadio = MutableStateFlow<HeldRadio>(HeldRadio.Unknown)
+
+    /**
+     * The radio the host handed this core, set before the runtime is
+     * ready and again whenever the host attaches or withdraws one. A plain
+     * reconnect of the same connection changes nothing; a radio page
+     * closes when this names another radio, or none (§2.3).
+     */
+    val heldRadio: StateFlow<HeldRadio> = _heldRadio.asStateFlow()
+
+    /** The host: [linkId]'s radio is the one this core now holds; null, none. */
+    internal fun holdRadio(linkId: String?) {
+        _heldRadio.value = HeldRadio.Held(linkId)
+    }
+
+    private val _companionEnteredDfu = MutableStateFlow(false)
+
+    /**
+     * The companion confirmed firmware update entry over its own link, and
+     * its link has not dropped since: nothing more is asked of it (§3.6),
+     * so the map stops asking where it is.
+     */
+    val companionEnteredDfu: StateFlow<Boolean> = _companionEnteredDfu.asStateFlow()
 
     private val _stateLoadError = MutableStateFlow(false)
 
@@ -642,6 +741,114 @@ class AppRuntime(
     /** Remove every node heard over the air that nothing keeps: saved nodes, conversations and the radio's own stay. */
     fun clearDiscovered(): Deferred<Unit> = scope.async { core.clearDiscovered() }
 
+    /** This phone's node key, as `PROP_HOST_KEY` carries it: what a device it sets up lists as an administrator. */
+    suspend fun phoneNodeKey(): ByteArray = stored { core.phoneNodeKey() }
+
+    /**
+     * A lease on [target] for one page (§2.2): a node by address (across
+     * the mesh, or over the companion's link when it is the companion's
+     * identity; the core decides), or the companion over its own link while
+     * it is still the radio [ManageTarget.Radio] names ([heldRadio]). Handed out whether
+     * or not a radio is attached: a device out of reach says so on its own
+     * page. Fails with the core's `MobileAppException`.
+     */
+    fun openManagement(target: ManageTarget): Deferred<ManagedDeviceLease> = scope.async {
+        var setup: SetupDevice? = null
+        val device = when (target) {
+            is ManageTarget.Peer -> core.manageDevice(target.address, companionUsesBluetooth())
+            is ManageTarget.Radio -> {
+                // The host says which radio it handed the core before the
+                // runtime is ready; the core's own report of it may come
+                // later, so a restored page asks the host's record.
+                val held = _heldRadio.first { it is HeldRadio.Held } as HeldRadio.Held
+                if (held.linkId != target.linkId) throw MobileAppException.NoRadio()
+                core.manageRadio(companionUsesBluetooth())
+            }
+            // The device under device setup, over its administrative session:
+            // always over Bluetooth, as the setup was told (§2.2).
+            ManageTarget.Setup -> {
+                val open = _setupDevice.value ?: throw MobileAppException.NoRadio()
+                setup = open
+                core.manageAdministered(open.session.driver, open.phoneNodeKey, true).also(open::started)
+            }
+        }
+        _openManagementLeases.update { it + 1 }
+        ManagedDeviceLease(
+            device,
+            scope,
+            managedChanges,
+            onReleased = {
+                setup?.stopped(device)
+                _openManagementLeases.update { it - 1 }
+            },
+            onEnteredDfu = {
+                if (target is ManageTarget.Radio && _radio.value?.phase == MobileRadioPhase.ATTACHED) _companionEnteredDfu.value = true
+            },
+            session = setup?.session,
+        )
+    }
+
+    // region Device setup (§2.2, §3.8)
+
+    private val _setupDevice = MutableStateFlow<SetupDevice?>(null)
+
+    /**
+     * The device device setup holds a session to, while it holds one: what
+     * [ManageTarget.Setup] names. Null with no flow open, so a page naming
+     * it then closes ([ShellState.closeSetupPages]).
+     */
+    val setupDevice: StateFlow<SetupDevice?> = _setupDevice.asStateFlow()
+
+    /** The flow attached [device], or let it go (null). */
+    fun holdSetupDevice(device: SetupDevice?) {
+        _setupDevice.value = device
+    }
+
+    /** Let go of [device] if it is the one held: a flow tearing down never withdraws a newer one. */
+    fun releaseSetupDevice(device: SetupDevice) {
+        _setupDevice.compareAndSet(device, null)
+    }
+
+    /**
+     * The radio profile a set-up device is put on: this phone's radio's,
+     * as it reports it now; null with no radio, or none reported (iOS
+     * `setupCompanion`). Read once per flow.
+     */
+    suspend fun setupCompanion(): MobileSetupCompanionRecord? = try {
+        core.setupCompanion()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        AppLog.w(TAG, "setup: no companion profile: ${error.javaClass.simpleName}")
+        null
+    }
+
+    /**
+     * Set up the device [driver] is attached to as [goal], always as over
+     * Bluetooth (a staged device stands for a bench device on Bluetooth),
+     * with this phone's zone as the device's. Shares the engine
+     * [openManagement] makes for the same driver. Fails with the core's
+     * `MobileAppException`.
+     */
+    suspend fun setUpDevice(
+        driver: MobileRadioDriver,
+        goal: MobileSetupGoal,
+        companion: MobileSetupCompanionRecord?,
+        phoneNodeKey: ByteArray?,
+    ): MobileDeviceSetup = core.setUpDevice(driver, goal, companion, phoneNodeKey, true, PhoneZone.rule())
+
+    /**
+     * Record a device set up or managed over Bluetooth in Peers, under
+     * [role]'s code (null keeps the kind it is filed under); answers once
+     * the lists show it.
+     */
+    fun saveAdministeredDevice(address: String, name: String?, role: Int?): Deferred<Unit> = scope.async {
+        core.saveAdministeredDevice(address, name, role?.toUByte())
+        reload(full = true).await()
+    }
+
+    // endregion
+
     /** What a repeater last said about its neighbors, from this phone's store; null when it was never asked. Sends nothing. */
     override suspend fun storedNeighbors(address: String): RepeaterListing? =
         stored { core.peerRepeaters(address) }?.let(RecordMapping::listing)
@@ -940,6 +1147,18 @@ class AppRuntime(
         }
     }
 
+    /** Ask the sender of [message], which came in part, for every part missing here. */
+    fun requestParts(address: String, message: MessageRef): Deferred<PartsOutcome> = scope.async {
+        try {
+            if (core.requestParts(address, RecordMapping.ref(message))) PartsOutcome.Asked else PartsOutcome.NotAskable
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            AppLog.w(TAG, "missing parts not asked for: ${error.javaClass.simpleName}")
+            PartsOutcome.Refused(SendOutcome.Refused(error))
+        }
+    }
+
     /**
      * The user agreed to `EMERGENCY`'s warning. How long it lasts is the
      * core's: until 24 hours pass with no send there, or the core ends.
@@ -1147,6 +1366,11 @@ class AppRuntime(
         changes.radio?.let { apply(RadioSnapshot.from(it)) }
         changes.forwardSecretConversations?.let { _forwardSecretConversations.value = it.toSet() }
         changes.emergencyCertified?.let { _emergencyCertified.value = it }
+        if (changes.managedDevices.isNotEmpty()) {
+            managedRevisions.update { revisions ->
+                revisions + changes.managedDevices.associateWith { (revisions[it] ?: 0L) + 1 }
+            }
+        }
         val transcripts = changes.transcripts.toMutableSet()
         if (changes.allTranscripts) {
             // A change the core could not place: re-reading every shown
@@ -1220,6 +1444,9 @@ class AppRuntime(
         }
         _radio.value = radio
         _radioKnown.value = true
+        // The link dropped (the device left for its bootloader): whatever
+        // attaches next is asked again.
+        if (radio?.phase != MobileRadioPhase.ATTACHED) _companionEnteredDfu.value = false
     }
 
     private fun apply(lifecycle: MobileAppLifecycle) {

@@ -20,11 +20,14 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasTestTag
 import androidx.test.platform.app.InstrumentationRegistry
 import com.voria.umsh.R
 import com.voria.umsh.core.MobileAppLifecycle
+import com.voria.umsh.core.UlcpManageCategory
+import com.voria.umsh.features.remotemanagement.ManageTarget
 import com.voria.umsh.designsystem.UmshTheme
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -58,6 +61,8 @@ class ShellTest {
         restoration: StateRestorationTester? = null,
         height: Dp? = null,
         window: WindowAdaptiveInfo = TestWindows.Phone,
+        /** Arranges the stacks before the shell first composes, as a restore would. */
+        before: (ShellState) -> Unit = {},
     ) {
         val content: @Composable () -> Unit = {
             UmshTheme(fallbackScheme = true) {
@@ -67,6 +72,10 @@ class ShellTest {
                     LocalWindowOverride provides window,
                 ) {
                     val state = rememberShellState()
+                    androidx.compose.runtime.remember(state) {
+                        before(state)
+                        true
+                    }
                     shell = state
                     Box(if (height != null) Modifier.requiredHeight(height) else Modifier) {
                         UmshShell(state)
@@ -303,6 +312,91 @@ class ShellTest {
         compose.waitUntil(TIMEOUT) {
             runCatching { compose.onNodeWithTag(Tags.RADIO_BANNER).assertDoesNotExist() }.isSuccess
         }
+    }
+
+    /**
+     * Manage device in each place it opens (§2.3, D12): above a node's page
+     * on Peers, Conversations and Map, above Radio Detail in Settings and
+     * above the shell; its category above it; Back from each returns to the
+     * page that opened it. A restored stack reopens its device.
+     */
+    @Test
+    fun manageDeviceOpensWhereItsPageIsAndBackReturns() {
+        val restoration = StateRestorationTester(compose)
+        val runtime = runtime(staging = true)
+        withTimeoutBlocking { runtime.radio.first { it?.provisioning != null && it.linkId != null } }
+        val node = runtime.appState.value!!.peers.first { !it.isCompanionRadio }.address
+        showShell(runtime, restoration)
+        val radio = ManageTarget.Radio(runtime.radio.value!!.linkId!!)
+
+        for (destination in listOf(Destination.Peers, Destination.Conversations, Destination.Map)) {
+            compose.runOnUiThread {
+                shell.select(destination)
+                shell.push(destination, UmshKey.PeerPage(node, destination))
+            }
+            compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.PEER_VERB_MANAGE).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag(Tags.PEER_VERB_MANAGE).performClick()
+            val manage = UmshKey.ManageDevice(ManageTarget.Peer(node), destination)
+            compose.waitUntil(TIMEOUT) { shell.stacks.getValue(destination).last() == manage }
+            compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.MANAGE_DEVICE).fetchSemanticsNodes().isNotEmpty() }
+            compose.runOnUiThread { shell.openManageCategory(manage, UlcpManageCategory.POWER) }
+            compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.MANAGE_CATEGORY).fetchSemanticsNodes().isNotEmpty() }
+            back()
+            assertEquals(manage, shell.stacks.getValue(destination).last())
+            back()
+            assertEquals(UmshKey.PeerPage(node, destination), shell.stacks.getValue(destination).last())
+            compose.onNodeWithTag(Tags.PEER_PAGE).assertIsDisplayed()
+        }
+
+        // Radio Detail in Settings, and above the shell.
+        compose.runOnUiThread {
+            shell.select(Destination.Settings)
+            shell.openDetail(Destination.Settings, UmshKey.RadioDetail)
+        }
+        compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.RADIO_DETAIL_MANAGE).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(Tags.RADIO_DETAIL_MANAGE).performScrollTo().performClick()
+        compose.waitUntil(TIMEOUT) { shell.stacks.getValue(Destination.Settings).last() == UmshKey.ManageDevice(radio, Destination.Settings) }
+        back()
+        assertEquals(UmshKey.RadioDetail, shell.stacks.getValue(Destination.Settings).last())
+        // Above the shell, as the radio control opens it from another destination.
+        compose.runOnUiThread {
+            shell.select(Destination.Conversations)
+            shell.openRadioDetail()
+            shell.openManageDevice(radio, null)
+        }
+        compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.MANAGE_DEVICE).fetchSemanticsNodes().isNotEmpty() }
+        back()
+        assertEquals(UmshKey.RadioDetail, shell.appStack.last())
+        compose.runOnUiThread { shell.popAppPage() }
+
+        // Restored, a node's Manage device opens its device again.
+        compose.runOnUiThread {
+            shell.select(Destination.Peers)
+            shell.push(Destination.Peers, UmshKey.ManageDevice(ManageTarget.Peer(node), Destination.Peers))
+        }
+        compose.waitForIdle()
+        restoration.emulateSavedInstanceStateRestore()
+        assertEquals(UmshKey.ManageDevice(ManageTarget.Peer(node), Destination.Peers), shell.stacks.getValue(Destination.Peers).last())
+        compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.MANAGE_CARD).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /**
+     * A restored Manage device naming the setup flow's device (P4k): with
+     * no flow holding one, as after process death, it pops itself with
+     * whatever is above it, and the flow reopens at its goal chooser.
+     */
+    @Test
+    fun aRestoredSetupManagementPagePopsItself() {
+        val runtime = runtime(staging = true)
+        val manage = UmshKey.ManageDevice(ManageTarget.Setup, null)
+        showShell(runtime) { state ->
+            state.openDeviceSetup()
+            state.appStack.add(manage)
+            state.openManageCategory(manage, UlcpManageCategory.IDENTITY)
+        }
+        compose.waitUntil(TIMEOUT) { shell.appStack.toList() == listOf(UmshKey.Shell, UmshKey.DeviceSetup) }
+        compose.waitUntil(TIMEOUT) { compose.onAllNodesWithTag(Tags.SETUP_GOAL).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(null, runtime.setupDevice.value)
     }
 
     private fun <T> withTimeoutBlocking(block: suspend () -> T): T = runBlocking { withTimeout(TIMEOUT) { block() } }

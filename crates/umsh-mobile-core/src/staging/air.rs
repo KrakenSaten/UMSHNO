@@ -42,6 +42,7 @@ use umsh_ulcp::battery::{BatteryChargeState, BatteryStatus};
 use umsh_ulcp::frame as ulcp_frame;
 use umsh_ulcp::gnss::{FixKind, GnssSnapshot};
 use umsh_ulcp::ids::prop;
+use umsh_ulcp::stats::{Counter, StatsLedger};
 use umsh_ulcp::{hdlc, profiles};
 use umsh_ulcp_device::{Effect, MULTI_MAX, TxOutcome};
 use umsh_ulcp_simdev::driven::{self, HOST_EVENT_DEPTH, Heard, HostEvent, Medium, WireSink};
@@ -507,6 +508,16 @@ impl MobileStagingAir {
             bodies: [first, lost, last],
         })
         .await
+    }
+
+    /// What the speaking peer has stored from the phone, newest last.
+    #[cfg(test)]
+    pub(crate) async fn peer_heard(
+        &self,
+    ) -> Result<Vec<crate::MobileStoredChatMessageRecord>, MobileStagingAirError> {
+        let (into, heard) = oneshot::channel();
+        self.control(Order::Heard { into }).await?;
+        heard.await.map_err(|_| MobileStagingAirError::Stopped)
     }
 }
 
@@ -1009,15 +1020,46 @@ enum Management {
     Unsent { from: [u8; 32], payload: Vec<u8> },
 }
 
+/// The managed repeater's traffic counters, one ledger per air, for as long
+/// as the process runs: a repeater counts what it hears and forwards, so
+/// its Statistics have something to show and to reset. Nothing on the air
+/// moves them after this; staging needs the screens, not the behavior.
+fn managed_stats() -> &'static StatsLedger {
+    let stats: &'static StatsLedger = Box::leak(Box::new(StatsLedger::new()));
+    for (counter, count) in [
+        (Counter::TxPackets, 412),
+        (Counter::TxChannelBusy, 9),
+        (Counter::RxPackets, 1_836),
+        (Counter::RxBadCrc, 27),
+        (Counter::RxNonUmsh, 64),
+        (Counter::RxAccepted, 118),
+        (Counter::Forwarded, 377),
+        (Counter::ForwardDropped, 12),
+        (Counter::ForwardCancelled, 41),
+    ] {
+        stats.add(counter, count);
+    }
+    stats
+}
+
 impl Managed {
     fn new(duty: &'static DutyLedger, wifi_scan_only: bool) -> Self {
-        let mut config = umsh_ulcp_simdev::full_config(duty, None);
+        let mut config = umsh_ulcp_simdev::full_config(duty, Some(managed_stats()));
         config.dev_version = DEV_VERSION;
         config.default_device_name = NODES[MANAGED].name;
         config.dev_model = Some("SenseCAP Solar P1");
         // A repeater on a ridge: no light sensor.
         config.illuminance = false;
         config.mac_node = true;
+        // Carried over IP as well as the air: a bridge client and the local
+        // network's group, so Network and Bridge have every section to show.
+        // Nothing here runs either; staging needs the screens, not the
+        // behavior.
+        config.bridge_client = true;
+        config.lan_bearer = umsh_ulcp_device::LanBearerRole::Forwarding;
+        // A repeater that also forwards MeshCore, so Repeater has its
+        // MeshCore page to open. As above, the properties only.
+        config.meshcore_forwarder = true;
         if wifi_scan_only {
             config.wifi = Some(WifiConfig::SCAN_ONLY);
         }
@@ -1161,6 +1203,10 @@ enum Order {
     SayLosingOneOn {
         address: String,
         bodies: [String; 3],
+    },
+    #[cfg(test)]
+    Heard {
+        into: oneshot::Sender<Vec<crate::MobileStoredChatMessageRecord>>,
     },
 }
 
@@ -1681,6 +1727,20 @@ impl Air {
                     self.speak(address.clone(), MobileChatSendRequest::Text { body }, lose)
                         .await?;
                 }
+                Ok(())
+            }
+            #[cfg(test)]
+            Order::Heard { into } => {
+                let phone = self.phone()?;
+                let page = self
+                    .speaker()?
+                    .store
+                    .as_ref()
+                    .ok_or(MobileStagingAirError::PeerUnavailable)?
+                    .chat_message_page_newest(PEER_OWNER.to_owned(), phone, 50)
+                    .map_err(|_| MobileStagingAirError::NothingToAnswer)?;
+                let heard = page.messages.into_iter().filter(|m| !m.outbound).collect();
+                let _ = into.send(heard);
                 Ok(())
             }
         }

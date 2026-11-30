@@ -3,9 +3,15 @@ package com.voria.umsh.app
 import androidx.compose.runtime.mutableStateOf
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
+import com.voria.umsh.core.UlcpManageCategory
 import com.voria.umsh.features.channels.ChannelKeyText
+import com.voria.umsh.features.regions.RegionRequest
+import com.voria.umsh.features.regions.RegionsOutcome
+import com.voria.umsh.features.remotemanagement.ManageTarget
+import com.voria.umsh.features.remotemanagement.WifiDialogKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -413,5 +419,359 @@ class ShellStateTest {
         shell.openConversationFrom(UmshKey.ChannelPage("A"), "ch:a")
         assertEquals(Destination.Conversations, shell.selected)
         assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("ch:a")), stack(Destination.Conversations).toList())
+    }
+
+    /**
+     * Manage device pushes on the stack of the page that opened it (D12),
+     * its categories after it; DFU is above the shell; Neighbors from it
+     * stays on the stack.
+     */
+    @Test
+    fun manageDevicePushesWhereItWasOpened() {
+        val target = ManageTarget.Peer("tallac")
+        val peerPage = UmshKey.PeerPage("tallac", Destination.Peers)
+        stack(Destination.Peers).add(peerPage)
+        shell.openManageDevice(target, Destination.Peers)
+        val manage = UmshKey.ManageDevice(target, Destination.Peers)
+        shell.openManageCategory(manage, UlcpManageCategory.STATISTICS)
+        shell.openManageCategory(manage, UlcpManageCategory.STATISTICS)
+        assertEquals(
+            listOf(UmshKey.PeersRoot, peerPage, manage, UmshKey.ManageCategory(target, UlcpManageCategory.STATISTICS, Destination.Peers)),
+            stack(Destination.Peers).toList(),
+        )
+        shell.openNeighbors(manage)
+        assertEquals(manage, stack(Destination.Peers)[2])
+        assertEquals(UmshKey.Neighbors("tallac", Destination.Peers), stack(Destination.Peers).last())
+        shell.openManageDfu(target)
+        assertEquals(UmshKey.ManageDfu(target), shell.appStack.last())
+
+        // Above the shell (Radio Detail there), on the app stack.
+        shell.openManageDevice(ManageTarget.Radio("link-1"), null)
+        assertEquals(UmshKey.ManageDevice(ManageTarget.Radio("link-1"), null), shell.appStack.last())
+
+        // The node removed: every page about it closes, Manage device included.
+        shell.closePeerPagesNotIn(emptySet())
+        assertEquals(listOf(UmshKey.PeersRoot), stack(Destination.Peers).toList())
+    }
+
+    /** Another radio held, or none: pages on the radio before close, with what is above them; a peer's stay. */
+    @Test
+    fun radioManagementClosesWhenTheRadioChanges() {
+        val radio = ManageTarget.Radio("link-1")
+        stack(Destination.Settings).addAll(
+            listOf(
+                UmshKey.RadioDetail,
+                UmshKey.ManageDevice(radio, Destination.Settings),
+                UmshKey.ManageCategory(radio, UlcpManageCategory.POWER, Destination.Settings),
+            ),
+        )
+        shell.appStack.addAll(listOf(UmshKey.RadioDetail, UmshKey.ManageDevice(radio, null), UmshKey.ManageDfu(radio)))
+        val peer = UmshKey.ManageDevice(ManageTarget.Peer("tallac"), Destination.Peers)
+        stack(Destination.Peers).add(peer)
+
+        shell.closeRadioManagementNotFor("link-1")
+        assertEquals(4, stack(Destination.Settings).size)
+        assertEquals(4, shell.appStack.size)
+
+        shell.closeRadioManagementNotFor("link-2")
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.RadioDetail), stack(Destination.Settings).toList())
+        assertEquals(listOf(UmshKey.Shell, UmshKey.RadioDetail), shell.appStack.toList())
+        assertEquals(listOf(UmshKey.PeersRoot, peer), stack(Destination.Peers).toList())
+    }
+
+    /**
+     * A Wi-Fi network dialog opens above the shell once, with the name as
+     * hex; on a radio, it closes with the radio's other management pages,
+     * and on a node, it stays with the node.
+     */
+    @Test
+    fun aWifiNetworkDialogOpensOnceAndClosesWithItsRadio() {
+        val radio = ManageTarget.Radio("link-1")
+        val node = ManageTarget.Peer("tallac")
+        stack(Destination.Settings).addAll(
+            listOf(UmshKey.RadioDetail, UmshKey.ManageCategory(radio, UlcpManageCategory.WIFI, Destination.Settings)),
+        )
+        val office = "Field Office".toByteArray()
+        shell.openWifiNetwork(radio, office, WifiDialogKind.Join, 0b1100)
+        shell.openWifiNetwork(radio, office, WifiDialogKind.Join, 0b1100)
+        val dialog = UmshKey.ManageWifiNetwork(radio, "4669656c64204f6666696365", WifiDialogKind.Join, 0b1100)
+        assertEquals(listOf(UmshKey.Shell, dialog), shell.appStack.toList())
+
+        shell.closeRadioManagementNotFor("link-1")
+        assertEquals(listOf(UmshKey.Shell, dialog), shell.appStack.toList())
+        shell.closeRadioManagementNotFor("link-2")
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.RadioDetail), stack(Destination.Settings).toList())
+
+        shell.openWifiNetwork(node, ByteArray(0), WifiDialogKind.Add)
+        shell.closeRadioManagementNotFor(null)
+        assertEquals(listOf(UmshKey.Shell, UmshKey.ManageWifiNetwork(node, "", WifiDialogKind.Add)), shell.appStack.toList())
+        shell.closePeerPagesNotIn(emptySet())
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+    }
+
+    /** A key's category is saved by name; one this build does not know restores rather than failing the stack. */
+    @Test
+    fun aCategoryKeyRoundTrips() {
+        val key: UmshKey = UmshKey.ManageCategory(ManageTarget.Radio("link-1"), UlcpManageCategory.GNSS, Destination.Settings)
+        val json = kotlinx.serialization.json.Json.encodeToString(UmshKey.serializer(), key)
+        assertEquals(key, kotlinx.serialization.json.Json.decodeFromString(UmshKey.serializer(), json))
+        val unknown = json.replace("GNSS", "TELEPATHY")
+        assertEquals(
+            UmshKey.ManageCategory(ManageTarget.Radio("link-1"), UlcpManageCategory.POWER, Destination.Settings),
+            kotlinx.serialization.json.Json.decodeFromString(UmshKey.serializer(), unknown),
+        )
+    }
+
+    /**
+     * Choose on map from an Identity page: the picker opens above the
+     * shell once, and the place it chose waits for that page alone, which
+     * takes it once (§2.3).
+     */
+    @Test
+    fun aChosenPlaceGoesBackToThePageThatOpenedThePicker() {
+        val target = ManageTarget.Peer("tallac")
+        val identity = UmshKey.ManageCategory(target, UlcpManageCategory.IDENTITY, Destination.Peers)
+        val elsewhere = UmshKey.ManageCategory(target, UlcpManageCategory.IDENTITY, Destination.Map)
+        assertFalse(identity.resultOrigin == elsewhere.resultOrigin)
+        shell.openPlacePicker(identity.resultOrigin, 44.05, -123.09, 5)
+        shell.openPlacePicker(identity.resultOrigin, 44.05, -123.09, 5)
+        val picker = UmshKey.PlacePicker(identity.resultOrigin, 44.05, -123.09, 5)
+        assertEquals(listOf(UmshKey.Shell, picker), shell.appStack.toList())
+
+        shell.deliverPlace(picker, 44.0521234, -123.0868765, 4)
+
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        assertEquals(null, shell.takeResult(elsewhere.resultOrigin))
+        assertEquals(null, shell.takeScan(ScanTarget.Root, Destination.Peers))
+        assertEquals(PendingResult.Place(identity.resultOrigin, 44.0521234, -123.0868765, 4), shell.result(identity.resultOrigin))
+        assertEquals(PendingResult.Place(identity.resultOrigin, 44.0521234, -123.0868765, 4), shell.takeResult(identity.resultOrigin))
+        assertEquals(null, shell.takeResult(identity.resultOrigin))
+    }
+
+    /** The zone list pushes above the Time page on its stack; a zone chosen closes it and waits for that page. */
+    @Test
+    fun aChosenZoneGoesBackToTheTimePageBeneath() {
+        val target = ManageTarget.Radio("link-1")
+        val time = UmshKey.ManageCategory(target, UlcpManageCategory.TIME, Destination.Settings)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, UmshKey.ManageDevice(target, Destination.Settings), time))
+        shell.openTimeZones(time, "PST8PDT,M3.2.0,M11.1.0")
+        val list = UmshKey.ManageTimeZones(target, Destination.Settings, "PST8PDT,M3.2.0,M11.1.0")
+        assertEquals(list, stack(Destination.Settings).last())
+
+        shell.deliverZone(list, "CET-1CEST,M3.5.0,M10.5.0/3")
+
+        assertEquals(time, stack(Destination.Settings).last())
+        assertEquals(PendingResult.Zone(time.resultOrigin, "CET-1CEST,M3.5.0,M10.5.0/3"), shell.takeResult(time.resultOrigin))
+    }
+
+    /** A radio's zone list closes with its other management pages when the radio changes. */
+    @Test
+    fun aRadiosZoneListClosesWhenTheRadioChanges() {
+        val target = ManageTarget.Radio("link-1")
+        val time = UmshKey.ManageCategory(target, UlcpManageCategory.TIME, Destination.Settings)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, time, UmshKey.ManageTimeZones(target, Destination.Settings, "UTC0")))
+        shell.closeRadioManagementNotFor("link-2")
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.RadioDetail), stack(Destination.Settings).toList())
+    }
+
+    /**
+     * The radio changes under an Identity page with its picker open: the
+     * page closes, then its picker, and a place left for a page that is
+     * gone is dropped rather than taken by the next page of that name.
+     */
+    @Test
+    fun aPickerAndItsPlaceGoWithThePageThatOpenedIt() {
+        val target = ManageTarget.Radio("link-1")
+        val identity = UmshKey.ManageCategory(target, UlcpManageCategory.IDENTITY, Destination.Settings)
+        val other = UmshKey.ManageCategory(ManageTarget.Peer("tallac"), UlcpManageCategory.IDENTITY, Destination.Peers)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, UmshKey.ManageDevice(target, Destination.Settings), identity))
+        stack(Destination.Peers).add(other)
+        shell.openPlacePicker(identity.resultOrigin, 44.05, -123.09, 5)
+        val picker = UmshKey.PlacePicker(identity.resultOrigin, 44.05, -123.09, 5)
+        assertFalse(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertEquals(listOf(UmshKey.Shell, picker), shell.appStack.toList())
+
+        shell.closeRadioManagementNotFor("link-2")
+        assertTrue(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertFalse(shell.holdsOrphanedResults)
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+
+        // A place delivered for another page waits while that page stays, and goes with it.
+        shell.deliverPlace(UmshKey.PlacePicker(other.resultOrigin, null, null, null), 1.0, 2.0, null)
+        shell.closeOrphanedResults()
+        assertEquals(PendingResult.Place(other.resultOrigin, 1.0, 2.0, null), shell.result(other.resultOrigin))
+        stack(Destination.Peers).remove(other)
+        assertTrue(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertEquals(null, shell.pendingResult)
+
+        // A scan is not a page's, so it stays.
+        shell.deliverScan(UmshKey.Scanner(ScanTarget.Root, Destination.Peers), "umsh:x")
+        shell.closeOrphanedResults()
+        assertEquals("umsh:x", shell.pendingScan?.text)
+    }
+
+    /** The new keys survive a restore, as every key does. */
+    @Test
+    fun thePickerAndZoneListKeysRoundTrip() {
+        val json = kotlinx.serialization.json.Json
+        listOf<UmshKey>(
+            UmshKey.PlacePicker("manage/Peers/peer:x/IDENTITY", null, null, null),
+            UmshKey.PlacePicker("manage/app/radio:l/IDENTITY", 44.05, -123.09, 5),
+            UmshKey.ManageTimeZones(ManageTarget.Peer("x"), null, "UTC0"),
+            UmshKey.ManageWifiNetwork(ManageTarget.Peer("x"), "4669656c64204f6666696365", WifiDialogKind.Edit),
+            UmshKey.ManageWifiNetwork(ManageTarget.Radio("l"), "", WifiDialogKind.Add, 0b1100),
+        ).forEach { key -> assertEquals(key, json.decodeFromString(UmshKey.serializer(), json.encodeToString(UmshKey.serializer(), key))) }
+    }
+
+    /**
+     * Update based on location from a Repeater page: Regions for this
+     * place opens above the shell once; Choose on map's place goes back
+     * to the dialog, not the page; an accepted list closes the dialog
+     * (with a picker above it) and waits for that page alone (§2.3).
+     */
+    @Test
+    fun aSuggestionsRegionsGoBackToTheRepeaterPage() {
+        val target = ManageTarget.Peer("tallac")
+        val repeater = UmshKey.ManageCategory(target, UlcpManageCategory.REPEATER, Destination.Peers)
+        stack(Destination.Peers).addAll(listOf(UmshKey.ManageDevice(target, Destination.Peers), repeater))
+        val request = RegionRequest(listOf("OR", "SJC"), "4f52", offersPhone = false)
+        shell.openRegionSuggestion(repeater, request)
+        shell.openRegionSuggestion(repeater, request)
+        val suggestion = UmshKey.RegionSuggestion(repeater.resultOrigin, request)
+        assertEquals(listOf(UmshKey.Shell, suggestion), shell.appStack.toList())
+
+        shell.openPlacePicker(suggestion.pickerOrigin, null, null, null)
+        shell.closeOrphanedResults()
+        assertEquals(3, shell.appStack.size)
+        shell.deliverPlace(shell.appStack.last() as UmshKey.PlacePicker, 37.5, -122.2, null)
+        assertEquals(null, shell.result(repeater.resultOrigin))
+        assertEquals(PendingResult.Place(suggestion.pickerOrigin, 37.5, -122.2, null), shell.takeResult(suggestion.pickerOrigin))
+
+        shell.openPlacePicker(suggestion.pickerOrigin, null, null, null)
+        val outcome = RegionsOutcome(listOf("OR", "SJC", "EUG"), "4f52", request.regions, request.defaultRegion)
+        shell.deliverRegions(suggestion, outcome)
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        assertEquals(PendingResult.Regions(repeater.resultOrigin, outcome), shell.takeResult(repeater.resultOrigin))
+    }
+
+    /** A suggestion, its picker and a list it left go with the Repeater page that opened it. */
+    @Test
+    fun aSuggestionGoesWithTheRepeaterPageThatOpenedIt() {
+        val target = ManageTarget.Radio("link-1")
+        val repeater = UmshKey.ManageCategory(target, UlcpManageCategory.REPEATER, Destination.Settings)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, repeater))
+        val request = RegionRequest(emptyList(), null, offersPhone = true)
+        shell.openRegionSuggestion(repeater, request)
+        val suggestion = shell.appStack.last() as UmshKey.RegionSuggestion
+        shell.openPlacePicker(suggestion.pickerOrigin, null, null, null)
+        assertFalse(shell.holdsOrphanedResults)
+
+        shell.closeRadioManagementNotFor("link-2")
+        assertTrue(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+
+        // A place on its way back to the suggestion when the page goes: dropped with it, in one pass.
+        stack(Destination.Settings).add(repeater)
+        shell.openRegionSuggestion(repeater, request)
+        shell.openPlacePicker(suggestion.pickerOrigin, null, null, null)
+        shell.deliverPlace(shell.appStack.last() as UmshKey.PlacePicker, 37.5, -122.2, null)
+        shell.closeRadioManagementNotFor("link-2")
+        shell.closeOrphanedResults()
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        assertEquals(null, shell.pendingResult)
+        assertFalse(shell.holdsOrphanedResults)
+
+        stack(Destination.Settings).add(repeater)
+        shell.openRegionSuggestion(repeater, request)
+        shell.deliverRegions(shell.appStack.last() as UmshKey.RegionSuggestion, RegionsOutcome(listOf("EUG"), null, emptyList(), null))
+        stack(Destination.Settings).remove(repeater)
+        shell.closeOrphanedResults()
+        assertEquals(null, shell.pendingResult)
+    }
+
+    /** MeshCore pushes above its Repeater page on the same stack, and closes with its radio. */
+    @Test
+    fun meshCorePushesAboveItsRepeaterPage() {
+        val target = ManageTarget.Radio("link-1")
+        val repeater = UmshKey.ManageCategory(target, UlcpManageCategory.REPEATER, Destination.Settings)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, repeater))
+        shell.openMeshCore(repeater)
+        shell.openMeshCore(repeater)
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.RadioDetail, repeater, UmshKey.ManageMeshCore(target, Destination.Settings)), stack(Destination.Settings).toList())
+        shell.closeRadioManagementNotFor("link-2")
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.RadioDetail), stack(Destination.Settings).toList())
+    }
+
+    /** P4j's keys survive a restore, as every key does, request and all. */
+    @Test
+    fun theMeshCoreAndSuggestionKeysRoundTrip() {
+        val json = kotlinx.serialization.json.Json
+        listOf<UmshKey>(
+            UmshKey.ManageMeshCore(ManageTarget.Peer("x"), Destination.Peers),
+            UmshKey.ManageMeshCore(ManageTarget.Radio("l"), null),
+            UmshKey.RegionSuggestion("manage/Peers/peer:x/REPEATER", RegionRequest(emptyList(), null)),
+            UmshKey.RegionSuggestion(
+                "manage/app/radio:l/REPEATER",
+                RegionRequest(listOf("OR", "Bay Area"), "4f52", "a1b2c3d4e5", 44.05, -123.09, 44.1, -123.0, 48, offersPhone = true),
+            ),
+        ).forEach { key -> assertEquals(key, json.decodeFromString(UmshKey.serializer(), json.encodeToString(UmshKey.serializer(), key))) }
+        val outcome = RegionsOutcome(listOf("EUG"), "4555", listOf("OR"), null)
+        assertEquals(outcome, json.decodeFromString(RegionsOutcome.serializer(), json.encodeToString(RegionsOutcome.serializer(), outcome)))
+    }
+
+    /**
+     * Device setup (P4k): the flow opens once; Manage device over its
+     * device, with its categories, and Regions for this place over its
+     * form, sit above it on the app stack, and all of them close (the flow
+     * stays) once the flow lets its device go. Regions for the form goes
+     * back to it while the flow is open, and is an orphan once it is not.
+     */
+    @Test
+    fun setupPagesCloseWithTheSetupDevice() {
+        shell.openDeviceSetup()
+        shell.openDeviceSetup()
+        assertEquals(listOf(UmshKey.Shell, UmshKey.DeviceSetup), shell.appStack.toList())
+        assertFalse(shell.showsSetupManagement)
+
+        shell.openSetupManagement()
+        val manage = UmshKey.ManageDevice(ManageTarget.Setup, null)
+        assertTrue(shell.showsSetupManagement)
+        shell.openManageCategory(manage, UlcpManageCategory.IDENTITY)
+        assertEquals(
+            listOf(UmshKey.Shell, UmshKey.DeviceSetup, manage, UmshKey.ManageCategory(ManageTarget.Setup, UlcpManageCategory.IDENTITY, null)),
+            shell.appStack.toList(),
+        )
+        // A peer's management elsewhere is not the setup's.
+        stack(Destination.Peers).add(UmshKey.ManageDevice(ManageTarget.Peer("tallac"), Destination.Peers))
+
+        shell.closeSetupPages()
+        assertEquals(listOf(UmshKey.Shell, UmshKey.DeviceSetup), shell.appStack.toList())
+        assertFalse(shell.showsSetupManagement)
+        assertEquals(2, stack(Destination.Peers).size)
+
+        val request = RegionRequest(listOf("OR"), null, offersPhone = true)
+        shell.openSetupRegionSuggestion(request)
+        val suggestion = UmshKey.RegionSuggestion(SETUP_FORM_ORIGIN, request)
+        assertEquals(suggestion, shell.appStack.last())
+        assertFalse("the form is open", shell.holdsOrphanedResults)
+        shell.deliverRegions(suggestion, RegionsOutcome(listOf("OR", "EUG"), null, request.regions, request.defaultRegion))
+        assertEquals(listOf(UmshKey.Shell, UmshKey.DeviceSetup), shell.appStack.toList())
+        assertTrue(shell.result(SETUP_FORM_ORIGIN) is PendingResult.Regions)
+
+        // Regions for this place over the form closes with the device too.
+        shell.openSetupRegionSuggestion(request)
+        shell.closeSetupPages()
+        assertEquals(listOf(UmshKey.Shell, UmshKey.DeviceSetup), shell.appStack.toList())
+
+        // The flow gone: what waited for its form is an orphan.
+        shell.appStack.removeAt(shell.appStack.lastIndex)
+        assertTrue(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertEquals(null, shell.result(SETUP_FORM_ORIGIN))
     }
 }

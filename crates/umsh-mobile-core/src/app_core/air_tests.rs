@@ -757,6 +757,13 @@ async fn the_managed_repeater_is_managed_across_the_mesh() {
     assert_eq!(device.snapshot().link, MobileManagementLink::Mesh);
     assert_eq!(device.load_card().await, Ok(MobileManagementOutcome::Done));
     assert!(device.snapshot().card_is_fresh);
+    // It forwards MeshCore too, so Repeater offers that page.
+    assert!(
+        device
+            .snapshot()
+            .card
+            .is_some_and(|card| card.supports_meshcore_forwarder)
+    );
     assert_eq!(
         device.refresh_category(UlcpManageCategory::Identity).await,
         Ok(MobileManagementOutcome::Done)
@@ -866,6 +873,36 @@ async fn the_managed_repeater_is_managed_across_the_mesh() {
             .iter()
             .any(|network| network.ssid == b"Field Office")
     );
+    // Joined over the mesh, the station is on the network, not still looking.
+    assert_eq!(
+        device.refresh_category(UlcpManageCategory::Wifi).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+    let link = device
+        .snapshot()
+        .readings
+        .into_iter()
+        .find(|reading| reading.category == UlcpManageCategory::Wifi)
+        .and_then(|reading| reading.properties.wifi_link)
+        .map(|link| link.state);
+    assert_eq!(link, Some(2), "Up");
+    // On the network, it holds the address the network gave it.
+    assert_eq!(
+        device.refresh_category(UlcpManageCategory::Network).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+    let held = device
+        .snapshot()
+        .readings
+        .into_iter()
+        .find(|reading| reading.category == UlcpManageCategory::Network)
+        .and_then(|reading| reading.properties.ipv4_address)
+        .map(|held| (held.address, held.prefix, held.gateway));
+    assert_eq!(
+        held,
+        Some((vec![192, 168, 8, 42], 24, vec![192, 168, 8, 1])),
+        "a single value, not a table item"
+    );
 
     staged.air.set_remote_device_reachable(false);
     assert_eq!(
@@ -940,15 +977,19 @@ async fn a_left_channel_is_no_longer_heard_and_keeps_no_row() {
     );
 }
 
+/// How long a solicitation naming one node waits for its answer, which that
+/// node sends without a hold.
+const ONE_NODE_ANSWERS: Duration = Duration::from_secs(10);
+
 /// Wait until a staged node's identity, heard after the clock moved, is
 /// stored.
-async fn identity_heard(staged: &Staged, what: &str, address: Option<&str>) {
+async fn identity_heard(staged: &Staged, what: &str, address: Option<&str>, limit: Duration) {
     let store = staged.core.store.clone();
     let owner = staged.owner.clone();
     let since = super::Clock::now_ms(&*staged.core.clock);
     staged
         .core
-        .until(what, |_| {
+        .until_within(what, limit, |_| {
             store.list_nodes(owner.clone()).unwrap().iter().any(|node| {
                 address.is_none_or(|address| node.public_address == address)
                     && node.advertisement_received_at_ms == Some(since)
@@ -969,7 +1010,13 @@ async fn a_staged_node_answers_identify_and_discover() {
         .fetch_identity(speaker.clone())
         .await
         .unwrap();
-    identity_heard(&staged, "the speaker's identity", Some(&speaker)).await;
+    identity_heard(
+        &staged,
+        "the speaker's identity",
+        Some(&speaker),
+        ONE_NODE_ANSWERS,
+    )
+    .await;
 
     staged.core.clock.advance(1_000);
     staged
@@ -978,7 +1025,17 @@ async fn a_staged_node_answers_identify_and_discover() {
         .discover(None, None, Vec::new())
         .await
         .unwrap();
-    identity_heard(&staged, "a nearby identity", None).await;
+    // Every staged node holds its reply to an unfiltered solicitation for a
+    // random spread across the response window, so the first may come at
+    // its very end.
+    let window = Duration::from_millis(umsh_node::identity_responder::RESPONSE_MAX_DELAY_MS.into());
+    identity_heard(
+        &staged,
+        "a nearby identity",
+        None,
+        window + ONE_NODE_ANSWERS,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -997,7 +1054,13 @@ async fn a_channel_member_answers_by_its_hint() {
         .request_member_identity(address, hint)
         .await
         .unwrap();
-    identity_heard(&staged, "the member's identity", Some(&speaker)).await;
+    identity_heard(
+        &staged,
+        "the member's identity",
+        Some(&speaker),
+        ONE_NODE_ANSWERS,
+    )
+    .await;
 }
 
 // --- Chat over the air. ---
@@ -1178,6 +1241,91 @@ async fn a_failed_message_resent_in_place_is_moved_before_the_answer() {
             && message.delivery_state == Some(crate::MobileStoredChatDeliveryState::Acknowledged)
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_failed_edit_resent_reaches_a_peer_that_has_the_original() {
+    use super::{MobileAppChatRequest, MobileAppResent};
+    use crate::MobileStoredChatDeliveryState as Delivery;
+    let staged = Staged::new().await;
+    let speaker = staged_speaker_address();
+    staged
+        .core
+        .core
+        .send_chat(
+            speaker.clone(),
+            MobileAppChatRequest::Typed {
+                text: "Meet at five".into(),
+                forward_secret: Some(false),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sent = until_stored(&staged, &speaker, "the original acknowledged", |message| {
+        message.body == "Meet at five" && message.delivery_state == Some(Delivery::Acknowledged)
+    })
+    .await;
+    staged.air.set_transmissions_failing(true);
+    staged
+        .core
+        .core
+        .send_chat(
+            speaker.clone(),
+            MobileAppChatRequest::Edit {
+                message: sent.reference.clone(),
+                text: "Meet at six".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    until_stored(&staged, &speaker, "the edit failing", |message| {
+        message.reference == sent.reference
+            && message.is_edited
+            && matches!(
+                message.delivery_state,
+                Some(Delivery::Failed | Delivery::Undelivered)
+            )
+    })
+    .await;
+    staged.air.set_transmissions_failing(false);
+    assert_eq!(
+        staged
+            .core
+            .core
+            .resend(speaker.clone(), sent.reference.clone(), false)
+            .await,
+        Ok(MobileAppResent::InPlace)
+    );
+    // The peer holding the original takes the resend as its edit.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let heard = staged.air.peer_heard().await.unwrap();
+        if heard
+            .iter()
+            .any(|message| message.body == "Meet at six" && message.is_edited)
+        {
+            // The lost edit's wire ID leaves a gap; one message stands.
+            let present = heard.iter().filter(|message| {
+                message.presence == crate::mobile_chat::MobileChatPresence::Present
+            });
+            assert_eq!(present.count(), 1, "one message, edited: {heard:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the peer never took the edit: {heard:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resent = until_stored(&staged, &speaker, "the edit acknowledged", |message| {
+        message.reference == sent.reference
+            && message.delivery_state == Some(Delivery::Acknowledged)
+    })
+    .await;
+    assert_eq!(resent.body, "Meet at six");
+    assert_eq!(resent.original_body.as_deref(), Some("Meet at five"));
 }
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
