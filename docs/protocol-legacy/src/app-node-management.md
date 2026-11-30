@@ -241,6 +241,21 @@ Retained entries do not survive a reset. A reset command retransmitted
 after it has already acted is therefore executed again—with the same
 result.
 
+### Administrator Frame Counters {#admin-counters}
+
+The MAC layer's guarantee that a request frame is never received twice
+rests on the administrator's frame counter only moving forward. An
+administrator that loses its counter state restarts below the receive
+baseline each device holds for it, and a
+[counter resynchronization](security.md#counter-resynchronization) to
+that lower counter would accept every counter in between again,
+including requests captured on the air before the loss. A device therefore MUST NOT resynchronize the receive baseline
+of a listed administrator to a counter that is not ahead of it. An
+administrator that restarts below its baseline is refused until its
+counter passes that baseline, or until it is listed under a new key.
+An administrator MUST persist its frame counter as the MAC layer
+requires, and SHOULD treat the loss of that state as the loss of the key.
+
 ## Reading Large Values {#cursors}
 
 A read whose response does not fit one payload is completed across

@@ -175,6 +175,16 @@ impl<
             .await
     }
 
+    /// Let a counter resynchronization move `key`'s receive baseline forward
+    /// only, or anywhere again ([`Mac::set_forward_resync_only`]). Returns
+    /// whether `key` is a registered peer.
+    pub async fn set_forward_resync_only(&self, key: &PublicKey, forward_only: bool) -> bool {
+        self.mac
+            .borrow_mut()
+            .await
+            .set_forward_resync_only(key, forward_only)
+    }
+
     /// Registers or refreshes a contact the application holds.
     pub async fn add_peer(&self, key: PublicKey) -> Result<PeerId, AddPeerError> {
         self.mac.borrow_mut().await.add_peer(key)

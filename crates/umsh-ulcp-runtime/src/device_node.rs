@@ -764,6 +764,16 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
                 let _ = registered.push(*public_key);
             }
         }
+        // An administrator's requests change the device, so a replay of one
+        // must never be accepted again. A counter resynchronization moves an
+        // administrator's baseline forward only: one that lost its counter
+        // state and restarted below it is not heard again until its counter
+        // passes that baseline, or until it is listed under a new key.
+        for public_key in registered.iter() {
+            let administrator = snapshot.admins.contains(public_key);
+            mac.set_forward_resync_only(&PublicKey(*public_key), administrator)
+                .await;
+        }
         // Restore persisted RX replay baselines for the registered peers
         // now rather than on each one's first frame. Optional: the MAC
         // restores a registered peer's baseline before judging its first

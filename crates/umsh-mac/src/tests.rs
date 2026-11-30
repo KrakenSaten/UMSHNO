@@ -6129,6 +6129,137 @@ fn verify_frame_outside_the_window_adopts_its_counter_on_ack() {
     assert!(delivered.is_empty());
 }
 
+/// The Verify Frame of a peer marked forward-only that restarted below its
+/// baseline is answered, but its counter does not become the baseline when
+/// the answer is acknowledged.
+#[test]
+fn verify_frame_behind_a_forward_only_baseline_is_not_adopted_on_ack() {
+    let remote = DummyIdentity::new([0xAB; 32]);
+    let keys = PairwiseKeys {
+        k_enc: [1; 32],
+        k_mic: [2; 32],
+    };
+    let (mut mac, local_id, receipt, trailer) = pending_request_to(&remote, &keys);
+    assert!(mac.set_forward_resync_only(remote.public_key(), true));
+    mac.rx_windows_mut()
+        .get_mut(remote.public_key())
+        .unwrap()
+        .replay_window
+        .reset(10_000, 1);
+    let dst_hint = mac
+        .identity(local_id)
+        .unwrap()
+        .identity()
+        .public_key()
+        .hint();
+
+    let _ = receive_verify_frame(
+        &mut mac,
+        local_id,
+        &remote,
+        &keys,
+        trailer[..4].try_into().unwrap(),
+        7,
+        40,
+    );
+    while block_on(mac.transmit_next(&mut |_, _| {}))
+        .unwrap()
+        .is_some()
+    {}
+    let answer_trailer = mac.ack_trailer_for_test(local_id, &receipt);
+    mac.radio_mut().queue_received_mac_ack(answer_trailer);
+    let _ = block_on(mac.receive_one(|_, _| {})).unwrap();
+
+    // The baseline did not move back: a frame captured before the restart
+    // stays spent, and the restarted counter is still refused.
+    for (counter, payload) in [(9_000, b"captured".as_slice()), (42, b"behind")] {
+        mac.radio_mut().queue_received_unicast_with_counter(
+            &remote, &keys, &dst_hint, payload, false, counter,
+        );
+        let (delivered, _) = receive_and_collect(&mut mac);
+        assert!(delivered.is_empty(), "counter {counter} was accepted");
+    }
+    assert_eq!(
+        mac.rx_windows()
+            .get(remote.public_key())
+            .unwrap()
+            .replay_window
+            .last_accepted,
+        10_000
+    );
+}
+
+/// A peer that lost its counter state restarts below the baseline it left.
+/// Resynchronizing to its new counter accepts again every counter in
+/// between, and with them any frame captured before the loss—an
+/// administrator's request among them. A peer marked forward-only is not
+/// moved back: the answer to the probe sets nothing, captured frames stay
+/// spent, and the peer is heard again once its counter passes the old
+/// baseline.
+#[test]
+fn a_forward_only_peer_is_never_resynchronized_backward() {
+    for forward_only in [false, true] {
+        let (mut mac, _, remote, _, keys, dst_hint) = desynchronized_peer();
+        assert!(mac.set_forward_resync_only(remote.public_key(), forward_only));
+
+        // The restarted sender's first frame prompts a probe, and it answers.
+        mac.radio_mut().queue_received_unicast_with_counter(
+            &remote,
+            &keys,
+            &dst_hint,
+            b"after restart",
+            false,
+            7,
+        );
+        assert!(!block_on(mac.receive_one(|_, _| {})).unwrap());
+        let queued = mac
+            .tx_queue_mut()
+            .pop_next()
+            .expect("counter resync should queue an echo request");
+        let nonce = match decrypt_unicast_payload(queued.frame.as_slice(), &keys).as_slice() {
+            [payload_type, 4, a, b, c, d] if *payload_type == PayloadType::MacCommand as u8 => {
+                u32::from_be_bytes([*a, *b, *c, *d])
+            }
+            other => panic!("unexpected echo request payload: {other:?}"),
+        };
+        let response = encode_echo_command_payload(5, &nonce.to_be_bytes());
+        mac.radio_mut()
+            .queue_received_unicast_with_counter(&remote, &keys, &dst_hint, &response, false, 8);
+        let _ = receive_and_collect(&mut mac);
+
+        // A frame captured before the restart, its counter spent.
+        mac.radio_mut().queue_received_unicast_with_counter(
+            &remote,
+            &keys,
+            &dst_hint,
+            b"captured",
+            false,
+            9_000,
+        );
+        let (delivered, _) = receive_and_collect(&mut mac);
+        if forward_only {
+            assert!(delivered.is_empty(), "a captured frame was accepted again");
+        } else {
+            // What the mark prevents: the ordinary peer was moved back to 8,
+            // and the captured frame came in again.
+            assert_eq!(delivered, [b"captured".to_vec()]);
+            continue;
+        }
+
+        // Past the old baseline, the peer is heard again.
+        mac.radio_mut().queue_received_unicast_with_counter(
+            &remote,
+            &keys,
+            &dst_hint,
+            b"caught up",
+            false,
+            10_001,
+        );
+        let (delivered, _) = receive_and_collect(&mut mac);
+        assert_eq!(delivered, [b"caught up".to_vec()]);
+    }
+}
+
 #[test]
 fn verify_frame_inside_the_window_follows_the_ordinary_rules() {
     let remote = DummyIdentity::new([0xAB; 32]);
