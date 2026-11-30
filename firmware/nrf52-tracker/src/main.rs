@@ -133,7 +133,9 @@ compile_error!(
 
 #[cfg(target_os = "none")]
 mod firmware {
-    use super::ble_security::{PairingFailureClass, PairingRuntime, pairing_enabled};
+    use super::ble_security::{
+        PairingFailureClass, PairingRuntime, pairing_enabled, pairing_meets_policy,
+    };
     use super::ble_store::{self, Snapshot, StoredBond};
     use super::proto_store;
     use super::transport_policy::{Transport, generation_checked};
@@ -3045,12 +3047,42 @@ mod firmware {
                     debug_log(format_args!("disconnected reason={reason:?}"));
                     break;
                 }
-                Either3::First(GattConnectionEvent::PairingComplete { bond, .. }) => {
+                Either3::First(GattConnectionEvent::PairingComplete {
+                    security_level,
+                    bond,
+                }) => {
                     debug_log(format_args!(
-                        "pairing-complete bond={} table_match={}",
+                        "pairing-complete bond={} table_match={} level={:?}",
                         bond.is_some(),
                         conn.raw().is_bonded_peer(),
+                        security_level,
                     ));
+                    // A central that claims no IO gets Just Works whatever
+                    // this device asks for. With a PIN set, that pairing
+                    // is refused: the bond is dropped before anything
+                    // persists it, and the window stays as it was.
+                    if !pairing_meets_policy(
+                        PAIRING_PIN.load(Ordering::Acquire) != u32::MAX,
+                        security_level == SecurityLevel::EncryptedAuthenticated,
+                    ) {
+                        let identity = bond
+                            .as_ref()
+                            .map(|bond| bond.identity)
+                            .unwrap_or_else(|| conn.raw().peer_identity());
+                        match stack.remove_bond_information(identity) {
+                            Ok(()) => {
+                                debug_log(format_args!("pairing unauthenticated bond remove=ok"))
+                            }
+                            Err(error) => debug_log(format_args!(
+                                "pairing unauthenticated bond remove=FAILED error={error:?}"
+                            )),
+                        }
+                        debug_log(format_args!(
+                            "disconnect initiated by unauthenticated pairing with a PIN set"
+                        ));
+                        conn.raw().disconnect();
+                        break;
+                    }
                     if let Some(bond) = bond {
                         if !bond_identity_is_persistable(&bond) {
                             debug_log(format_args!("pairing bond identity=incomplete"));

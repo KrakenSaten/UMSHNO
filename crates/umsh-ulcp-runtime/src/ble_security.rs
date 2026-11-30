@@ -43,6 +43,22 @@ pub const fn pairing_enabled(pairing_mode: bool, pin_configured: bool, locked_ou
     pairing_mode && (!pin_configured || !locked_out)
 }
 
+/// Whether a completed pairing may keep its bond.
+///
+/// A configured PIN makes the device ask for Passkey Entry, but the central
+/// declares its own IO capabilities, and one that claims to have none gets
+/// Just Works: an encrypted link that nobody authenticated. So the
+/// device's IO capabilities do not decide the result; the level the
+/// pairing reached does. With a PIN configured, only an authenticated
+/// pairing is kept, and anything less is refused as a policy rejection,
+/// which does not count toward the lockout.
+///
+/// Bonds made before a PIN was configured are not pairings and are not
+/// judged here; they keep working.
+pub const fn pairing_meets_policy(pin_configured: bool, authenticated: bool) -> bool {
+    !pin_configured || authenticated
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingFailureClass {
     ConfirmValue,
@@ -137,6 +153,17 @@ pub const fn record_pairing_failure(current: u8, failure: PairingFailureClass) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configured_pin_refuses_an_unauthenticated_pairing() {
+        // A central declaring NoInputNoOutput gets Just Works whatever the
+        // device asks for; with a PIN configured, that pairing is refused.
+        assert!(!pairing_meets_policy(true, false));
+        assert!(pairing_meets_policy(true, true));
+        // Without a PIN, Just Works is the documented first-pairing path.
+        assert!(pairing_meets_policy(false, false));
+        assert!(pairing_meets_policy(false, true));
+    }
 
     #[test]
     fn only_authentication_failures_advance_lockout() {

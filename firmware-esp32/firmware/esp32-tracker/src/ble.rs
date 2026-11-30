@@ -28,7 +28,9 @@ use umsh_ulcp::ble::BleLinkState;
 use umsh_ulcp::gatt;
 use umsh_ulcp_runtime::ble_controller::{self, ControllerState, Guarded, bt_hci};
 use umsh_ulcp_runtime::ble_privacy;
-use umsh_ulcp_runtime::ble_security::{PairingFailureClass, PairingRuntime, pairing_enabled};
+use umsh_ulcp_runtime::ble_security::{
+    PairingFailureClass, PairingRuntime, pairing_enabled, pairing_meets_policy,
+};
 use umsh_ulcp_runtime::driver::{self, InEvent, OutFrame};
 use umsh_ulcp_runtime::transport_policy::{Transport, generation_checked};
 use umsh_ux_display_tracker::menu::UiNotice;
@@ -1287,12 +1289,35 @@ async fn gatt_connection<C: Controller, P: PacketPool>(
                 debug_log(format_args!("disconnected reason={reason:?}"));
                 break;
             }
-            Either3::First(GattConnectionEvent::PairingComplete { bond, .. }) => {
+            Either3::First(GattConnectionEvent::PairingComplete {
+                security_level,
+                bond,
+            }) => {
                 debug_log(format_args!(
-                    "pairing-complete bond={} table_match={}",
+                    "pairing-complete bond={} table_match={} level={:?}",
                     bond.is_some(),
                     conn.raw().is_bonded_peer(),
+                    security_level,
                 ));
+                // A central that claims no IO gets Just Works whatever this
+                // device asks for. With a PIN set, that pairing is refused:
+                // the bond is dropped before anything persists it, and the
+                // window stays as it was.
+                if !pairing_meets_policy(
+                    PAIRING_PIN.load(Ordering::Acquire) != u32::MAX,
+                    security_level == SecurityLevel::EncryptedAuthenticated,
+                ) {
+                    let identity = bond
+                        .as_ref()
+                        .map(|bond| bond.identity)
+                        .unwrap_or_else(|| conn.raw().peer_identity());
+                    let _ = stack.remove_bond_information(identity);
+                    debug_log(format_args!(
+                        "disconnect initiated by unauthenticated pairing with a PIN set"
+                    ));
+                    conn.raw().disconnect();
+                    break;
+                }
                 if let Some(bond) = bond {
                     if !bond_identity_is_persistable(&bond) {
                         debug_log(format_args!("pairing bond identity=incomplete"));

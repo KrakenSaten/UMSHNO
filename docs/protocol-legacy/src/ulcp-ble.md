@@ -615,7 +615,12 @@ walking over.
   decision.
 * Devices with a pairing PIN configured (see [Pairing PIN Configuration](ulcp-ble.md#pairing-pin)) use LESC
   Passkey Entry with the configured PIN as a static passkey. New bonds
-  still **MUST** be accepted only while in pairing mode. The device
+  still **MUST** be accepted only while in pairing mode. A central that
+  declares no input or output capability gets Just Works whatever the
+  device declares, so the device **MUST** refuse any new bond whose
+  pairing did not reach an authenticated security level, and **MUST
+  NOT** grant it access. Such a refusal does not count toward the
+  lockout below. The device
   **MUST** count consecutive passkey authentication failures—pairing
   attempts that fail the LESC confirm-value or DHKey check—since
   power-on; the counter resets on a successful pairing or a power
