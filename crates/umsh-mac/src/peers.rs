@@ -1027,6 +1027,17 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
         let confirmed = peer
             .route_confirmed_ms
             .is_some_and(|at| now_ms.saturating_sub(at) <= crate::route_score::CONFIRMATION_TTL_MS);
+        // Route Retry and Trace are dynamic options: anyone who hears a
+        // frame can send a copy carrying both, and win the race to us with
+        // it. A recently confirmed route rests on an acknowledgment for a
+        // send of ours, which nobody can forge. So Route Retry holds such a
+        // route in doubt, as it does on a duplicate, rather than replacing
+        // it with a path only the option vouches for; the next route a
+        // frame offers, or a failed send of ours, settles it.
+        if offer.supersedes && confirmed && !peer.route_doubted {
+            peer.route_doubted = true;
+            return;
+        }
         let replace = offer.supersedes
             || peer.route_doubted
             || match (&peer.route, offer.score) {

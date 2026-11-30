@@ -920,6 +920,52 @@ fn an_acknowledged_route_takes_a_larger_margin_to_displace() {
     assert_eq!(registry.get(peer_id).unwrap().route, Some(better));
 }
 
+/// Route Retry and Trace are dynamic: a copy of a peer's frame that someone
+/// else sends first can carry both, with a path of its choosing. A route an
+/// acknowledgment confirmed is not replaced by such a copy; it is held in
+/// doubt, and only the next offer settles it. An unconfirmed route still
+/// gives way to a Route Retry at once, which is how a sender's recovery
+/// reaches us.
+#[test]
+fn route_retry_does_not_replace_a_confirmed_route_outright() {
+    let (mut mac, _, key, peer_id) = mac_with_keyed_peer();
+    let trusted = CachedRoute::source(&[RepeaterHint([1, 2])]).unwrap();
+    let forged = CachedRoute::source(&[RepeaterHint([0xEE, 0xEE])]).unwrap();
+    let later = CachedRoute::source(&[RepeaterHint([3, 4])]).unwrap();
+    let retry = |route: &CachedRoute| RouteOffer {
+        supersedes: true,
+        ..scored(route.clone(), -400)
+    };
+    let registry = mac.peer_registry_mut();
+    registry.offer_route(peer_id, scored(trusted.clone(), -200), 1);
+    let revision = registry.get(peer_id).unwrap().route_revision;
+    registry.confirm_route(&key, revision, 2);
+
+    // A weak path that only a Route Retry vouches for.
+    registry.offer_route(peer_id, retry(&forged), 3);
+    let info = registry.get(peer_id).unwrap();
+    assert_eq!(
+        info.route,
+        Some(trusted.clone()),
+        "the confirmed route was replaced"
+    );
+    assert!(info.route_doubted);
+
+    // In doubt, the next offer settles it.
+    registry.offer_route(peer_id, scored(later.clone(), -400), 4);
+    assert_eq!(registry.get(peer_id).unwrap().route, Some(later));
+
+    // Once the confirmation has aged out, Route Retry replaces as before.
+    let (mut mac, _, key, peer_id) = mac_with_keyed_peer();
+    let registry = mac.peer_registry_mut();
+    registry.offer_route(peer_id, scored(trusted.clone(), -200), 1);
+    let revision = registry.get(peer_id).unwrap().route_revision;
+    registry.confirm_route(&key, revision, 2);
+    let aged = 2 + crate::route_score::CONFIRMATION_TTL_MS + 1;
+    registry.offer_route(peer_id, retry(&forged), aged);
+    assert_eq!(registry.get(peer_id).unwrap().route, Some(forged));
+}
+
 /// The first copy of an ack completes the send and teaches its path. A later
 /// copy carries the same trailer, so it authenticates nothing about the path
 /// it claims, and teaches nothing.
