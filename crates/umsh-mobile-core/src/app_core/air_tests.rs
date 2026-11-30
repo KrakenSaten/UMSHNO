@@ -671,8 +671,9 @@ async fn a_canceled_mesh_exchange_ends_at_once() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// Firmware update entry across the mesh: the soft device refuses with
-/// `UNIMPLEMENTED`, and an unreachable device never confirms. The
+/// Firmware update entry across the mesh: the soft device refuses a wired
+/// mode with `UNIMPLEMENTED`, refuses a mode that may be wireless to an
+/// administrator outright, and an unreachable device never confirms. The
 /// statuses the soft device cannot answer are `dfu_outcome`'s own table
 /// test.
 #[tokio::test]
@@ -681,9 +682,17 @@ async fn mesh_dfu_entry_answers_by_the_device_status() {
     let staged = Staged::new().await;
     let device = managed_repeater(&staged).await;
     assert_eq!(
-        device.enter_dfu(UlcpDfuMode::Default).await,
+        device.enter_dfu(UlcpDfuMode::Uf2).await,
         Ok(MobileManagementOutcome::Failed {
             problem: MobileManagementProblem::DfuUnsupported
+        })
+    );
+    assert_eq!(
+        device.enter_dfu(UlcpDfuMode::Default).await,
+        Ok(MobileManagementOutcome::Failed {
+            problem: MobileManagementProblem::DfuRefused {
+                status: umsh_ulcp::Status::NOT_PERMITTED.0
+            }
         })
     );
 

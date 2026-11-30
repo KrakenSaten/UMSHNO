@@ -101,7 +101,10 @@ async fn dfu_over_mesh_waits_for_the_device_refusal_instead_of_accepting_deliver
         let result = with_mesh(
             &mut mesh,
             &mut endpoint,
-            device.enter_dfu(umsh::ulcp_wire::DfuMode::Ble),
+            // A wired mode: an administrator over the mesh may not ask
+            // for one that is or may be wireless, and the device refuses
+            // that before the platform is asked.
+            device.enter_dfu(umsh::ulcp_wire::DfuMode::Uf2),
         )
         .await;
         assert!(matches!(
