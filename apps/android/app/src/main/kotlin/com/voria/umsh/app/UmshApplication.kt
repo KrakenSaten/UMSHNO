@@ -14,29 +14,46 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.voria.umsh.BuildConfig
+import com.voria.umsh.core.MobileDeviceSetup
 import com.voria.umsh.core.MobileLogLevel
 import com.voria.umsh.core.setLogger
+import com.voria.umsh.features.devicesetup.CoreSetupSession
+import com.voria.umsh.features.devicesetup.SetupSession
+import com.voria.umsh.features.onboarding.RadioScanSource
 import com.voria.umsh.services.background.PresenceObservations
 import com.voria.umsh.services.background.RadioPresence
 import com.voria.umsh.services.background.RadioServiceController
 import com.voria.umsh.services.background.ReconnectStrategy
 import com.voria.umsh.services.background.UserStop
+import com.voria.umsh.services.external.ExternalApps
 import com.voria.umsh.services.location.PhoneLocation
 import com.voria.umsh.services.location.PhoneLocationSource
+import com.voria.umsh.services.map.MapNetwork
+import com.voria.umsh.services.map.MapStyleSource
+import com.voria.umsh.services.map.TileCache
 import com.voria.umsh.services.mobilecore.AppLog
 import com.voria.umsh.services.mobilecore.CoreLogger
 import com.voria.umsh.services.notifications.MessageNotifier
 import com.voria.umsh.services.notifications.NotificationChannels
 import com.voria.umsh.services.preferences.AppPreferences
-import com.voria.umsh.features.onboarding.RadioScanSource
+import com.voria.umsh.services.radio.AdministeredNow
+import com.voria.umsh.services.radio.AdministrativeConnector
+import com.voria.umsh.services.radio.AndroidGattPort
 import com.voria.umsh.services.radio.BleRadioScanSource
 import com.voria.umsh.services.radio.BleScanner
 import com.voria.umsh.services.radio.BluetoothAvailability
 import com.voria.umsh.services.radio.BluetoothStatus
 import com.voria.umsh.services.radio.CompanionAssociations
+import com.voria.umsh.services.radio.CompanionRadios
 import com.voria.umsh.services.radio.HostRadioConnector
+import com.voria.umsh.services.radio.RadioKind
 import com.voria.umsh.services.radio.RadioLinkFactory
 import com.voria.umsh.services.radio.RadioLinks
+import com.voria.umsh.services.radio.ScannedRadioConnector
+import com.voria.umsh.services.regions.RegionDatabaseCopy
+import com.voria.umsh.services.regions.RegionDatabaseSource
+import com.voria.umsh.services.regions.RegionService
+import java.io.File
 import java.time.Clock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,23 +124,81 @@ open class UmshApplication : Application() {
     /** The links a bound radio is reached over; tests add scripted ones. */
     protected open fun radioLinks(): RadioLinkFactory = RadioLinks(this, bluetooth, associations, preferredStrategy)
 
+    /** The device the one open administrative session holds; one per process. */
+    val administeredNow = AdministeredNow()
+
+    /** The radios that have attached as the companion (P4-D8), from the current host's preferences. */
+    private val companionRadios = MutableStateFlow<Set<String>>(emptySet())
+
     /**
      * The search Connect a radio and Choose a radio list radios from: the
      * Bluetooth scan, whose rows connect through the host. Choose a radio
-     * ([offersAssociated]) also lists the radios already associated, such
-     * as one released by choosing another (§2.2). Tests swap in a stand-in.
+     * ([offersAssociated]) also lists the associated radios this phone has
+     * used as its companion, such as one released by choosing another
+     * (§2.2), but no device associated only to be set up (P4-D8). Neither
+     * lists the device an administrative session holds. Tests swap in a
+     * stand-in.
      */
     open fun radioSearch(offersAssociated: Boolean): RadioScanSource =
         BleRadioScanSource(
             bluetooth.status,
             BleScanner(this),
-            HostRadioConnector(coreHost, associations),
+            HostRadioConnector(coreHost, associations, administeredNow),
             associated = if (offersAssociated) {
-                { associations.inventory().keys }
+                {
+                    CompanionRadios.offered(
+                        companionRadios.value,
+                        associations.inventory().keys,
+                        administeredNow.address.value,
+                    )
+                }
             } else {
                 { emptySet() }
             },
+            excluded = administeredNow::holds,
         )
+
+    /**
+     * Opens administrative sessions to devices the device scan found, beside
+     * the companion's link; tests swap in a stand-in.
+     */
+    open fun administrativeConnector(): AdministrativeConnector =
+        AdministrativeConnector(
+            associations,
+            administeredNow,
+            // The binding too: between a teardown and the next bring-up no
+            // connection is held, but the bound radio's is about to be.
+            companions = {
+                listOfNotNull(
+                    coreHost.radio.value?.takeIf { it.kind == RadioKind.Ble }?.linkId,
+                    coreHost.preferences.radioRegistry.bound.first()?.takeIf { it.kind == RadioKind.Ble }?.linkId,
+                )
+            },
+            pending = coreHost.preferences.pendingAdminAssociations,
+            bluetooth = bluetooth.status,
+            ports = { radio -> AndroidGattPort.factory(this, radio.device) },
+        )
+
+    /**
+     * Device setup's list (`device-setup.svg` 2): the Bluetooth scan, whose
+     * rows only hand off to [connector] (Android's confirmation), listing
+     * the devices this phone associated out of their pairing window too.
+     * Tests swap in a stand-in.
+     */
+    open fun deviceSearch(connector: ScannedRadioConnector): RadioScanSource =
+        BleRadioScanSource(
+            bluetooth.status,
+            BleScanner(this),
+            connector,
+            associated = { associations.inventory().keys.mapTo(HashSet()) { it.uppercase() } },
+            excluded = administeredNow::holds,
+        )
+
+    /** A setup handle as device setup drives it; tests wrap it to fake an apply's outcome (P4-D7). */
+    open fun setupSession(setup: MobileDeviceSetup): SetupSession = CoreSetupSession(setup)
+
+    /** Awaited before device setup attaches to a device; tests hold it to rotate during Connecting. */
+    open suspend fun beforeAdministrativeAttach() = Unit
 
     /**
      * Nearby devices was just granted from inside the app: no ON_START
@@ -145,6 +220,42 @@ open class UmshApplication : Application() {
 
     /** The source the host's runtimes read; tests swap in a stand-in. */
     protected open fun phoneLocationSource(): PhoneLocationSource = phoneLocation
+
+    /** The region database this build carries; tests read the fixture from their own assets. */
+    protected open fun regionDatabaseSource(): RegionDatabaseSource = RegionDatabaseSource.assets(assets)
+
+    /**
+     * The region database, one per process and apart from [AppPaths]: it is
+     * derived data, the same on every phone, so Start over keeps it, and
+     * runtimes come and go without reopening it. Opened on first need, so a
+     * headless start never pays for it.
+     */
+    val regions: RegionService by lazy {
+        RegionService(RegionDatabaseCopy(regionDatabaseSource()) { File(noBackupFilesDir, "regions") }, backgroundScope)
+    }
+
+    /** The map's styles; tests draw on a blank one with no sources. */
+    protected open fun mapStyleSource(): MapStyleSource =
+        if (BuildConfig.SMOKE_BLANK_MAP) MapStyleSource.blank else MapStyleSource.bundled(assets)
+
+    /** The client MapLibre fetches with; tests (and the release smoke build) refuse every request. */
+    protected open fun mapNetworkClient(): MapNetwork =
+        if (BuildConfig.SMOKE_BLANK_MAP) MapNetwork.refusing() else MapNetwork.real()
+
+    /** One per process; read by every map, the place picker and the peer card. */
+    val mapStyles: MapStyleSource by lazy { mapStyleSource() }
+
+    /** One per process, handed to MapLibre the first time a map needs it. */
+    val mapNetwork: MapNetwork by lazy { mapNetworkClient() }
+
+    /** MapLibre's ambient tile cache, which Start over clears; tests count the clears. */
+    protected open fun tileCache(): TileCache = TileCache.of(this)
+
+    /** How the app hands the user to another app; tests record instead. */
+    protected open fun externalAppLauncher(): ExternalApps = ExternalApps.System
+
+    /** One per process: the map's attribution links, the maps app, the browser and the Sharesheet. */
+    val externalApps: ExternalApps by lazy { externalAppLauncher() }
 
     private val foregroundSignals =
         MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -249,6 +360,7 @@ open class UmshApplication : Application() {
         radioServiceScope = scope
         val preferences = coreHost.preferences
         scope.launch { preferences.reconnectStrategy.collect { preferredStrategy.value = it } }
+        scope.launch { preferences.companionRadios.collect { companionRadios.value = it } }
         radioService = RadioServiceController(
             this,
             coreHost,
@@ -283,6 +395,7 @@ open class UmshApplication : Application() {
         bluetooth = bluetooth.status,
         bindings = associations,
         location = phoneLocationSource(),
+        tileCache = tileCache(),
     )
 
     /** Logs disk and network access on the main thread, and leaks. */

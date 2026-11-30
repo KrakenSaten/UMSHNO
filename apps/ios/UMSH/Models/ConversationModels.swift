@@ -537,6 +537,8 @@ struct MessageActions: Hashable, Sendable {
     var reply = false
     /// A gap the session may be asked to fill.
     var requestMissing = false
+    /// A message that came in part, whose missing parts may be asked for.
+    var requestParts = false
 }
 
 /// A reply's quote of the message it answers, as that message reads now.
@@ -702,6 +704,12 @@ struct ChatMessageActions: Sendable {
     /// Ask for a run of missing messages no repair is under way for
     /// (``ChatMessageSummary/isGapIdle``).
     var requestMissing: @Sendable (ConversationListItem, [ChatMessageSummary]) async throws -> Void = { _, _ in
+        throw MobileAppError.NotRunning
+    }
+    /// Ask the sender of a message that came in part for every part missing
+    /// here (``MessageActions/requestParts``). Says whether a request went:
+    /// one the sender can no longer be asked for did not.
+    var requestParts: @Sendable (ConversationListItem, ChatMessageSummary) async throws -> Bool = { _, _ in
         throw MobileAppError.NotRunning
     }
     /// Erase every message in the conversation at this address. Local only:
@@ -1098,6 +1106,9 @@ struct PeerRepeaterNeighborReport: Hashable, Sendable {
 struct PeerActions {
     /// Nodes recorded on this phone, used to put names to repeater hints.
     var knownPeers: [PeerSummary] = []
+    /// Every pin the Map tab draws, filters aside, as the core derived them
+    /// with `knownPeers`.
+    var mapNodes: [MapNode] = []
     /// Open the conversation with the node, creating it the first time.
     var startConversation: ((PeerSummary) async throws -> DirectConversationSummary)? = nil
     var ping: ((PeerSummary) async -> PeerPingResult)? = nil

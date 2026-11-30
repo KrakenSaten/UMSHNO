@@ -23,7 +23,7 @@ use umsh_text::chat::{Change, ChatFacade, ChatOutput, Seeds};
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{
     self, ArchiveKey, ArchiveResult, ComposeIntent, ComposeRef, EngineConfig, MAX_FRAME,
-    RegardingRef,
+    MissingOffer, PartialMessage, RegardingRef,
 };
 use umsh_text::node_adapter::{
     BudgetQuery, Departed, Departure, InboundText, Sent, TransmitPolicy, TransmitQueue,
@@ -32,13 +32,13 @@ use umsh_text::node_adapter::{
 use umsh_text::validate::DirectChannelProfile;
 use umsh_text::{ConversationKey, MessageType, SenderScope};
 use umsh_ux_communicator::avatar::{self, AvatarStyle, PeerShape};
-use umsh_ux_communicator::buoyant::view::{EditBuffer, EditText as _};
 use umsh_ux_communicator::heapless::String;
 use umsh_ux_communicator::model::{
-    self, ChatKind, ChatSummary, Details, Member, Message, Neighbor, NodeEvent, Presence, Sender,
+    self, ChatKind, ChatSummary, Details, Member, Message, NodeEvent, Presence, Sender,
 };
 use umsh_ux_communicator::picker::RecentText;
 use umsh_ux_communicator::text::{DraftText, SharedText, TextHeap};
+use umsh_ux_communicator::{EditBuffer, EditText as _};
 
 use crate::batch::{Batch, Committed, Subject};
 use crate::ids::{ChatId, MessageId};
@@ -52,12 +52,17 @@ use crate::task::Command;
 mod channels;
 mod neighbors;
 mod peers;
+mod places;
 mod repeats;
 mod routes;
+mod shown;
 
 pub(crate) use channels::Joined;
+pub(crate) use peers::short_age;
+pub(crate) use places::Gathered;
 
-use peers::{Link, shape, short_age};
+use peers::{Link, shape};
+use shown::{Shown, Watched};
 
 /// The most of a message a reply's quote keeps, in octets: more than one
 /// line of a bubble shows.
@@ -78,6 +83,50 @@ const TRANSMIT_WINDOW: usize = 4;
 /// the protocol lets `public` go.
 const FLOOD_HOPS: u8 = WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS;
 
+/// How long after it was written a message of mine can be edited, as on
+/// the phones: peers keep only a bounded window of recent wire IDs, and a
+/// stream may have reset since.
+const REVISE_WINDOW_MS: u64 = 4 * 60 * 60 * 1000;
+
+/// How long a sender answers for a message it sent (UEP-0020): past this,
+/// when a message came is no longer worth keeping.
+const ANSWER_WINDOW_MS: u64 = 15 * 60 * 1000;
+
+/// How many of a chat's newest messages are looked through for the
+/// newest one from a sender.
+const NEWEST_SCAN: usize = 64;
+
+/// A message that came in part, as the engine is asked about it.
+struct Asked {
+    conversation: ConversationKey,
+    sender: SenderScope,
+    sender_key: Option<PublicKey>,
+    message_id: u8,
+    epoch: u16,
+    count: u8,
+    present: u16,
+    age_ms: u64,
+    newest_id: Option<u8>,
+    shown: alloc::string::String,
+}
+
+impl Asked {
+    fn message(&self) -> PartialMessage<'_> {
+        PartialMessage {
+            conversation: self.conversation,
+            sender: self.sender,
+            sender_key: self.sender_key,
+            message_id: self.message_id,
+            epoch: self.epoch,
+            count: self.count,
+            present: self.present,
+            age_ms: self.age_ms,
+            newest_id: self.newest_id,
+            shown: &self.shown,
+        }
+    }
+}
+
 /// The fragments a message can have, each with its bit in [`Delivery`].
 ///
 /// [`Delivery`]: crate::Delivery
@@ -96,6 +145,9 @@ struct Rows {
     firsts: Option<Vec<usize>>,
     /// Where the newest message sent stands, as the store has it.
     sent: Option<usize>,
+    /// The store's changes when `count` was last found to hold: until it
+    /// changes again, the count cannot have.
+    changes: u32,
 }
 
 impl Rows {
@@ -110,6 +162,19 @@ impl Rows {
             None => (row < self.count).then_some(row),
         }
     }
+}
+
+/// The message the store keeps that word on `handle` is about, by the
+/// handles of the messages kept and of the edits revising them.
+fn kept_as(
+    handles: &BTreeMap<MessageHandle, MessageId>,
+    revisions: &BTreeMap<MessageHandle, MessageId>,
+    handle: MessageHandle,
+) -> Option<MessageId> {
+    handles
+        .get(&handle)
+        .or_else(|| revisions.get(&handle))
+        .copied()
 }
 
 /// Whether the peer's radio acknowledged every fragment of an outbound
@@ -190,7 +255,7 @@ impl ChannelCrypto {
 /// The chats: the facade, once the device identity is known, and the
 /// store.
 pub(crate) struct Chats<S> {
-    store: S,
+    store: Watched<S>,
     crypto: ChannelCrypto,
     heap: TextHeap,
     facade: Option<ChatFacade<DirectChannelProfile>>,
@@ -199,6 +264,26 @@ pub(crate) struct Chats<S> {
     /// The store's IDs for the engine's handles, for the engine's
     /// lifetime.
     handles: BTreeMap<MessageHandle, MessageId>,
+    /// The messages of mine that the edits composed in the engine's
+    /// lifetime revise, by the edit's handle: word on an edit is word on
+    /// the message it revises.
+    revisions: BTreeMap<MessageHandle, MessageId>,
+    /// The handles of messages of mine, and of edits, that a later edit
+    /// replaced: word of how their frames went is no longer word of the
+    /// message, whose delivery is its latest edit's.
+    superseded: BTreeSet<MessageHandle>,
+    /// When each message of mine sent since power-on was written, on the
+    /// uptime clock, while it can still be edited: the clock its window
+    /// is counted on when the wall clock is not known.
+    written: BTreeMap<MessageId, u64>,
+    /// When each message that came in part since power-on arrived, on the
+    /// uptime clock, while its sender may still answer for its missing
+    /// parts: the clock that is counted on when the wall clock is not
+    /// known.
+    received: BTreeMap<MessageId, u64>,
+    /// Messages whose missing parts the user asked for, until the answers
+    /// stop coming.
+    asking: BTreeSet<MessageId>,
     /// Whether each message to a peer composed in the engine's lifetime
     /// that the store keeps no record of, a reaction or a deletion, goes
     /// under a session with forward secrecy: what its frames are held to.
@@ -244,6 +329,8 @@ pub(crate) struct Chats<S> {
     /// what they are: a commit can change whether a message is on its way
     /// again, and how one sent fared.
     rows: RefCell<Option<Rows>>,
+    /// What the open chat's rows show, kept between builds.
+    shown: RefCell<Shown>,
     /// `EMERGENCY`'s conversation, the one with test messages.
     emergency: ConversationKey,
     /// Whether test messages on `EMERGENCY` call for attention, as the
@@ -254,7 +341,7 @@ pub(crate) struct Chats<S> {
 impl<S: ChatStore> Chats<S> {
     pub fn new(store: S, crypto: ChannelCrypto, heap: TextHeap) -> Self {
         Self {
-            store,
+            store: Watched::new(store),
             crypto,
             heap,
             facade: None,
@@ -263,6 +350,11 @@ impl<S: ChatStore> Chats<S> {
                 jitter_seed: 0,
             },
             handles: BTreeMap::new(),
+            revisions: BTreeMap::new(),
+            superseded: BTreeSet::new(),
+            written: BTreeMap::new(),
+            received: BTreeMap::new(),
+            asking: BTreeSet::new(),
             unkept_secrecy: BTreeMap::new(),
             held: Vec::new(),
             outbox: TransmitQueue::new(TRANSMIT_WINDOW),
@@ -290,6 +382,7 @@ impl<S: ChatStore> Chats<S> {
             },
             test_message_alerts: false,
             rows: RefCell::new(None),
+            shown: RefCell::new(Shown::new()),
         }
     }
 
@@ -298,9 +391,10 @@ impl<S: ChatStore> Chats<S> {
     }
 
     pub fn store(&self) -> &S {
-        &self.store
+        self.store.get()
     }
 
+    /// The store, to write: counted as a change to what the rows show.
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
     }
@@ -593,6 +687,9 @@ impl<S: ChatStore> Chats<S> {
         if record.chat.0 != chat || record.direction != engine::Direction::Inbound {
             return false;
         }
+        if record.presence == engine::Presence::Present {
+            return self.request_parts(&record, now_ms, time, events);
+        }
         let Some(handle) = self.handle_of(record.id) else {
             return false;
         };
@@ -604,6 +701,169 @@ impl<S: ChatStore> Chats<S> {
             .is_ok();
         self.settle(None, now_ms, time, events);
         asked
+    }
+
+    /// Notes when a message that came in part arrived, for how long its
+    /// sender may answer for the rest.
+    fn note_partial(&mut self, mutation: &umsh_text::chat::Mutation, now_ms: u64) {
+        let Change::Insert(insert) = &mutation.change else {
+            return;
+        };
+        if insert.direction != engine::Direction::Inbound
+            || insert.presence != engine::Presence::Present
+            || !matches!(insert.status, engine::CompletionStatus::Partial { .. })
+        {
+            return;
+        }
+        if let Some(&id) = self.handles.get(&mutation.handle) {
+            self.received
+                .retain(|_, &mut at| now_ms.saturating_sub(at) < ANSWER_WINDOW_MS);
+            self.received.insert(id, now_ms);
+        }
+    }
+
+    /// Whether the user may ask for the missing parts of `message` in
+    /// `chat`, a message that came in part: its sender can be reached and
+    /// may still answer for it, and the user is not asking already.
+    pub fn repairable(
+        &self,
+        chat: model::ChatId,
+        message: model::MessageId,
+        now_ms: u64,
+        time: Option<u32>,
+    ) -> bool {
+        let Ok(Some(record)) = self.store.message(MessageId(message)) else {
+            return false;
+        };
+        if record.chat.0 != chat || self.asking.contains(&record.id) {
+            return false;
+        }
+        let (Some(asked), Some(facade)) =
+            (self.partial(&record, now_ms, time), self.facade.as_ref())
+        else {
+            return false;
+        };
+        let handle = self.handle_of(record.id);
+        let offer = facade.missing_offer(
+            &asked.message(),
+            handle.map_or(0, |_| facade.session_id()),
+            handle.unwrap_or(MessageHandle(0)),
+            now_ms,
+        );
+        offer == MissingOffer::Ask
+    }
+
+    /// Asks the sender of `record`, a message that came in part, for every
+    /// part missing here.
+    fn request_parts(
+        &mut self,
+        record: &MessageRecord,
+        now_ms: u64,
+        time: Option<u32>,
+        events: &mut dyn FnMut(NodeEvent),
+    ) -> bool {
+        let Some(asked) = self.partial(record, now_ms, time) else {
+            return false;
+        };
+        let handle = self.handle_of(record.id);
+        let Some(facade) = &mut self.facade else {
+            return false;
+        };
+        let session = handle.map_or(0, |_| facade.session_id());
+        let result = facade.request_missing(
+            &asked.message(),
+            session,
+            handle.unwrap_or(MessageHandle(0)),
+            now_ms,
+        );
+        let Ok(now) = result else {
+            self.settle(None, now_ms, time, events);
+            return false;
+        };
+        if handle != Some(now) {
+            // A message from before the engine started goes by a handle of
+            // this one's now, whose word on it the store must take.
+            self.handles.insert(now, record.id);
+            let resolve = |_| None;
+            let mut batch = Batch::new(time, &resolve);
+            batch.restart(record.id);
+            if self.store.commit(&batch).is_err() {
+                // What the new handle says would not be taken.
+                self.handles.remove(&now);
+                return false;
+            }
+        }
+        self.asking.insert(record.id);
+        self.rows.replace(None);
+        self.store.changed();
+        events(NodeEvent::MessageChanged {
+            chat: record.chat.0,
+            message: record.id.0,
+        });
+        self.settle(None, now_ms, time, events);
+        true
+    }
+
+    /// `record` as the engine is asked about it: a message that came in
+    /// part, while how long ago it came is known.
+    fn partial(&self, record: &MessageRecord, now_ms: u64, time: Option<u32>) -> Option<Asked> {
+        let engine::CompletionStatus::Partial { present, count, .. } = record.status else {
+            return None;
+        };
+        if record.direction != engine::Direction::Inbound
+            || record.presence != engine::Presence::Present
+            || record.flags.deleted
+        {
+            return None;
+        }
+        let message_id = record.wire_id?;
+        let age_ms = match (self.received.get(&record.id), record.time, time) {
+            (Some(&at), _, _) => now_ms.saturating_sub(at),
+            // A time ahead of the clock's is no measure of how long ago.
+            (None, Some(then), Some(now)) => u64::from(now.checked_sub(then)?) * 1000,
+            _ => return None,
+        };
+        let conversation = self.conversation(record.chat.0)?;
+        let sender_key = match record.sender {
+            SenderScope::Peer(key) => Some(key),
+            SenderScope::ClaimedMember(hint) => {
+                record.sender_key.or_else(|| self.only_peer_with(hint))
+            }
+            SenderScope::Local => return None,
+        };
+        // The newest of the sender's messages kept here, which says how
+        // many the sender has sent since.
+        let count_here = self.store.message_count(record.chat);
+        let newest_id = (0..count_here)
+            .rev()
+            .take(NEWEST_SCAN)
+            .filter_map(|index| self.store.message_id_at(record.chat, index))
+            .filter_map(|id| self.store.message(id).ok().flatten())
+            .find(|kept| {
+                kept.direction == engine::Direction::Inbound
+                    && kept.sender == record.sender
+                    && kept.wire_id.is_some()
+            })
+            .and_then(|kept| kept.wire_id);
+        let mut body = vec![0u8; BODY_MAX];
+        let shown = self
+            .store
+            .body(record.id, &mut body)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Some(Asked {
+            conversation,
+            sender: record.sender,
+            sender_key,
+            message_id,
+            epoch: record.epoch,
+            count,
+            present,
+            age_ms,
+            newest_id,
+            shown: alloc::string::String::from(shown),
+        })
     }
 
     /// Commits what the facade produced and answers what it asked. `link`
@@ -623,10 +883,27 @@ impl<S: ChatStore> Chats<S> {
             if drain.is_empty() {
                 return;
             }
+            // Senders the engine resolved, and word on what was sent, can
+            // change what a row shows.
+            self.store.changed();
             self.outbox.enqueue(drain.outbound);
             self.commit(&drain.outputs, link.take(), time, events);
             for output in &drain.outputs {
                 match output {
+                    ChatOutput::Mutation(mutation) => self.note_partial(mutation, now_ms),
+                    ChatOutput::Event(engine::Event::MissingRequestFinished { handle, .. }) => {
+                        if let Some(id) = self.kept(*handle)
+                            && self.asking.remove(&id)
+                            && let Ok(Some(record)) = self.store.message(id)
+                        {
+                            self.rows.replace(None);
+                            self.store.changed();
+                            events(NodeEvent::MessageChanged {
+                                chat: record.chat.0,
+                                message: id.0,
+                            });
+                        }
+                    }
                     ChatOutput::Lookup(lookup) => {
                         let mut payload = [0u8; MAX_FRAME];
                         let result = match self.store.archive(&lookup.key, &mut payload) {
@@ -645,7 +922,7 @@ impl<S: ChatStore> Chats<S> {
                     ChatOutput::Delivery(delivery) => {
                         self.heard_delivery(delivery, now_ms);
                         if delivery.state == umsh_text::engine::DeliveryState::Acked
-                            && let Some(&id) = self.handles.get(&delivery.handle)
+                            && let Some(id) = self.kept(delivery.handle)
                         {
                             self.delivered_on_hold(id);
                         }
@@ -670,7 +947,7 @@ impl<S: ChatStore> Chats<S> {
         let before: Vec<(MessageId, Option<bool>)> = outputs
             .iter()
             .filter_map(|output| match output {
-                ChatOutput::Delivery(delivery) => self.handles.get(&delivery.handle).copied(),
+                ChatOutput::Delivery(delivery) => self.kept(delivery.handle),
                 _ => None,
             })
             .filter_map(|id| {
@@ -684,12 +961,20 @@ impl<S: ChatStore> Chats<S> {
             })
             .collect();
         let committed = {
-            let handles = &self.handles;
-            let resolve = |handle| handles.get(&handle).copied();
+            let (handles, revisions) = (&self.handles, &self.revisions);
+            let resolve = |handle| kept_as(handles, revisions, handle);
             let mut batch = Batch::new(time, &resolve);
             let mut kept = false;
             for output in outputs {
-                kept |= batch.push_chat(output, link);
+                // Word of frames an edit replaced is no word of the message.
+                let replaced = match output {
+                    ChatOutput::Delivery(delivery) => self.superseded.contains(&delivery.handle),
+                    ChatOutput::Repeats(repeats) => self.superseded.contains(&repeats.handle),
+                    _ => false,
+                };
+                if !replaced {
+                    kept |= batch.push_chat(output, link);
+                }
             }
             if !kept {
                 return;
@@ -705,9 +990,10 @@ impl<S: ChatStore> Chats<S> {
         self.handles.extend(committed.inserted.iter().copied());
         for output in outputs {
             if let ChatOutput::Delivery(delivery) = output
-                && let Some(id) = self.handles.get(&delivery.handle)
+                && let Some(id) = self.kept(delivery.handle)
             {
-                self.retrying.remove(id);
+                self.retrying.remove(&id);
+                self.store.changed();
             }
         }
 
@@ -841,6 +1127,8 @@ impl<S: ChatStore> Chats<S> {
             && facade.local_handle() != name
         {
             facade.set_local_handle(name);
+            // Our status messages open with it.
+            self.store.changed();
         }
     }
 
@@ -877,8 +1165,19 @@ impl<S: ChatStore> Chats<S> {
             },
             None => ComposeIntent::typed(text),
         };
-        let committed = self.compose(conversation, intent, forward_secret, now_ms, time, events)?;
+        let committed = self.compose(
+            conversation,
+            intent,
+            None,
+            forward_secret,
+            now_ms,
+            time,
+            events,
+        )?;
         let &(_, id) = committed.inserted.first()?;
+        self.written
+            .retain(|_, &mut written| now_ms.saturating_sub(written) <= REVISE_WINDOW_MS);
+        self.written.insert(id, now_ms);
         _ = self
             .store
             .update_chat(ChatId(chat), ChatChange::Draft(None));
@@ -911,11 +1210,169 @@ impl<S: ChatStore> Chats<S> {
             status: true,
         };
         let forward_secret = self.sends_secret(&conversation);
-        _ = self.compose(conversation, intent, forward_secret, now_ms, time, events);
+        _ = self.compose(
+            conversation,
+            intent,
+            None,
+            forward_secret,
+            now_ms,
+            time,
+            events,
+        );
     }
 
-    /// Deletes my `message` in `chat` for everyone: its body goes, and the
-    /// deletion is sent. Returns whether it was composed.
+    /// What can still be done to my `message` in `chat`: an edit while it
+    /// was written within [`REVISE_WINDOW_MS`], counted on the uptime clock
+    /// for one sent since power-on and else on the wall clock, which
+    /// `time` is when known; and a deletion as long as it stands.
+    pub fn revisable(
+        &self,
+        chat: model::ChatId,
+        message: model::MessageId,
+        now_ms: u64,
+        time: Option<u32>,
+    ) -> model::Revisable {
+        let Some(record) = self.revised(chat, message) else {
+            return model::Revisable::default();
+        };
+        let recent = match (self.written.get(&record.id), record.time, time) {
+            (Some(&written), _, _) => now_ms.saturating_sub(written) <= REVISE_WINDOW_MS,
+            // A time ahead of the clock's is no measure of how long ago.
+            (None, Some(then), Some(now)) => now
+                .checked_sub(then)
+                .is_some_and(|age| u64::from(age) * 1000 <= REVISE_WINDOW_MS),
+            _ => false,
+        };
+        model::Revisable {
+            edit: recent,
+            delete: true,
+        }
+    }
+
+    /// My message `message` in `chat`, while it stands and can be named to
+    /// revise it.
+    fn revised(&self, chat: model::ChatId, message: model::MessageId) -> Option<MessageRecord> {
+        let record = self.store.message(MessageId(message)).ok()??;
+        let stands = record.chat.0 == chat
+            && record.direction == engine::Direction::Outbound
+            && record.presence == engine::Presence::Present
+            && !record.flags.deleted;
+        (stands && self.original(&record).is_some()).then_some(record)
+    }
+
+    /// What an edit or deletion of `record` names it by: its handle while
+    /// the engine knows it, else its coordinates on the wire.
+    fn original(&self, record: &MessageRecord) -> Option<ComposeRef> {
+        match (self.handle_of(record.id), record.wire_id) {
+            (Some(handle), _) => Some(ComposeRef::Handle(handle)),
+            (None, Some(message_id)) => Some(ComposeRef::Wire {
+                message_id,
+                epoch: record.epoch,
+            }),
+            (None, None) => None,
+        }
+    }
+
+    /// Replaces the words of my `message` in `chat` with `text` for
+    /// everyone, while it can still be edited, under a session with forward
+    /// secrecy as `forward_secret` says, as [`Self::send`] does: its
+    /// delivery starts over as the edit's, and it goes as the edit goes. Words that change nothing, or none at all, are no edit.
+    /// Returns whether it was composed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public API; each is a separate input to one edit"
+    )]
+    pub fn edit_message(
+        &mut self,
+        chat: model::ChatId,
+        message: model::MessageId,
+        text: &str,
+        forward_secret: bool,
+        now_ms: u64,
+        time: Option<u32>,
+        events: &mut dyn FnMut(NodeEvent),
+    ) -> bool {
+        if text.trim().is_empty() || !self.revisable(chat, message, now_ms, time).edit {
+            return false;
+        }
+        let Some(conversation) = self.conversation(chat) else {
+            return false;
+        };
+        let Some(record) = self.revised(chat, message) else {
+            return false;
+        };
+        let unchanged = {
+            let mut body = self.body.borrow_mut();
+            self.store
+                .body(record.id, &mut body[..])
+                .ok()
+                .flatten()
+                .is_some_and(|body| body == text)
+        };
+        let Some(original) = self.original(&record).filter(|_| !unchanged) else {
+            return false;
+        };
+        self.retrying.remove(&record.id);
+        self.heard.remove(&record.id);
+        self.store.changed();
+        self.compose(
+            conversation,
+            ComposeIntent::Edit {
+                original,
+                body: text,
+            },
+            Some(record.id),
+            forward_secret,
+            now_ms,
+            time,
+            events,
+        )
+        .is_some()
+    }
+
+    /// Sends the edit `record` went last as again, as a new edit saying the
+    /// same, under the secrecy the message goes under. Returns whether it
+    /// was composed.
+    fn edit_again(
+        &mut self,
+        record: &MessageRecord,
+        conversation: ConversationKey,
+        now_ms: u64,
+        time: Option<u32>,
+        events: &mut dyn FnMut(NodeEvent),
+    ) -> bool {
+        if record.flags.deleted || record.presence != engine::Presence::Present {
+            return false;
+        }
+        let Some(original) = self.original(record) else {
+            return false;
+        };
+        let body = {
+            let mut body = self.body.borrow_mut();
+            match self.store.body(record.id, &mut body[..]) {
+                Ok(Some(body)) => alloc::string::String::from(body),
+                _ => return false,
+            }
+        };
+        self.heard.remove(&record.id);
+        self.compose(
+            conversation,
+            ComposeIntent::Edit {
+                original,
+                body: &body,
+            },
+            Some(record.id),
+            record.flags.forward_secret,
+            now_ms,
+            time,
+            events,
+        )
+        .is_some()
+    }
+
+    /// Deletes my `message` in `chat` for everyone while it stands: its
+    /// body goes, and the deletion is sent. Returns whether it was
+    /// composed.
     pub fn delete_message(
         &mut self,
         chat: model::ChatId,
@@ -927,25 +1384,20 @@ impl<S: ChatStore> Chats<S> {
         let Some(conversation) = self.conversation(chat) else {
             return false;
         };
-        let Ok(Some(record)) = self.store.message(MessageId(message)) else {
+        let Some(record) = self.revised(chat, message) else {
             return false;
         };
-        if record.chat.0 != chat || record.direction != engine::Direction::Outbound {
+        let Some(original) = self.original(&record) else {
             return false;
-        }
-        let original = match (self.handle_of(record.id), record.wire_id) {
-            (Some(handle), _) => ComposeRef::Handle(handle),
-            (None, Some(message_id)) => ComposeRef::Wire {
-                message_id,
-                epoch: record.epoch,
-            },
-            (None, None) => return false,
         };
         self.retrying.remove(&record.id);
+        self.written.remove(&record.id);
+        self.store.changed();
         let forward_secret = self.sends_secret(&conversation);
         self.compose(
             conversation,
             ComposeIntent::Delete { original },
+            None,
             forward_secret,
             now_ms,
             time,
@@ -1006,6 +1458,10 @@ impl<S: ChatStore> Chats<S> {
         if record.chat.0 != chat || record.direction != engine::Direction::Outbound {
             return false;
         }
+        // An edited message went last as its edit, which goes again.
+        if record.flags.edited {
+            return self.edit_again(&record, conversation, now_ms, time, events);
+        }
         let known = self.handle_of(record.id);
         let Some(facade) = &mut self.facade else {
             return false;
@@ -1057,6 +1513,7 @@ impl<S: ChatStore> Chats<S> {
         }
         if queued {
             self.retrying.insert(record.id);
+            self.store.changed();
             events(NodeEvent::MessageChanged { chat, message });
         }
         self.settle(None, now_ms, time, events);
@@ -1064,11 +1521,17 @@ impl<S: ChatStore> Chats<S> {
     }
 
     /// Composes `intent` into `conversation`, keeps what it makes, and
-    /// queues its frames. `None` when it cannot be composed or kept.
+    /// queues its frames: an edit of my message `revises`, whose word is
+    /// then that message's. `None` when it cannot be composed or kept.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is a separate input to one compose"
+    )]
     fn compose(
         &mut self,
         conversation: ConversationKey,
         intent: ComposeIntent<'_>,
+        revises: Option<MessageId>,
         forward_secret: bool,
         now_ms: u64,
         time: Option<u32>,
@@ -1093,8 +1556,8 @@ impl<S: ChatStore> Chats<S> {
             )
             .ok()?;
         let kept = {
-            let handles = &self.handles;
-            let resolve = |handle| handles.get(&handle).copied();
+            let (handles, revisions) = (&self.handles, &self.revisions);
+            let resolve = |handle| kept_as(handles, revisions, handle);
             let mut batch = Batch::new(time, &resolve);
             batch.push_composed(&composed);
             // Kept with the message, so that it is never found without.
@@ -1104,6 +1567,12 @@ impl<S: ChatStore> Chats<S> {
                         batch.secrecy(Subject::Handle(mutation.handle), true);
                     }
                 }
+            }
+            // My message goes as its latest edit does.
+            if let Some(original) = revises
+                && matches!(conversation, ConversationKey::Direct { .. })
+            {
+                batch.secrecy(Subject::Kept(original), forward_secret);
             }
             self.rows.replace(None);
             self.store.commit(&batch)
@@ -1117,6 +1586,20 @@ impl<S: ChatStore> Chats<S> {
             for mutation in &composed.mutations {
                 if !self.handles.contains_key(&mutation.handle) {
                     self.unkept_secrecy.insert(mutation.handle, forward_secret);
+                }
+            }
+        }
+        if let Some(original) = revises {
+            let before = self
+                .handles
+                .iter()
+                .chain(self.revisions.iter())
+                .filter(|&(_, &kept)| kept == original)
+                .map(|(&handle, _)| handle);
+            self.superseded.extend(before);
+            for mutation in &composed.mutations {
+                if matches!(mutation.change, Change::Edit { .. }) {
+                    self.revisions.insert(mutation.handle, original);
                 }
             }
         }
@@ -1155,8 +1638,12 @@ impl<S: ChatStore> Chats<S> {
         };
         self.commit(&drain.outputs, None, time, events);
         self.handles.clear();
+        self.revisions.clear();
+        self.superseded.clear();
+        self.asking.clear();
         self.unkept_secrecy.clear();
         self.retrying.clear();
+        self.store.changed();
     }
 
     /// The next frame for the device node, or `None` while nothing may go.
@@ -1243,6 +1730,15 @@ impl<S: ChatStore> Chats<S> {
         self.settle(None, now_ms, time, events);
     }
 
+    /// The message the store keeps that word on `handle` is about: the
+    /// message itself, or the one of mine an edit revises.
+    fn kept(&self, handle: MessageHandle) -> Option<MessageId> {
+        if self.superseded.contains(&handle) {
+            return None;
+        }
+        kept_as(&self.handles, &self.revisions, handle)
+    }
+
     /// The engine's handle for the message the store keeps as `id`.
     fn handle_of(&self, id: MessageId) -> Option<MessageHandle> {
         self.handles
@@ -1321,6 +1817,9 @@ impl<S: ChatStore> Chats<S> {
     }
 
     pub fn message(&self, chat: model::ChatId, message: model::MessageId) -> Option<Message> {
+        if let Some(shown) = self.shown_message(chat, message) {
+            return Some(shown);
+        }
         let record = self.store.message(MessageId(message)).ok()??;
         if record.chat.0 != chat {
             return None;
@@ -1332,50 +1831,28 @@ impl<S: ChatStore> Chats<S> {
         self.rows_of(chat, Rows::len)
     }
 
-    pub fn row_id(&self, chat: model::ChatId, row: usize) -> Option<model::MessageId> {
-        let at = self.rows_of(chat, |rows| rows.first(row))?;
-        Some(self.store.message_id_at(ChatId(chat), at)?.0)
-    }
-
-    pub fn neighbor(&self, chat: model::ChatId, row: usize) -> Option<Neighbor> {
-        let at = self.rows_of(chat, |rows| rows.first(row))?;
-        let meta = self.meta_at(chat, at)?;
-        let conversation = self.conversation(chat)?;
-        Some(Neighbor {
-            direction: direction(meta.direction),
-            sender: self.sender(
-                meta.direction,
-                meta.sender,
-                meta.sender_handle.as_deref(),
-                &conversation,
-            ),
-            presence: presence(meta.presence),
-            time: meta.time,
-            status: meta.message_type == MessageType::Status,
-        })
-    }
-
-    pub fn latest_sent(&self, chat: model::ChatId) -> Option<model::MessageId> {
-        let sent = self.rows_of(chat, |rows| rows.sent)?;
-        let id = self.store.message_id_at(ChatId(chat), sent)?;
-        Some(id.0)
-    }
-
-    pub fn time_before(&self, chat: model::ChatId, row: usize) -> Option<u32> {
-        let at = self.rows_of(chat, |rows| rows.first(row))?;
-        (0..at)
-            .rev()
-            .find_map(|at| self.meta_at(chat, at).and_then(|meta| meta.time))
+    /// Where the message of row `row` of `chat` stands among the chat's.
+    fn at_row(&self, chat: model::ChatId, row: usize) -> Option<usize> {
+        self.rows_of(chat, |rows| rows.first(row))
     }
 
     /// What `read` finds in the rows of `chat`, taken again when they may
     /// have changed.
     fn rows_of<T>(&self, chat: model::ChatId, read: impl FnOnce(&Rows) -> T) -> T {
-        let count = self.store.message_count(ChatId(chat));
+        let changes = self.store.changes();
         let mut kept = self.rows.borrow_mut();
         let rows = match &mut *kept {
-            Some(rows) if rows.chat == chat && rows.count == count => rows,
-            kept => kept.insert(self.take_rows(chat, count)),
+            Some(rows) if rows.chat == chat && rows.changes == changes => rows,
+            Some(rows)
+                if rows.chat == chat && rows.count == self.store.message_count(ChatId(chat)) =>
+            {
+                rows.changes = changes;
+                rows
+            }
+            kept => {
+                let count = self.store.message_count(ChatId(chat));
+                kept.insert(self.take_rows(chat, count))
+            }
         };
         read(rows)
     }
@@ -1386,6 +1863,7 @@ impl<S: ChatStore> Chats<S> {
             count,
             firsts: None,
             sent: None,
+            changes: self.store.changes(),
         };
         let mut pending = false;
         for at in 0..count {
@@ -1660,6 +2138,7 @@ impl<S: ChatStore> Chats<S> {
         let kept = |id: &MessageId| matches!(store.message(*id), Ok(Some(_)));
         self.retrying.retain(kept);
         self.heard.retain(|id, _| kept(id));
+        self.store.changed();
         self.rows.replace(None);
         events(NodeEvent::ChatChanged(chat));
     }
@@ -1883,10 +2362,12 @@ impl<S: ChatStore> Chats<S> {
                     let all = 1u16
                         .checked_shl(u32::from(count))
                         .map_or(u16::MAX, |bit| bit - 1);
+                    // What is asked for again is awaited, not lost.
+                    let lost = finalized && !self.asking.contains(&record.id);
                     Some(model::Parts {
                         count,
                         received: present,
-                        lost: if finalized { all & !present } else { 0 },
+                        lost: if lost { all & !present } else { 0 },
                     })
                 }
             },

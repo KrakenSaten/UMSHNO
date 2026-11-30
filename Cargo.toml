@@ -36,8 +36,10 @@ members = [
     "crates/umsh-bsp-thinknode-m6",
     "crates/umsh-display-sh1106",
     "crates/umsh-display-st77xx",
+    "crates/umsh-embedded-gui",
     "crates/umsh-flash-store",
     "crates/umsh-emoji",
+    "crates/umsh-face",
     "crates/umsh-splash",
     "crates/umsh-sound",
     "crates/umsh-gnss",
@@ -48,6 +50,7 @@ members = [
     "crates/umsh-ux-tracker",
     "crates/umsh-ux-display-tracker",
     "crates/umsh-ux-communicator",
+    "crates/umsh-map-tiles",
     "crates/umsh-communicator",
     "firmware/t1000e",
     "firmware/techo",
@@ -103,8 +106,10 @@ default-members = [
     "crates/umsh-bsp-thinknode-m6",
     "crates/umsh-display-sh1106",
     "crates/umsh-display-st77xx",
+    "crates/umsh-embedded-gui",
     "crates/umsh-flash-store",
     "crates/umsh-emoji",
+    "crates/umsh-face",
     "crates/umsh-splash",
     "crates/umsh-sound",
     "crates/umsh-gnss",
@@ -114,6 +119,7 @@ default-members = [
     "crates/umsh-ux-tracker",
     "crates/umsh-ux-display-tracker",
     "crates/umsh-ux-communicator",
+    "crates/umsh-map-tiles",
     "crates/umsh-communicator",
     "tools/ulcp-web-debugger/engine",
     "tools/umsh-bridge",
@@ -146,6 +152,21 @@ resolver = "2"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
+
+# The communicator simulator (`make build-simulator-communicator`): built to
+# rebuild fast, not to be small. The workspace's own crates are lightly
+# optimized and built incrementally; dependencies, compiled once, are
+# optimized enough that layout and painting keep up with the input.
+[profile.simulator]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+debug = false
+
+[profile.simulator.package."*"]
+opt-level = 2
 
 [workspace.package]
 edition = "2024"

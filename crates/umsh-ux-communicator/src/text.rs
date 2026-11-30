@@ -1,18 +1,17 @@
 //! Message and draft text, shared rather than copied.
 //!
-//! A screen's views and both of its render trees each hold the text they
-//! draw. A message can be ten fragments long, and copies of a conversation's
-//! worth of those would fill the stack while a frame is built, so a message's
-//! text is kept once, on a heap the device chooses, and everything that shows
-//! it holds a counted reference. A draft is kept the same way, and copied
-//! anew with each edit.
+//! A screen holds the text it draws. A message can be ten fragments long, and
+//! copies of a conversation's worth of those would fill the stack while a frame
+//! is built, so a message's text is kept once, on a heap the device chooses,
+//! and everything that shows it holds a counted reference. A draft is kept the
+//! same way, and copied anew with each edit.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
-use buoyant::view::EditText;
+use umsh_embedded_gui::EditText;
 
 use crate::model::MESSAGE_LEN;
 
@@ -206,6 +205,15 @@ impl DraftText {
     pub fn with_limit(self, limit: usize) -> Self {
         Self {
             limit: limit.min(MESSAGE_LEN),
+            ..self
+        }
+    }
+
+    /// The same draft, saying `text`: shared, until it is edited.
+    #[must_use]
+    pub fn with_words(self, text: SharedText) -> Self {
+        Self {
+            text: (!text.is_empty()).then_some(text),
             ..self
         }
     }

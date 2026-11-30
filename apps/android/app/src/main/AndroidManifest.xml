@@ -67,6 +67,14 @@
         android:required="false" />
 
     <!--
+        Map tiles, and nothing else: the map fetches OpenFreeMap's vector
+        tiles over HTTPS (the style, glyphs and sprites are bundled). The
+        tile host sees this phone's address and the areas viewed; no user
+        data is sent.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
         Keeps the process running while the companion radio is connected,
         with its notification. A connected-device service also needs Nearby
         devices granted (Android 14 and later); the app checks before
@@ -74,6 +82,17 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!--
+        Open in maps app: whether any app opens a geo: link, so the item is
+        hidden when none does. Sees map apps only, nothing else installed.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
+        </intent>
+    </queries>
 
     <!--
         No backup and no device-to-device transfer: restoring frame-counter
@@ -171,6 +190,21 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!--
+            Share diagnostics: the export, read through a content URI by the
+            app the user shares it to, with a one-time grant. Exposes only
+            the cache's diagnostics folder; not exported.
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.diagnostics"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/diagnostics_paths" />
+        </provider>
 
         <!--
             A message notification's Reply and Mark as read. Not exported:

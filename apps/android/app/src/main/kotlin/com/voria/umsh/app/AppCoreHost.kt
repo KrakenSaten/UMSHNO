@@ -12,6 +12,7 @@ import com.voria.umsh.services.identity.IdentityVault
 import com.voria.umsh.services.identity.IdentityVaultException
 import com.voria.umsh.services.location.PhoneLocationSource
 import com.voria.umsh.services.location.PositionSource
+import com.voria.umsh.services.map.TileCache
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.services.mobilecore.AppLog
 import com.voria.umsh.services.mobilecore.RecordMapping
@@ -20,16 +21,19 @@ import com.voria.umsh.services.preferences.AppPreferences
 import com.voria.umsh.services.preferences.OnboardingStep
 import com.voria.umsh.services.radio.BluetoothStatus
 import com.voria.umsh.services.radio.BoundRadio
+import com.voria.umsh.services.radio.PendingAdminAssociations
 import com.voria.umsh.services.radio.PendingBinding
 import com.voria.umsh.services.radio.RadioBindings
 import com.voria.umsh.services.radio.RadioConnection
 import com.voria.umsh.services.radio.RadioConnectionEvents
+import com.voria.umsh.services.radio.RadioKind
 import com.voria.umsh.services.radio.RadioLinkFactory
 import com.voria.umsh.services.radio.StagingRadioConnection
 import java.io.File
 import java.io.IOException
 import java.time.Clock
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +55,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /** The vaults a host keeps its secrets in, one per kind of secret. */
 interface VaultFactory {
@@ -201,6 +206,8 @@ class AppCoreHost(
     private val location: PhoneLocationSource = PhoneLocationSource.None,
     /** One reading of the phone's position under a grant already given; tests hand in fixes of their own. */
     private val positions: PositionSource = PositionSource.of(location),
+    /** The map's tile cache, which Start over clears (P4-D13); none in tests. */
+    private val tileCache: TileCache = TileCache.None,
 ) {
     private class Opened(
         val kind: CoreKind,
@@ -449,6 +456,25 @@ class AppCoreHost(
     fun factoryResetRadio(): Deferred<Unit> = scope.async { heldRadio().factoryReset() }
 
     /**
+     * Ask the radio (live or staged) where it is, for a screen showing its
+     * position. The answer reaches [AppRuntime.radio] the way every radio
+     * state does, through the core. Every failure is swallowed: this runs
+     * on a timer behind a page, and a radio that went out of range is a
+     * state the link already reports.
+     */
+    fun refreshRadioPosition(): Job = scope.launch {
+        val opened = current ?: return@launch
+        try {
+            val air = opened.air
+            if (air != null) air.refreshPositioning() else opened.connection?.driver?.refreshPositioning()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            AppLog.d(TAG, "position not read: ${error.javaClass.simpleName}")
+        }
+    }
+
+    /**
      * The live radio's connection, read without the lock: a request to the
      * radio can take seconds, and nothing else should wait behind it.
      */
@@ -573,8 +599,18 @@ class AppCoreHost(
             return@synchronized running.outcome
         }
         val request = Erasing(mode, thenMint, announce)
-        request.outcome = scope.async {
-            val outcome = mutex.withLock { performErase(mode, thenMint) }
+        // Undispatched, so this call takes its place in the mutex's queue
+        // (first come, first served) before it returns: erases run in the
+        // order they were asked for, not in the order their coroutines
+        // happen to be scheduled. The erase itself runs off this thread.
+        request.outcome = scope.async(start = CoroutineStart.UNDISPATCHED) {
+            mutex.lock()
+            val outcome = try {
+                yield()
+                performErase(mode, thenMint)
+            } finally {
+                mutex.unlock()
+            }
             if (request.announce && (outcome is EraseOutcome.Failed || outcome is EraseOutcome.Incomplete)) {
                 _eraseFailure.value = outcome
             }
@@ -724,6 +760,7 @@ class AppCoreHost(
         if (!cutOffAttemptUndone) {
             cutOffAttemptUndone = true
             undoCutOffAttempt()
+            undoCutOffAdminAttempts()
         }
         val kind = desiredKind()
         lastKind = kind
@@ -808,9 +845,13 @@ class AppCoreHost(
             onIdentityLost = { detail -> identityLost(runtimeGeneration, detail) },
             location = location,
             positions = positions,
+            companionUsesBluetooth = { _radio.value?.kind == RadioKind.Ble },
         )
         val opened = Opened(kind, core, runtime, runtimeScope, air)
         current = opened
+        // Staging's radio comes with the air; a live one, if any, is
+        // attached below and says so itself. Either way before Ready.
+        runtime.holdRadio(air?.air?.radioLinkId())
         // Before the start: nothing the core reports is drained unheard.
         notifications.attach(runtime, runtimeScope)
         runtime.start()
@@ -845,6 +886,19 @@ class AppCoreHost(
         if (pending == PendingBinding.NewAssociation) bound.associationId?.let { release(it) }
     }
 
+    /**
+     * Under [mutex], before the process's first core: associations made for
+     * a device being set up that had not attached when the last process
+     * ended are undone (P4-D10), headless starts included.
+     */
+    private suspend fun undoCutOffAdminAttempts() {
+        try {
+            withContext(io) { PendingAdminAssociations.undoCutOff(preferences.pendingAdminAssociations, bindings) }
+        } catch (error: IOException) {
+            AppLog.e(TAG, "pending administrative associations not undone: ${error.javaClass.simpleName}")
+        }
+    }
+
     private suspend fun boundRadio(): BoundRadio? = try {
         preferences.radioRegistry.bound()
     } catch (error: IOException) {
@@ -871,6 +925,7 @@ class AppCoreHost(
         }
         opened.connection = connection
         _radio.value = connection
+        opened.runtime.holdRadio(connection.linkId)
         return connection
     }
 
@@ -879,6 +934,10 @@ class AppCoreHost(
         val connection = opened.connection ?: return
         opened.connection = null
         _radio.value = null
+        // Withdrawn from a runtime that carries on (forgotten, replaced):
+        // its radio pages close. A runtime being torn down keeps what it
+        // held, so its pages do not flicker shut on the way out.
+        if (current === opened) opened.runtime.holdRadio(null)
         runCatching { opened.core.useRadio(null) }
             .onFailure { AppLog.w(TAG, "radio not withdrawn: ${it.javaClass.simpleName}") }
         withContext(io) { connection.close() }
@@ -989,6 +1048,18 @@ class AppCoreHost(
             }
         }
         if (mode == EraseMode.Everything) {
+            // The places the map has shown: "everything on this phone" includes them.
+            val cleared = try {
+                tileCache.clear()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                AppLog.e(TAG, "tile cache not cleared: ${error.javaClass.simpleName}")
+                false
+            }
+            if (!cleared) left += "map tile cache"
+            // The last diagnostics export: its log lines describe this phone's radios.
+            if (!deleteTree(paths.diagnosticsExports)) left += "diagnostics export"
             try {
                 preferences.clear()
             } catch (error: IOException) {

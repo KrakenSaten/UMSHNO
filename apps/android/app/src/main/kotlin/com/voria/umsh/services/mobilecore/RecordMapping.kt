@@ -40,6 +40,7 @@ import com.voria.umsh.core.NodeUriPreviewRecord
 import com.voria.umsh.core.PublicIdentityRecord
 import com.voria.umsh.models.AdvertisedIdentity
 import com.voria.umsh.models.ManualPath
+import com.voria.umsh.models.MapNode
 import com.voria.umsh.models.RouteCandidate
 import com.voria.umsh.models.AppStateSnapshot
 import com.voria.umsh.models.ChannelConversationSummary
@@ -61,6 +62,7 @@ import com.voria.umsh.models.MessageRef
 import com.voria.umsh.models.NeighborReport
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.models.Octets
+import com.voria.umsh.models.hex
 import com.voria.umsh.models.PeerRole
 import com.voria.umsh.models.PeerSummary
 import com.voria.umsh.models.Presence
@@ -296,7 +298,7 @@ object RecordMapping {
         val entry = record.entry
         return RepeaterNeighbor(
             hint = Octets(entry.hint),
-            hintText = record.hintText ?: entry.hint.joinToString("") { "%02X".format(it.toInt() and 0xFF) },
+            hintText = record.hintText ?: hex(entry.hint, uppercase = true),
             name = entry.name,
             rssiDbm = entry.rssiDbm?.toInt(),
             snrQuarterDb = entry.snrQuarterDb?.toInt(),
@@ -336,6 +338,8 @@ object RecordMapping {
                 byAddress[report.reporterAddress]?.let { NeighborReport(it, neighbor(report.neighbor)) }
             }
         } ?: previous?.neighborReports.orEmpty()
+        // Filled with the peers; a conversations-only answer leaves the last pins.
+        val mapNodes = record.mapNodes?.let { MapNode.nodes(it, peers) } ?: previous?.mapNodes.orEmpty()
         return AppStateSnapshot(
             peers = peers,
             channels = record.channels.map { channel(it.stored, conversationAddresses[it.stored.id]) },
@@ -347,6 +351,7 @@ object RecordMapping {
             },
             neighborReports = reports,
             advertisedName = record.advertisedName,
+            mapNodes = mapNodes,
         )
     }
 
@@ -424,6 +429,7 @@ object RecordMapping {
         react = record.react,
         reply = record.reply,
         requestMissing = record.requestMissing,
+        requestParts = record.requestParts,
     )
 
     fun resendMode(resent: MobileAppResent): ResendMode = when (resent) {

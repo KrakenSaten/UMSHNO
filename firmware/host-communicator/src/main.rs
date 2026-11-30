@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 
 mod board;
+mod canvas;
 // Drawn and tested without a window too.
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 mod face;
@@ -20,23 +21,20 @@ mod flash;
 mod node;
 #[cfg(feature = "window")]
 mod screen;
+mod tiles;
 
-use umsh_ux_communicator::buoyant;
-
-use buoyant::app::App;
-use buoyant::focus::DefaultFocus;
-use buoyant::render::AnimatedJoin;
-use buoyant::render_target::{EmbeddedGraphicsRenderTarget, RenderTarget as _};
-use buoyant::view::ViewLayout;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics_simulator::{OutputSettings, SimulatorDisplay};
 use umsh::tokio_support::LanConfig;
 use umsh_pager_peripherals::input::alt_legend;
 use umsh_ux_communicator::board::Board;
+use umsh_ux_communicator::dual::Dual;
 use umsh_ux_communicator::input::{self, Arrow, Input, TouchPhase};
 use umsh_ux_communicator::keyboard::Modifier;
 use umsh_ux_communicator::model::{BatteryReading, Charge, HOLD_MS, NodeEvent, Reaction, State};
-use umsh_ux_communicator::{fixture, theme, typeface, ui};
+use umsh_ux_communicator::nav::keys;
+use umsh_ux_communicator::shell::{Interface, Shell};
+use umsh_ux_communicator::{fixture, typeface};
 
 /// A communicator on this computer, on the network as a UMSH node.
 #[derive(Parser)]
@@ -94,6 +92,11 @@ struct Args {
     /// Turn the wheel N times over the demo and report the time a frame takes.
     #[arg(long, value_name = "N")]
     bench: Option<u32>,
+
+    /// Read map tiles from DIR, laid out as the board's SD card is:
+    /// DIR/tiles/{z}/{x}/{y}.png.
+    #[arg(long, value_name = "DIR", conflicts_with = "bench")]
+    tiles: Option<PathBuf>,
 }
 
 /// An instance's name: a folder's name, and the device's until it is given
@@ -139,26 +142,14 @@ fn store(long: bool) -> &'static fixture::Store {
 /// Moves the demo on to `now` on the board's clock, in milliseconds, and
 /// takes in what that brings as a board would: the minute turning over,
 /// and what the demo has to say.
-fn advance<V, F>(app: &mut App<V, State, F>, store: &fixture::Store, now: u64) -> bool
-where
-    V: ViewLayout<State>,
-    V::FocusTree: DefaultFocus,
-    V::Renderables: AnimatedJoin,
-    F: Fn(&State) -> V,
-{
+fn advance(app: &mut impl Interface, store: &fixture::Store, now: u64) -> bool {
     store.advance(now);
     set_wall_time(app, Some(store.time()));
     input::events(app, now)
 }
 
 /// Takes in the wall clock's minute when it turns over.
-fn set_wall_time<V, F>(app: &mut App<V, State, F>, time: Option<u32>)
-where
-    V: ViewLayout<State>,
-    V::FocusTree: DefaultFocus,
-    V::Renderables: AnimatedJoin,
-    F: Fn(&State) -> V,
-{
+fn set_wall_time(app: &mut impl Interface, time: Option<u32>) {
     if app.state().wall_time.map(|t| t / 60) != time.map(|t| t / 60) {
         app.state_mut().set_wall_time(time);
         app.finalize_view();
@@ -166,13 +157,7 @@ where
 }
 
 /// Lets go of whatever on screen has had its time by `now`.
-fn expire<V, F>(app: &mut App<V, State, F>, now: u64)
-where
-    V: ViewLayout<State>,
-    V::FocusTree: DefaultFocus,
-    V::Renderables: AnimatedJoin,
-    F: Fn(&State) -> V,
-{
+fn expire(app: &mut impl Interface, now: u64) {
     if app.state().next_deadline().is_some_and(|at| at <= now) {
         umsh_ux_communicator::input::expire(app, now);
     }
@@ -186,22 +171,20 @@ enum Backend {
 }
 
 impl Backend {
-    fn state(self, board: &'static Board) -> State {
-        match self {
+    fn state(self, board: &'static Board, tiles: Option<&tiles::Tiles>) -> State {
+        let mut state = match self {
             Self::Demo(store) => fixture::state(store, board),
             Self::Device(device) => node::state(device.node, board),
+        };
+        if let Some(tiles) = tiles {
+            state.tiles = tiles.shared();
         }
+        state
     }
 
     /// Moves the backend on to `now` and takes in what it has to say.
     /// Returns whether anything came that lights the panel.
-    fn advance<V, F>(self, app: &mut App<V, State, F>, now: u64) -> bool
-    where
-        V: ViewLayout<State>,
-        V::FocusTree: DefaultFocus,
-        V::Renderables: AnimatedJoin,
-        F: Fn(&State) -> V,
-    {
+    fn advance(self, app: &mut impl Interface, now: u64) -> bool {
         let arrived = match self {
             Self::Demo(store) => advance(app, store, now),
             Self::Device(device) => {
@@ -297,15 +280,21 @@ fn main() -> ExitCode {
             }
         }
     };
+    let tiles = args.tiles.as_deref().map(tiles::Tiles::new);
     match (&args.script, &args.out) {
-        (Some(script), Some(out)) => match headless(board, script, out, backend) {
+        (Some(script), Some(out)) => match headless(board, script, out, backend, tiles) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("host-communicator: {e}");
                 ExitCode::FAILURE
             }
         },
-        _ => window(board, backend, &format!("UMSHNO communicator — {name}")),
+        _ => window(
+            board,
+            backend,
+            tiles,
+            &format!("UMSHNO communicator — {name}"),
+        ),
     }
 }
 
@@ -314,12 +303,8 @@ fn bench(board: &'static Board, count: u32) {
 
     let size = board.metrics.size();
     let mut display: SimulatorDisplay<Rgb565> = SimulatorDisplay::new(size);
-    let mut app = App::new(
-        fixture::state(store(false), board),
-        size.into(),
-        ui::root_view,
-    );
-    ui::bind(&mut app);
+    let mut shell = Shell::new(fixture::state(store(false), board));
+    let (mut app, mut canvas) = (Dual::new(&mut shell), canvas::Canvas::new(size));
     let (mut layout, mut paint) = (Duration::ZERO, Duration::ZERO);
     for turn in 0..count {
         // Four steps down, four back, so the focus keeps moving.
@@ -328,8 +313,8 @@ fn bench(board: &'static Board, count: u32) {
         let began = Instant::now();
         app.finalize_view();
         let laid_out = Instant::now();
-        let mut target = EmbeddedGraphicsRenderTarget::new_hinted(&mut display, theme::BACKGROUND);
-        app.render_animated(&mut target, &theme::TEXT);
+        // Laid out above.
+        canvas.show(&mut app, &mut display);
         paint += laid_out.elapsed();
         layout += laid_out - began;
     }
@@ -341,19 +326,33 @@ fn bench(board: &'static Board, count: u32) {
     );
 }
 
+/// Reads the tiles the map now shows, for at most `budget`, and paints
+/// the map again if any arrived.
+fn load_tiles(app: &mut Dual<'_>, tiles: &mut Option<tiles::Tiles>, budget: Option<Duration>) {
+    if let Some(tiles) = tiles
+        && tiles.pump(budget)
+    {
+        if app.state().tile_floor_moved() {
+            app.state_mut().settle_tile_floor();
+        }
+        app.invalidate(keys::MAP);
+    }
+}
+
 fn headless(
     board: &'static Board,
     script: &Path,
     out: &Path,
     backend: Backend,
+    mut tiles: Option<tiles::Tiles>,
 ) -> Result<(), String> {
     let steps =
         std::fs::read_to_string(script).map_err(|e| format!("{}: {e}", script.display()))?;
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let size = board.metrics.size();
     let mut display: SimulatorDisplay<Rgb565> = SimulatorDisplay::new(size);
-    let mut app = App::new(backend.state(board), size.into(), ui::root_view);
-    ui::bind(&mut app);
+    let mut shell = Shell::new(backend.state(board, tiles.as_ref()));
+    let (mut app, mut canvas) = (Dual::new(&mut shell), canvas::Canvas::new(size));
     // The board's clock: each input takes a moment, and `wait` moves it on.
     let mut clock = 0;
     for (number, line) in steps.lines().enumerate() {
@@ -439,6 +438,8 @@ fn headless(
             "hold" => {
                 input::apply(&mut app, Input::Press, clock);
                 clock += HOLD_MS;
+                // The interface's clock too, as for any other input.
+                app.set_time(app.elapsed() + std::time::Duration::from_millis(HOLD_MS));
                 expire(&mut app, clock);
                 vec![Input::Release]
             }
@@ -515,6 +516,16 @@ fn headless(
                 }
                 vec![]
             }
+            "crowd" => {
+                let Backend::Demo(store) = backend else {
+                    return Err(format!("line {}: crowd needs the demo", number + 1));
+                };
+                let count = rest
+                    .parse()
+                    .map_err(|_| format!("line {}: crowd needs a count", number + 1))?;
+                store.crowd(count);
+                vec![]
+            }
             "meet" => {
                 use umsh_ux_communicator::fixture::MeetStep;
                 let Backend::Demo(store) = backend else {
@@ -541,6 +552,10 @@ fn headless(
                     .parse()
                     .map_err(|_| format!("line {}: wait needs seconds", number + 1))?;
                 clock += seconds * 1000;
+                // The interface's clock too, laid out at it as a board's
+                // frames would: what was moving comes to rest.
+                app.set_time(app.elapsed() + std::time::Duration::from_secs(seconds));
+                app.finalize_view();
                 expire(&mut app, clock);
                 vec![]
             }
@@ -568,6 +583,11 @@ fn headless(
             }
             "first-run" => {
                 app.state_mut().start_setup();
+                app.finalize_view();
+                vec![]
+            }
+            "shutting-down" => {
+                app.state_mut().shutting_down();
                 app.finalize_view();
                 vec![]
             }
@@ -599,11 +619,8 @@ fn headless(
                     })?;
                     (ms, name.trim())
                 };
-                let mut target =
-                    EmbeddedGraphicsRenderTarget::new_hinted(&mut display, theme::BACKGROUND);
-                target.clear(theme::BACKGROUND);
-                app.advance_time(std::time::Duration::from_millis(after));
-                app.render_animated(&mut target, &theme::TEXT);
+                app.set_time(app.elapsed() + std::time::Duration::from_millis(after));
+                canvas.draw(&mut app, &mut display);
                 let path = out.join(format!("{name}.png"));
                 display
                     .to_rgb_output_image(&OutputSettings::default())
@@ -615,6 +632,10 @@ fn headless(
         };
         for input in inputs {
             clock += INPUT_MS;
+            // The interface's clock moves with the inputs, as a board's loop
+            // moves it: the engine times touches, and what they set moving,
+            // by it.
+            app.set_time(app.elapsed() + std::time::Duration::from_millis(INPUT_MS));
             input::apply(&mut app, input, clock);
             _ = backend.advance(&mut app, clock);
         }
@@ -623,6 +644,12 @@ fn headless(
             device.run_for(Duration::from_millis(INPUT_MS));
         }
         _ = backend.advance(&mut app, clock);
+        // Every tile the step asked for is read before the next: a shot
+        // shows the map as it settles.
+        if tiles.is_some() {
+            app.finalize_view();
+            load_tiles(&mut app, &mut tiles, None);
+        }
     }
     Ok(())
 }
@@ -648,7 +675,12 @@ fn tap(modifier: Modifier) -> [Input; 2] {
 }
 
 #[cfg(feature = "window")]
-fn window(board: &'static Board, backend: Backend, title: &str) -> ExitCode {
+fn window(
+    board: &'static Board,
+    backend: Backend,
+    mut tiles: Option<tiles::Tiles>,
+    title: &str,
+) -> ExitCode {
     use embedded_graphics::prelude::Point;
     use face::{Control, Face, Keys};
     use sdl2::event::{Event, WindowEvent};
@@ -690,11 +722,12 @@ fn window(board: &'static Board, backend: Backend, title: &str) -> ExitCode {
     // The T-Deck's trackball and keyboard, or the Pager's wheel and keys.
     let tdeck = board == &Board::TDECK;
     let mut display: SimulatorDisplay<Rgb565> = SimulatorDisplay::new(size);
-    let mut target = EmbeddedGraphicsRenderTarget::new_hinted(&mut display, theme::BACKGROUND);
     let start = std::time::Instant::now();
     let clock = || start.elapsed().as_millis() as u64;
-    let mut app = App::new(backend.state(board), size.into(), ui::root_view);
-    ui::bind(&mut app);
+    let mut shell = Shell::new(backend.state(board, tiles.as_ref()));
+    let (mut app, mut canvas) = (Dual::new(&mut shell), canvas::Canvas::new(size));
+    // A new frame always draws.
+    let mut animating = true;
     // The panel dims, then goes dark and locks, after a while without
     // input, as the board's does.
     let config = |state: &State| attention_config(state.lock.locked, state.node.auto_lock());
@@ -977,13 +1010,13 @@ fn window(board: &'static Board, backend: Backend, title: &str) -> ExitCode {
             }
             None => {}
         }
-        if attention.accepts_redraw()
-            && (redraw || app.should_redraw() || target.clear_animation_status())
-        {
+        // Tiles stream in between frames, as a board's task reads them
+        // between the radio's.
+        load_tiles(&mut app, &mut tiles, Some(Duration::from_millis(4)));
+        if attention.accepts_redraw() && (redraw || app.should_redraw() || animating) {
             redraw = false;
-            target.clear(theme::BACKGROUND);
-            app.render_animated(&mut target, &theme::TEXT);
-            screen.update(target.display());
+            animating = canvas.draw(&mut app, &mut display);
+            screen.update(&display);
         }
         let frame = std::time::Duration::from_millis(8);
         backend.run_for(frame);
@@ -1015,7 +1048,12 @@ fn tdeck_key(key: sdl2::keyboard::Keycode, repeat: bool, alt: bool) -> Option<In
 }
 
 #[cfg(not(feature = "window"))]
-fn window(_board: &'static Board, _backend: Backend, _title: &str) -> ExitCode {
+fn window(
+    _board: &'static Board,
+    _backend: Backend,
+    _tiles: Option<tiles::Tiles>,
+    _title: &str,
+) -> ExitCode {
     eprintln!("host-communicator: built without the window feature; use --script");
     ExitCode::from(2)
 }

@@ -9,10 +9,13 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.voria.umsh.core.MobileAppPolicyRecord
 import com.voria.umsh.services.background.ReconnectStrategy
 import com.voria.umsh.services.mobilecore.AppLog
+import com.voria.umsh.services.mobilecore.CoreLimits
 import com.voria.umsh.services.radio.BoundRadio
+import com.voria.umsh.services.radio.PendingAdminAssociations
 import com.voria.umsh.services.radio.PendingBinding
 import com.voria.umsh.services.radio.RadioKind
 import com.voria.umsh.services.radio.RadioRegistry
@@ -180,6 +183,23 @@ class AppPreferences(file: File, scope: CoroutineScope) : RuntimePreferences {
         store.edit { it[PEERS_SORT] = sort }
     }
 
+    /**
+     * The map's filters (`map.svg` 3: kept across launches), by the meaning
+     * of iOS's keys: the tier and recency by name, the capabilities as bits.
+     * Null for a filter never chosen.
+     */
+    val mapFilters: Flow<StoredMapFilters> = data.map {
+        StoredMapFilters(it[MAP_TIER], it[MAP_CAPABILITIES] ?: 0, it[MAP_RECENCY])
+    }.distinctUntilChanged()
+
+    suspend fun setMapFilters(filters: StoredMapFilters) {
+        store.edit {
+            if (filters.tier != null) it[MAP_TIER] = filters.tier else it.remove(MAP_TIER)
+            it[MAP_CAPABILITIES] = filters.capabilities
+            if (filters.recency != null) it[MAP_RECENCY] = filters.recency else it.remove(MAP_RECENCY)
+        }
+    }
+
     /** Everything, as on a first launch. */
     suspend fun clear() {
         store.edit { it.clear() }
@@ -207,6 +227,11 @@ class AppPreferences(file: File, scope: CoroutineScope) : RuntimePreferences {
                 if (preferences[RADIO_LINK_ID] != linkId) return@edit
                 preferences[RADIO_AUTO_CONNECT] = true
                 preferences.remove(RADIO_PENDING)
+                // A radio that attached as the companion is one Choose a
+                // radio offers again (P4-D8), a device set up here included.
+                if (preferences[RADIO_KIND] == RadioKind.Ble.name) {
+                    preferences[COMPANION_RADIOS] = preferences[COMPANION_RADIOS].orEmpty() + linkId.uppercase()
+                }
             }
         }
 
@@ -223,6 +248,34 @@ class AppPreferences(file: File, scope: CoroutineScope) : RuntimePreferences {
                 if (preferences[RADIO_LINK_ID] == linkId) RADIO_KEYS.forEach { preferences.remove(it) }
             }
         }
+    }
+
+    /**
+     * The Bluetooth radios that have attached as this phone's companion, by
+     * address (uppercase, as the association inventory keys them): the
+     * associations Choose a radio offers out of their pairing window
+     * (P4-D8). A device associated only to be set up is never in it.
+     */
+    val companionRadios: Flow<Set<String>> = data.map { it[COMPANION_RADIOS].orEmpty() }.distinctUntilChanged()
+
+    /**
+     * Associations made for an administrative attach that has not attached
+     * yet (P4-D10): one still here at a process start was cut off, and is
+     * undone.
+     */
+    val pendingAdminAssociations: PendingAdminAssociations = object : PendingAdminAssociations {
+        override suspend fun add(associationId: String) {
+            store.edit { it[ADMIN_PENDING] = it[ADMIN_PENDING].orEmpty() + associationId }
+        }
+
+        override suspend fun settle(associationId: String) {
+            store.edit { preferences ->
+                val left = preferences[ADMIN_PENDING].orEmpty() - associationId
+                if (left.isEmpty()) preferences.remove(ADMIN_PENDING) else preferences[ADMIN_PENDING] = left
+            }
+        }
+
+        override suspend fun pending(): Set<String> = data.map { it[ADMIN_PENDING].orEmpty() }.first()
     }
 
     /** Null when nothing is bound, or what is stored names no kind this build knows. */
@@ -257,6 +310,9 @@ class AppPreferences(file: File, scope: CoroutineScope) : RuntimePreferences {
         val NOTIFICATIONS_ASKED = booleanPreferencesKey("notifications.asked")
         val NOTIFICATIONS_BLOCKED = booleanPreferencesKey("permissions.notifications.blocked")
         val PEERS_SORT = stringPreferencesKey("peers.sort")
+        val MAP_TIER = stringPreferencesKey("map.tier")
+        val MAP_CAPABILITIES = intPreferencesKey("map.capabilities")
+        val MAP_RECENCY = stringPreferencesKey("map.recency")
         val LOCATION_BLOCKED = booleanPreferencesKey("permissions.location.blocked")
         val PRECISE_LOCATION_BLOCKED = booleanPreferencesKey("permissions.preciseLocation.blocked")
         val CAMERA_BLOCKED = booleanPreferencesKey("permissions.camera.blocked")
@@ -267,11 +323,17 @@ class AppPreferences(file: File, scope: CoroutineScope) : RuntimePreferences {
         val RADIO_NAME = stringPreferencesKey("radio.name")
         val RADIO_AUTO_CONNECT = booleanPreferencesKey("radio.autoConnect")
         val RADIO_PENDING = stringPreferencesKey("radio.pending")
+        val COMPANION_RADIOS = stringSetPreferencesKey("radio.companionRadios")
+        val ADMIN_PENDING = stringSetPreferencesKey("admin.pendingAssociations")
         val RADIO_KEYS = listOf(RADIO_KIND, RADIO_LINK_ID, RADIO_ASSOCIATION_ID, RADIO_MODEL_ID, RADIO_NAME, RADIO_AUTO_CONNECT, RADIO_PENDING)
     }
 }
 
-/** The policy keys, their defaults (copied from iOS), and the record they make. */
+/**
+ * The policy keys, their defaults, and the record they make. The hop and
+ * precision defaults and the hop ceiling are the core's (`mobile_limits()`);
+ * the announcement defaults are this app's, as iOS's.
+ */
 object PolicyPreferences {
     private val ADVERT_INTERVAL = intPreferencesKey("policy.advertIntervalSeconds")
     private val BEACON_INTERVAL = intPreferencesKey("policy.beaconIntervalSeconds")
@@ -285,22 +347,27 @@ object PolicyPreferences {
     /** Both off: a phone is carried, and announcing it on a timer is a decision. */
     const val DEFAULT_ADVERT_INTERVAL = 0
     const val DEFAULT_BEACON_INTERVAL = 0
-    const val DEFAULT_FLOOD_HOPS = 10
-    const val DEFAULT_BEACON_FLOOD_HOPS = 5
-    const val DEFAULT_LOCATION_PRECISION = 5
+
+    /** The core's recommended reach for messages and requests. */
+    val defaultFloodHops: Int get() = CoreLimits.record.recommendedFloodHops.toInt()
+
+    /** The core's recommended reach for beacons. */
+    val defaultBeaconFloodHops: Int get() = CoreLimits.record.recommendedBeaconFloodHops.toInt()
+
+    val defaultLocationPrecision: Int get() = CoreLimits.record.defaultLocationPrecision.toInt()
 
     /** What the flood-hop field can carry. */
-    private const val MAX_FLOOD_HOPS = 15
+    private val maxFloodHops: Int get() = CoreLimits.record.maxFloodHops.toInt()
 
     fun record(preferences: Preferences) = MobileAppPolicyRecord(
         advertIntervalSeconds = (preferences[ADVERT_INTERVAL] ?: DEFAULT_ADVERT_INTERVAL).coerceAtLeast(0).toUInt(),
         beaconIntervalSeconds = (preferences[BEACON_INTERVAL] ?: DEFAULT_BEACON_INTERVAL).coerceAtLeast(0).toUInt(),
         discoverable = preferences[DISCOVERABLE] ?: true,
-        floodHops = hops(preferences[FLOOD_HOPS], DEFAULT_FLOOD_HOPS),
-        beaconFloodHops = hops(preferences[BEACON_FLOOD_HOPS], DEFAULT_BEACON_FLOOD_HOPS),
+        floodHops = hops(preferences[FLOOD_HOPS], defaultFloodHops),
+        beaconFloodHops = hops(preferences[BEACON_FLOOD_HOPS], defaultBeaconFloodHops),
         // The user's choice; the runtime clamps it to the grant before the core sees it.
         locationPrecision = if (preferences[SHARE_LOCATION] == true) {
-            (preferences[LOCATION_PRECISION] ?: DEFAULT_LOCATION_PRECISION).coerceIn(0, 255).toUByte()
+            (preferences[LOCATION_PRECISION] ?: defaultLocationPrecision).coerceIn(0, 255).toUByte()
         } else {
             null
         },
@@ -309,7 +376,7 @@ object PolicyPreferences {
 
     /** A stray stored value never makes the core refuse the whole policy. */
     private fun hops(stored: Int?, fallback: Int): UByte =
-        (if (stored == null || stored < 0) fallback else stored.coerceAtMost(MAX_FLOOD_HOPS)).toUByte()
+        (if (stored == null || stored < 0) fallback else stored.coerceAtMost(maxFloodHops)).toUByte()
 
     /** Writes to the policy keys, inside one edit. */
     class Editor internal constructor(private val preferences: androidx.datastore.preferences.core.MutablePreferences) {
@@ -322,12 +389,21 @@ object PolicyPreferences {
         var discoverable: Boolean
             get() = preferences[DISCOVERABLE] ?: true
             set(value) { preferences[DISCOVERABLE] = value }
+        /** The reach the core gets: the stored one, or the core's recommendation. */
         var floodHops: Int
-            get() = preferences[FLOOD_HOPS] ?: DEFAULT_FLOOD_HOPS
+            get() = hops(preferences[FLOOD_HOPS], defaultFloodHops).toInt()
             set(value) { preferences[FLOOD_HOPS] = value }
         var beaconFloodHops: Int
-            get() = preferences[BEACON_FLOOD_HOPS] ?: DEFAULT_BEACON_FLOOD_HOPS
+            get() = hops(preferences[BEACON_FLOOD_HOPS], defaultBeaconFloodHops).toInt()
             set(value) { preferences[BEACON_FLOOD_HOPS] = value }
+
+        /** The reach as stored; null, never chosen, follows the core's recommendation, and setting null forgets the choice. */
+        var storedFloodHops: Int?
+            get() = preferences[FLOOD_HOPS]
+            set(value) { if (value != null) preferences[FLOOD_HOPS] = value else preferences.remove(FLOOD_HOPS) }
+        var storedBeaconFloodHops: Int?
+            get() = preferences[BEACON_FLOOD_HOPS]
+            set(value) { if (value != null) preferences[BEACON_FLOOD_HOPS] = value else preferences.remove(BEACON_FLOOD_HOPS) }
         /** Share location: the identity carries this phone's position. */
         var shareLocation: Boolean
             get() = preferences[SHARE_LOCATION] ?: false
@@ -335,10 +411,13 @@ object PolicyPreferences {
 
         /** The precision the user chose; what the core gets may be coarser (`SharedPrecision`). */
         var locationPrecision: Int
-            get() = preferences[LOCATION_PRECISION] ?: DEFAULT_LOCATION_PRECISION
+            get() = preferences[LOCATION_PRECISION] ?: defaultLocationPrecision
             set(value) { preferences[LOCATION_PRECISION] = value }
         var testMessageAlerts: Boolean
             get() = preferences[TEST_MESSAGE_ALERTS] ?: false
             set(value) { preferences[TEST_MESSAGE_ALERTS] = value }
     }
 }
+
+/** The map's filters as stored: names and bits, read into the map's own types by the map. */
+data class StoredMapFilters(val tier: String?, val capabilities: Int, val recency: String?)

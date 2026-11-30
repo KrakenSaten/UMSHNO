@@ -16,6 +16,9 @@ interface TimeFormatting {
     /** A time of day, following the 24-hour setting: "09:40" or "9:40 AM". */
     fun timeOfDay(at: Instant): String
 
+    /** A time of day to the second, following the 24-hour setting: "09:40:12" or "9:40:12 AM". */
+    fun timeOfDaySeconds(at: Instant): String
+
     /** An abbreviated weekday: "Mon". */
     fun weekday(at: Instant): String
 
@@ -30,6 +33,9 @@ interface TimeFormatting {
 
     /** A month, day and year with a time. */
     fun monthDayYearTime(at: Instant): String
+
+    /** A month, day and year with a time to the second, for a clock read out: "Nov 26, 2026, 10:24:07 AM". */
+    fun monthDayYearTimeSeconds(at: Instant): String = monthDayYearTime(at)
 
     /** An age in whole units: "12 min. ago". */
     fun ago(count: Long, unit: AgeUnit): String

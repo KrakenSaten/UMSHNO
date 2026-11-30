@@ -155,6 +155,28 @@ fn keyboard_reports_modifiers_down_and_up() {
 }
 
 #[test]
+fn keyboard_follows_the_key_pressed_last_until_it_goes_up() {
+    let mut kb = Keyboard::new(Bus(VecDeque::new()));
+    assert_eq!(kb.last_pressed(), 0);
+    // q, then w over it: w is the last.
+    kb.decode(0x80 | 1);
+    kb.decode(0x80 | 2);
+    assert_eq!(kb.last_pressed(), 2);
+    assert!(kb.is_down(1) && kb.is_down(2));
+    // A modifier going down is not a newer key.
+    kb.decode(0x80 | 21);
+    assert_eq!(kb.last_pressed(), 2);
+    kb.decode(21);
+    // q going up leaves w the last, and down.
+    kb.decode(1);
+    assert_eq!(kb.last_pressed(), 2);
+    assert!(!kb.is_down(1) && kb.is_down(2));
+    kb.decode(2);
+    assert!(!kb.is_down(2));
+    assert!(!kb.is_down(64));
+}
+
+#[test]
 fn every_letter_has_an_alt_legend() {
     for letter in 'a'..='z' {
         assert!(alt_legend(letter).is_some(), "{letter}");
@@ -1059,11 +1081,12 @@ fn expander_initialization_and_shutdown_keep_unused_domains_off() {
         Op::Write(0x20, vec![2, 0, 0]),
         Op::Write(0x20, vec![4, 0, 0]),
         Op::Write(0x20, vec![6, 0x40, 0xec]),
-        Op::Write(0x20, vec![2, 8, 1]),
-        Op::Write(0x20, vec![2, 12, 1]),
-        Op::Write(0x20, vec![2, 28, 1]),
-        Op::Write(0x20, vec![2, 31, 1]),
-        Op::Write(0x20, vec![2, 30, 1]),
+        // Keyboard and SD on with the radio, then the keyboard out of reset.
+        Op::Write(0x20, vec![2, 8, 0x11]),
+        Op::Write(0x20, vec![2, 12, 0x11]),
+        Op::Write(0x20, vec![2, 28, 0x11]),
+        Op::Write(0x20, vec![2, 31, 0x11]),
+        Op::Write(0x20, vec![2, 30, 0x11]),
         Op::Write(0x20, vec![2, 0, 0]),
     ];
     embassy_futures::block_on(async {

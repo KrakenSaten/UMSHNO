@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+<resources xmlns:tools="http://schemas.android.com/tools" xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
     <!-- The app's name. A product name: not translated. -->
     <string name="app_name" translatable="false">UMSH</string>
+    <!-- The language and variety these strings are written in, as a BCP 47 tag: a translation sets its own ("de", "ja"). Words the app builds from ICU (unit names, list joins) are in it, so they match the text around them. -->
+    <string name="app_language" translatable="false">en-US</string>
 
     <!--
         Failure reasons. Each is the reason line of a failure dialog: why an
@@ -182,6 +184,8 @@
         itself.
     -->
     <string name="radio_tb_clause_join"><xliff:g id="before" example="Companion radio T1000-E">%1$s</xliff:g>, <xliff:g id="after" example="connected">%2$s</xliff:g></string>
+    <!-- Two items of a list, such as city names or addresses, joined; longer lists repeat it ("Paris, Lyon, Nice"). Used before Android 13, which joins lists itself. -->
+    <string name="list_join_pair"><xliff:g id="before" example="Paris">%1$s</xliff:g>, <xliff:g id="after" example="Lyon">%2$s</xliff:g></string>
     <!-- TalkBack: the radio control when no companion radio is set up. -->
     <string name="radio_tb_not_set_up">No companion radio set up</string>
     <!-- TalkBack clause: the radio's link is up. Lowercase: it follows the radio's name. -->
@@ -709,6 +713,10 @@
     <string name="resend_not_sent_title">Not resent</string>
     <!-- Failure dialog title: asking for missing messages did not go out. -->
     <string name="missing_not_requested_title">Messages not requested</string>
+    <!-- Failure dialog title: asking for a message's missing parts did not go out. -->
+    <string name="parts_not_requested_title">Parts not requested</string>
+    <!-- Dialog body: the sender no longer keeps the message, or cannot be reached. -->
+    <string name="parts_not_askable">The sender can no longer be asked for them.</string>
     <!-- Failure dialog title: a request (a reaction, a deletion, a resend) could not go out. -->
     <string name="request_not_sent_title">Not sent</string>
     <!-- The EMERGENCY warning's title, a red sheet before a transmission on the EMERGENCY channel. -->
@@ -743,6 +751,8 @@
     <string name="menu_try_again">Try again</string>
     <!-- Message menu: send my failed message again as a new message. -->
     <string name="menu_resend">Resend</string>
+    <!-- Message menu: ask a message's sender for the parts of it that never arrived. -->
+    <string name="menu_request_parts">Ask for missing parts</string>
     <!-- Message menu: give my message new words. -->
     <string name="menu_edit">Edit</string>
     <!-- Message menu: open the message's details page. -->
@@ -1038,26 +1048,47 @@
         and stay as they are; one string per profile in the shared table.
     -->
     <string name="radio_preset_umsh_us_ca">UMSH USA/Canada</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country names. -->
     <string name="radio_preset_meshcore_us_ca">MeshCore USA/Canada</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_au">MeshCore Australia</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name and "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_au_narrow">MeshCore Australia (narrow)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name and "mid" (its middle bandwidth). -->
     <string name="radio_preset_meshcore_au_mid">MeshCore Australia (mid)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name; "SA" and "WA" are the abbreviations of South Australia and Western Australia, kept as they are. -->
     <string name="radio_preset_meshcore_au_sa_wa">MeshCore Australia: SA, WA</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name; "QLD" is the abbreviation of Queensland, kept as it is. -->
     <string name="radio_preset_meshcore_au_qld">MeshCore Australia: QLD</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_br">MeshCore Brazil</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_cr">MeshCore Costa Rica</string>
+    <!-- The MeshCore profile; "MeshCore" stays. "EU/UK" is the European Union and the United Kingdom, in the language's own abbreviations; translate "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_eu_narrow">MeshCore EU/UK (narrow)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name and "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_cz_narrow">MeshCore Czech Republic (narrow)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. "EU" is the European Union, in the language's own abbreviation; "433 MHz" is the band; translate "long range". -->
     <string name="radio_preset_meshcore_eu_433_long_range">MeshCore EU 433 MHz (long range)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. "EU" is the European Union, in the language's own abbreviation; "433 MHz" is the band; translate "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_eu_433_narrow">MeshCore EU 433 MHz (narrow)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_hu">MeshCore Hungary</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_nl">MeshCore Netherlands</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name and "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_nz_narrow">MeshCore New Zealand (narrow)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name; Gisborne is a New Zealand city, as the language writes it. -->
     <string name="radio_preset_meshcore_nz_gisborne">MeshCore New Zealand (Gisborne)</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name; "433" is the band in megahertz. -->
     <string name="radio_preset_meshcore_pt_433">MeshCore Portugal 433</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name; "868" is the band in megahertz. -->
     <string name="radio_preset_meshcore_pt_868">MeshCore Portugal 868</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_sk">MeshCore Slovakia</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name. -->
     <string name="radio_preset_meshcore_ch">MeshCore Switzerland</string>
+    <!-- The MeshCore profile; "MeshCore" stays. Translate the country name and "narrow" (its narrow bandwidth). -->
     <string name="radio_preset_meshcore_vn_narrow">MeshCore Vietnam (narrow)</string>
     <!-- Radio Detail row: the radio's limit on how much of the hour it may transmit. -->
     <string name="radio_transmit_limit">Transmit limit</string>
@@ -1214,6 +1245,117 @@
     <!-- Notification text under the title saying a watched node is on the air. -->
     <string name="notice_heard_body">You asked to be told the next time it was heard.</string>
 
+    <!-- Settings section header: how this phone takes part in the mesh. -->
+    <string name="settings_section_mesh">Mesh</string>
+    <!-- Settings row and page title: how far this phone's own transmissions travel. -->
+    <string name="routing_title">Routing</string>
+    <!-- Settings row, information only: the region database this app carries, which names the places devices forward for. -->
+    <string name="region_database_title">Region database</string>
+    <!-- Under Region database: its data release, then how many regions it holds, such as "2026.34.1 · 4,212 regions". -->
+    <plurals name="region_database_detail">
+        <item quantity="one"><xliff:g id="release" example="2026.34.1">%1$s</xliff:g> · <xliff:g id="count" example="1">%2$s</xliff:g> region</item>
+        <item quantity="other"><xliff:g id="release" example="2026.34.1">%1$s</xliff:g> · <xliff:g id="count" example="4,212">%2$s</xliff:g> regions</item>
+    </plurals>
+    <!-- Under Region database: its file is missing or damaged. -->
+    <string name="region_database_cannot_open">Region database can\'t be opened.</string>
+    <!-- Under Region database: this build of the app was made without one. -->
+    <string name="region_database_none">This build carries no region database.</string>
+    <!-- Settings row and page title: the space this app uses on this phone, and erasing it. -->
+    <string name="storage_title">Storage</string>
+    <!-- Settings row and page title: this app's version, website and licenses. -->
+    <string name="about_title">About UMSH</string>
+
+    <!-- Routing (settings.svg 3–4). -->
+    <!-- Section header on Routing, a noun: the most repeaters a transmission from this phone may cross. -->
+    <string name="routing_reach">Reach</string>
+    <!-- Routing row: the reach of this phone's messages and requests. -->
+    <string name="routing_messages">Messages and requests</string>
+    <!-- Routing row: the reach of this phone's beacons (its short presence announcements). -->
+    <string name="routing_beacons">Beacons</string>
+    <!-- A reach, counted in hops (repeaters crossed), such as "10 hops". -->
+    <plurals name="reach_hops">
+        <item quantity="one"><xliff:g id="count" example="1">%1$s</xliff:g> hop</item>
+        <item quantity="other"><xliff:g id="count" example="10">%1$s</xliff:g> hops</item>
+    </plurals>
+    <!-- A beacon reach of zero hops: only the nodes that hear this phone directly. -->
+    <string name="reach_direct">Direct neighbors only</string>
+    <!-- Warning title before a reach above the recommended one is kept, such as "More than 10 hops?". -->
+    <plurals name="reach_warning_title">
+        <item quantity="one">More than <xliff:g id="count" example="1">%1$s</xliff:g> hop?</item>
+        <item quantity="other">More than <xliff:g id="count" example="10">%1$s</xliff:g> hops?</item>
+    </plurals>
+    <!-- Warning body before a reach above the recommended one is kept for messages and requests. -->
+    <string name="reach_warning_messages">Setting a default flood hop count larger than <xliff:g id="count" example="10">%1$s</xliff:g> is not recommended. Are you sure you want to do this?</string>
+    <!-- Warning body before a reach above the recommended one is kept for beacons. -->
+    <plurals name="reach_warning_beacons">
+        <item quantity="one">Setting a beacon reach larger than <xliff:g id="count" example="1">%1$s</xliff:g> hop is not recommended. Are you sure you want to do this?</item>
+        <item quantity="other">Setting a beacon reach larger than <xliff:g id="count" example="5">%1$s</xliff:g> hops is not recommended. Are you sure you want to do this?</item>
+    </plurals>
+    <!-- Button in the reach warning: keeps the reach just chosen. -->
+    <string name="reach_warning_continue">Continue</string>
+
+    <!-- Storage (settings.svg 6). -->
+    <!-- Section header on Storage: what erases this app's data. A verb used as a heading. -->
+    <string name="storage_erase">Erase</string>
+    <!-- Destructive row on Storage: erases everything this app holds; it asks twice first. -->
+    <string name="storage_start_over">Start over…</string>
+    <!-- Under Start over on Storage. -->
+    <string name="storage_start_over_detail">Erases everything on this phone</string>
+
+    <!-- About UMSH (settings.svg 8). -->
+    <!-- About row: this app's version. -->
+    <string name="about_version">Version</string>
+    <!-- About's version: the version name, then the build number, such as "0.1 (1)". -->
+    <string name="about_version_value"><xliff:g id="version" example="0.1">%1$s</xliff:g> (<xliff:g id="build" example="1">%2$s</xliff:g>)</string>
+    <!-- About row: the project's website, which opens in the browser. Its address. -->
+    <string name="about_website" translatable="false">umsh.dev</string>
+    <!-- About row and page title: the licenses of the open-source software and data this app includes. -->
+    <string name="about_licenses">Open-source licenses</string>
+    <!-- Section header on Open-source licenses: where the region database's regions come from. -->
+    <string name="licenses_region_data">Region data</string>
+    <!-- Section header on Open-source licenses: the Rust libraries in the app's mesh core, by license. -->
+    <string name="licenses_rust_crates">Rust crates</string>
+
+    <!-- Diagnostics (settings.svg 7, P4-D14). -->
+    <!-- Settings row and page title: this app's log and the versions support asks for. -->
+    <string name="diagnostics_title">Diagnostics</string>
+    <!-- Section header on Diagnostics: the app's, the phone's, the core's and the radio's versions. -->
+    <string name="diagnostics_versions">Versions</string>
+    <!-- Diagnostics row: this app's version, labeled with the app's name. -->
+    <string name="diagnostics_app" translatable="false">UMSH</string>
+    <!-- Diagnostics row: the phone's Android version, labeled with the system's name. -->
+    <string name="diagnostics_android" translatable="false">Android</string>
+    <!-- Diagnostics row: the phone's maker and model, such as "Google Pixel 9". -->
+    <string name="diagnostics_device">Device</string>
+    <!-- Diagnostics row: the version of the app's mesh core interface, a number. -->
+    <string name="diagnostics_core_api">Core API</string>
+    <!-- Diagnostics row: the firmware version the companion radio reports. -->
+    <string name="diagnostics_radio_firmware">Radio firmware</string>
+    <!-- Diagnostics row: the hardware the companion radio reports. -->
+    <string name="diagnostics_radio_model">Radio model</string>
+    <!-- Diagnostics row: how many optional features the companion radio says it supports. -->
+    <string name="diagnostics_capabilities">Capabilities</string>
+    <!-- Section header on Diagnostics: the lines this app logged. -->
+    <string name="diagnostics_log">Log</string>
+    <!-- Diagnostics log filter: every line. -->
+    <string name="diagnostics_filter_all">All</string>
+    <!-- Diagnostics log filter: only error lines. -->
+    <string name="diagnostics_filter_errors">Errors</string>
+    <!-- Shown on Diagnostics when the system log will not open. -->
+    <string name="diagnostics_unreadable">The log can\'t be read.</string>
+    <!-- Shown on Diagnostics when there are no log lines to show. -->
+    <string name="diagnostics_empty">No log entries</string>
+    <!-- Top bar action on Diagnostics: shares the log and versions as a text file. -->
+    <string name="diagnostics_share">Share diagnostics</string>
+    <!-- Title of the dialog shown when the diagnostics file for Share diagnostics could not be written. The body is the reason Android gave. -->
+    <string name="diagnostics_share_failed_title">Couldn’t share diagnostics</string>
+    <!-- Spoken before an error line in the diagnostics log. -->
+    <string name="diagnostics_error">Error</string>
+    <!-- Accessibility action on the Diagnostics log, its rows and its notes: reads the log again, as a pull does. -->
+    <string name="diagnostics_refresh">Refresh</string>
+    <!-- File name of a shared diagnostics log, without extension. The placeholder is a date and time, such as 2026-11-21 2204. -->
+    <string name="diagnostics_file_name">UMSH Diagnostics <xliff:g id="date_time" example="2026-11-21 2204">%1$s</xliff:g></string>
+
     <!-- Settings section header: settings of this app on this phone. -->
     <string name="settings_section_this_app">This app</string>
     <!-- Settings row and page title: notification settings. -->
@@ -1251,8 +1393,9 @@
     <string name="peers_empty_title">No known nodes</string>
     <!-- Peers list with no nodes at all: body. -->
     <string name="peers_empty_body">Import a peer to get started, or listen for nodes announcing themselves nearby.</string>
-    <!-- Footer under search's Discovered nodes. -->
+    <!-- Peers list with nodes heard but none saved: the line under the saved sections. -->
     <string name="peers_none_saved">No saved nodes. Nodes heard over the air appear in search until you save them.</string>
+    <!-- Footer under search's Discovered nodes. -->
     <string name="peers_search_discovered_footer">Heard over the air but not saved.</string>
     <!-- Peers search found nothing. -->
     <string name="peers_search_nothing">No nodes match this search.</string>
@@ -1508,6 +1651,20 @@
     <string name="signal_snr">SNR <xliff:g id="value" example="6.5">%1$s</xliff:g> dB</string>
     <!-- A radio reading: signal strength, then signal-to-noise ratio. -->
     <string name="signal_reading"><xliff:g id="strength" example="−97 dBm">%1$s</xliff:g> · <xliff:g id="noise" example="SNR 6.5 dB">%2$s</xliff:g></string>
+    <!-- TalkBack: a received signal strength in words, as in "−97 decibel-milliwatts"; the number as formatted. -->
+    <plurals name="unit_value_dbm">
+        <item quantity="one"><xliff:g id="value" example="1">%1$s</xliff:g> decibel-milliwatt</item>
+        <item quantity="other"><xliff:g id="value" example="−97">%1$s</xliff:g> decibel-milliwatts</item>
+    </plurals>
+    <!-- TalkBack: a level in decibels in words, as in "6.5 decibels"; the number as formatted, often with one decimal. -->
+    <plurals name="unit_value_db">
+        <item quantity="one"><xliff:g id="value" example="1">%1$s</xliff:g> decibel</item>
+        <item quantity="other"><xliff:g id="value" example="6.5">%1$s</xliff:g> decibels</item>
+    </plurals>
+    <!-- TalkBack: a signal-to-noise ratio in words; a level in decibels, as in "signal-to-noise ratio 6.5 decibels". -->
+    <string name="signal_snr_spoken">signal-to-noise ratio <xliff:g id="value" example="6.5 decibels">%1$s</xliff:g></string>
+    <!-- TalkBack: a radio reading in words: signal strength, then signal-to-noise ratio. -->
+    <string name="signal_reading_spoken"><xliff:g id="strength" example="−97 decibel-milliwatts">%1$s</xliff:g>, <xliff:g id="noise" example="signal-to-noise ratio 6.5 decibels">%2$s</xliff:g></string>
 
     <!-- Neighboring repeaters and Discover (repeaters-discover.svg). -->
     <!-- Peer page action tile, a noun: opens what this repeater reports hearing around it. "Neighbors" are the repeaters in its radio range. -->
@@ -1656,6 +1813,8 @@
     <string name="manual_path_ping">Ping along path</string>
     <!-- Ping along path's result: the node replied; the round trip, such as "3.8 s". -->
     <string name="manual_path_replied">Replied in <xliff:g id="time" example="3.8 s">%1$s</xliff:g></string>
+    <!-- TalkBack: Ping along path's result, then the reply's signal, such as "Replied in 3.8 seconds, −97 decibel-milliwatts, signal-to-noise ratio 6.5 decibels". -->
+    <string name="manual_path_replied_spoken_signal"><xliff:g id="result" example="Replied in 3.8 seconds">%1$s</xliff:g>, <xliff:g id="signal" example="−97 decibel-milliwatts, signal-to-noise ratio 6.5 decibels">%2$s</xliff:g></string>
     <!-- TalkBack: the spinner while Ping along path waits for a reply. -->
     <string name="manual_path_pinging">Waiting for a reply</string>
     <!-- Manual path section header: how long the path stands ahead of learned ones. "Hold" is a noun. -->
@@ -2120,4 +2279,1371 @@
     <string name="member_identity_requested">Identity requested</string>
     <!-- Under Request identity. -->
     <string name="member_request_footer">Asking over the channel invites this member to send their full identity.</string>
+    <!-- Map (map.svg). -->
+    <!-- Map chip value and menu item: draws every node that reported a location. -->
+    <string name="map_show_all">All nodes</string>
+    <!-- Map chip value and menu item: only nodes saved to Peers. -->
+    <string name="map_show_saved">Saved</string>
+    <!-- Map chip value and menu item: only favorite nodes. -->
+    <string name="map_show_favorites">Favorites</string>
+    <!-- Map chip value and menu item: nodes heard in the last hour. -->
+    <string name="map_heard_hour">Past hour</string>
+    <!-- Map chip value and menu item: nodes heard in the last day (the default). -->
+    <string name="map_heard_day">Past day</string>
+    <!-- Map chip value and menu item: nodes heard in the last week. -->
+    <string name="map_heard_week">Past week</string>
+    <!-- Map chip value and menu item: nodes heard at any time. -->
+    <string name="map_heard_any">Any time</string>
+    <!-- Map chip label while no capability is chosen: opens the capability filter. -->
+    <string name="map_capabilities">Capabilities</string>
+    <!-- Map capability menu: the first toggle, which clears every capability chosen. -->
+    <string name="map_capabilities_any">Any capability</string>
+    <!-- Map chip label and sheet header part with two or more capabilities chosen. -->
+    <plurals name="map_capabilities_count">
+        <item quantity="one"><xliff:g id="count" example="1">%d</xliff:g> capability</item>
+        <item quantity="other"><xliff:g id="count" example="2">%d</xliff:g> capabilities</item>
+    </plurals>
+    <!-- TalkBack name of the map's first chip: which nodes are shown ("Show" as in which nodes). The placeholder is the chip's value, such as All nodes. -->
+    <string name="map_chip_show">Show, <xliff:g id="value" example="All nodes">%1$s</xliff:g></string>
+    <!-- TalkBack name of the map's second chip: how recently a node must have been heard ("Heard" as in how recently). The placeholder is the chip's value, such as Past day. -->
+    <string name="map_chip_heard">Heard, <xliff:g id="value" example="Past day">%1$s</xliff:g></string>
+    <!-- TalkBack name of the map's capability chip. The placeholder is the chip's value, such as Capabilities or Repeater. -->
+    <string name="map_chip_capabilities">Capabilities, <xliff:g id="value" example="Repeater">%1$s</xliff:g></string>
+    <!-- Map menu item and empty-state button: puts every map filter back to its default. -->
+    <string name="map_clear_filters">Clear filters</string>
+    <!-- Map sheet header: how many nodes the list shows. -->
+    <plurals name="map_nodes_count">
+        <item quantity="one"><xliff:g id="count" example="1">%d</xliff:g> node</item>
+        <item quantity="other"><xliff:g id="count" example="7">%d</xliff:g> nodes</item>
+    </plurals>
+    <!-- Map sheet header: the count, then each filter that differs from the default, one part at a time: "7 nodes · Repeater". -->
+    <string name="map_header_join"><xliff:g id="before" example="7 nodes">%1$s</xliff:g> · <xliff:g id="part" example="Repeater">%2$s</xliff:g></string>
+    <!-- TalkBack: the map itself, as one item. The placeholder is the node count, such as 7 nodes. -->
+    <string name="map_surface">Map, <xliff:g id="count" example="7 nodes">%1$s</xliff:g></string>
+    <!-- Label under the companion radio's own position on the map. Not this phone's position. -->
+    <string name="map_this_radio">This radio</string>
+    <!-- Map list row subtitle for a node a repeater reported. The placeholder is the repeater's name. -->
+    <string name="map_subtitle_reported">Reported by <xliff:g id="reporter" example="Spencer Butte">%1$s</xliff:g></string>
+    <!-- Map list row subtitle for a node a repeater reported. The placeholders are the repeater's name and when it last heard the node, such as 20 min. ago. -->
+    <string name="map_subtitle_reported_heard">Reported by <xliff:g id="reporter" example="Spencer Butte">%1$s</xliff:g> · heard <xliff:g id="age" example="20 min. ago">%2$s</xliff:g></string>
+    <!-- Map list row subtitle: when the node was last heard. The placeholder is an age, such as 2 min. ago or just now. -->
+    <string name="map_subtitle_heard">Heard <xliff:g id="age" example="2 min. ago">%1$s</xliff:g></string>
+    <!-- Map list row subtitle: when the node was last heard, and when it last placed itself, much earlier. The placeholders are an age and an age or a date, such as 18 min. ago and Oct 30. -->
+    <string name="map_subtitle_heard_location">Heard <xliff:g id="age" example="18 min. ago">%1$s</xliff:g> · location from <xliff:g id="when" example="Oct 30">%2$s</xliff:g></string>
+    <!-- TalkBack: the mark beside a map row whose position nobody vouched for. -->
+    <string name="map_location_unverified">Location unverified</string>
+    <!-- TalkBack: the mark beside a map row whose position a repeater reported. -->
+    <string name="map_location_reported">Position reported by a repeater</string>
+    <!-- What tapping a map list row does when it is not selected yet (TalkBack); also the peer page's map card (TalkBack) and a neighbor's menu item: switches to the Map tab on this node. -->
+    <string name="map_show_on_map">Show on map</string>
+    <!-- Map row menu item and TalkBack action: opens the node's peer page ("Details" as in the node's own page). -->
+    <string name="map_details">Details</string>
+    <!-- Map row menu item and TalkBack action: hands the node's place to whatever map app the phone has. -->
+    <string name="map_open_in_maps">Open in maps app</string>
+    <!-- Under a peer's map card: when this phone heard the node's location, then the size of the area it names. The placeholders are a time or a date and time, such as 10:21 AM, and a size, such as 38 m. -->
+    <string name="peer_map_caption"><xliff:g id="when" example="10:21 AM">%1$s</xliff:g> · within\u00A0<xliff:g id="size" example="38 m">%2$s</xliff:g></string>
+    <!-- Under a peer's map card when it is not known when the location was heard: the size of the area it names, such as 38 m. -->
+    <string name="peer_map_within">Within\u00A0<xliff:g id="size" example="38 m">%1$s</xliff:g></string>
+    <!-- The map credit over a peer's map card: the tile schema's and the data's, as a static map must carry them. Proper names, never translated. -->
+    <string name="peer_map_credit" translatable="false">© OpenMapTiles © OpenStreetMap</string>
+    <!-- Map list, empty: no node has reported a location. -->
+    <string name="map_empty_no_locations">No reported locations</string>
+    <!-- Map list, empty: the filters hide every node. -->
+    <string name="map_empty_no_match">No nodes match</string>
+    <!-- Map list, empty: only the default Past day hides the nodes. -->
+    <string name="map_empty_no_recent">No recent locations</string>
+    <!-- Map empty-state button: switches to the Peers tab. -->
+    <string name="map_show_list">Show list</string>
+    <!-- Map empty-state button: shows nodes heard at any time. -->
+    <string name="map_show_older">Show older</string>
+    <!-- TalkBack action on the map's list sheet: makes it taller. -->
+    <string name="map_sheet_expand">Expand</string>
+    <!-- TalkBack action on the map's list sheet: makes it shorter. -->
+    <string name="map_sheet_collapse">Collapse</string>
+    <!-- Map data attribution: proper names, never translated. -->
+    <string name="map_attribution_openfreemap" translatable="false">© OpenFreeMap</string>
+    <string name="map_attribution_openmaptiles" translatable="false">© OpenMapTiles</string>
+    <string name="map_attribution_openstreetmap" translatable="false">© OpenStreetMap contributors</string>
+
+    <!-- Remote management (P4g). -->
+    <!-- Peer page action tile, a verb: read and change the node’s settings. -->
+    <string name="verb_manage">Manage</string>
+    <!-- Title of the page that reads and changes a device’s settings; also Radio Detail’s row that opens it. -->
+    <string name="manage_device_title">Manage device</string>
+    <!-- Managing a node: shown in place of the page when the device could not be opened. -->
+    <string name="manage_cant_manage">Can\'t manage this device</string>
+    <!-- Managing a node: top bar button that writes the edits to the device. -->
+    <string name="manage_apply">Apply</string>
+    <!-- Managing a node: top bar button (icon) that asks the device again. -->
+    <string name="manage_refresh">Refresh</string>
+    <!-- Managing a node: status strip while a request is outstanding. -->
+    <string name="manage_waiting">Waiting for the device…</string>
+    <!-- Managing a node: status strip button that stops waiting for the device. -->
+    <string name="manage_cancel">Cancel</string>
+    <!-- Managing a node: status strip close button (icon), read out by TalkBack. -->
+    <string name="manage_dismiss_problem">Dismiss</string>
+    <!-- Managing a node: how fresh the page’s values are, while they are being asked for. -->
+    <string name="manage_asking">Asking the device…</string>
+    <!-- Managing a node: how fresh the page’s values are, when nothing has been read. -->
+    <string name="manage_not_read_yet">Not read yet.</string>
+    <!-- Managing a node: how fresh the page’s values are, read this session. -->
+    <string name="manage_read_just_now">Read from the device just now.</string>
+    <!-- Managing a node: how fresh the page’s values are, from what was read before. The placeholder is an age. -->
+    <string name="manage_last_read">Last read <xliff:g id="age" example="3 min ago">%s</xliff:g>.</string>
+    <!-- Managing a node: asked on going back with edits. -->
+    <string name="manage_leave_title">You have unapplied changes.</string>
+    <!-- Managing a node: leave-with-edits button. -->
+    <string name="manage_leave_apply">Apply and go back</string>
+    <!-- Managing a node: leave-with-edits button. -->
+    <string name="manage_leave_discard">Discard changes</string>
+    <!-- Managing a node: leave-with-edits button. -->
+    <string name="manage_leave_keep">Keep editing</string>
+    <!-- Managing a node: the device card’s model and firmware version. -->
+    <string name="manage_card_model_firmware"><xliff:g id="model" example="LILYGO T-Echo">%1$s</xliff:g> · Firmware <xliff:g id="version" example="2026.11.2">%2$s</xliff:g></string>
+    <!-- Managing a node: the device card’s firmware version, with no model reported. -->
+    <string name="manage_card_firmware">Firmware <xliff:g id="version" example="2026.11.2">%1$s</xliff:g></string>
+    <!-- Managing a node: when the device was last asked what it is. The placeholder is an age. -->
+    <string name="manage_card_asked">Asked <xliff:g id="age" example="3 min ago">%s</xliff:g></string>
+    <!-- Managing a node: the device card while it is being asked. -->
+    <string name="manage_card_asking">Asking the device what it is</string>
+    <!-- Managing a node: the device card when it never answered. -->
+    <string name="manage_card_unknown">Has not said what it is yet</string>
+    <!-- Managing a node: makes the device beep or blink so it can be found. -->
+    <string name="manage_find_device">Find this device</string>
+    <!-- Managing a node: stops the device beeping or blinking. -->
+    <string name="manage_stop_locating">Stop locating</string>
+    <!-- Managing a node: heading over the categories of settings. -->
+    <string name="manage_section_settings">Settings</string>
+    <!-- Managing a node: heading over firmware update, restart and factory reset. -->
+    <string name="manage_section_maintenance">Maintenance</string>
+    <!-- Managing a node: row that opens the firmware update entry dialog. DFU is Device Firmware Update. -->
+    <string name="manage_enter_dfu">Enter DFU mode…</string>
+    <!-- Managing a node: row that restarts the device; a confirmation follows. -->
+    <string name="manage_restart">Restart this device…</string>
+    <!-- Managing a node: row that erases the device; a confirmation follows. -->
+    <string name="manage_factory_reset">Factory reset…</string>
+    <!-- Managing a node: restart confirmation title. -->
+    <string name="manage_restart_title">Restart this device?</string>
+    <!-- Managing a node: restart confirmation message. -->
+    <string name="manage_restart_body">The device power-cycles and keeps everything it has saved. It is off the air until it comes back, and anything relaying through it is too.</string>
+    <!-- Managing a node: restart confirmation button. -->
+    <string name="manage_restart_confirm">Restart</string>
+    <!-- Managing a node: factory reset confirmation title. -->
+    <string name="manage_factory_reset_title">Factory reset this device?</string>
+    <!-- Managing a node: factory reset confirmation message. -->
+    <string name="manage_factory_reset_body">Every setting, key, and pairing is erased, including the device\'s own identity—it comes back as a node nobody has met, at a different address, and has to be set up from scratch.</string>
+    <!-- Managing a node: factory reset confirmation button. -->
+    <string name="manage_factory_reset_confirm">Erase everything and restart</string>
+    <!-- Managing a node: the device confirmed it entered firmware update mode. -->
+    <string name="manage_dfu_confirmed">DFU entry confirmed</string>
+    <!-- Managing a node: under DFU entry confirmed. -->
+    <string name="manage_dfu_leaving">The device is leaving UMSH.</string>
+    <!-- Firmware update entry dialog title, and its button. DFU is Device Firmware Update. -->
+    <string name="manage_dfu_title">Enter DFU mode</string>
+    <!-- Firmware update entry: label of the method menu. -->
+    <string name="manage_dfu_method">DFU method</string>
+    <!-- Firmware update entry method: the device’s own default. -->
+    <string name="manage_dfu_default">Default DFU</string>
+    <!-- Firmware update entry method: over a serial or USB link. -->
+    <string name="manage_dfu_serial">Serial/USB-CDC DFU</string>
+    <!-- Firmware update entry method: the device shows up as a drive to copy a file to. -->
+    <string name="manage_dfu_uf2">UF2 (File-copy) DFU</string>
+    <!-- Firmware update entry method: over Bluetooth. -->
+    <string name="manage_dfu_ble">BLE DFU</string>
+    <!-- Firmware update entry: the warning. -->
+    <string name="manage_dfu_warning">This device will stop normal operation and may stay inaccessible. Continue only if someone is ready to update its firmware by this method.</string>
+    <!-- Firmware update entry: added for the Bluetooth method. -->
+    <string name="manage_dfu_ble_range">The updater must be within Bluetooth range.</string>
+    <!-- Firmware update entry: what the button does not do. -->
+    <string name="manage_dfu_only_enters">This only enters DFU; it does not install firmware.</string>
+    <!-- Firmware update entry: the button that sends the request. -->
+    <string name="manage_dfu_enter">Enter DFU mode</string>
+    <!-- Managing a node: the battery category. -->
+    <string name="manage_category_power">Power</string>
+    <!-- Managing a node: the sensors category. -->
+    <string name="manage_category_sensors">Sensors</string>
+    <!-- Managing a node: the traffic counters category. -->
+    <string name="manage_category_statistics">Statistics</string>
+    <!-- Managing a node: the satellite positioning receiver category. -->
+    <string name="manage_category_gnss">GNSS</string>
+    <!-- Managing a node: no radio link is there to carry the request. -->
+    <string name="manage_problem_no_radio">No radio to send through.</string>
+    <!-- Managing a node: the radio’s queue of outstanding requests is full. -->
+    <string name="manage_problem_radio_busy">The radio has too many requests waiting.</string>
+    <!-- Managing a node: a key or network table on the device has no room left. -->
+    <string name="manage_problem_table_full">The device\'s list is full.</string>
+    <!-- Managing a node: it lacks what the request needs. -->
+    <string name="manage_problem_unsupported">The device doesn\'t support this.</string>
+    <!-- Managing a node: some values were refused, so nothing was saved. -->
+    <string name="manage_problem_not_all_saved">Settings the device did accept are running but not saved.</string>
+    <!-- Managing a node: some values were refused. -->
+    <string name="manage_problem_not_all_applied">The device rejected some changes.</string>
+    <!-- Managing a node: the request could not be encoded. -->
+    <string name="manage_problem_not_built">This app couldn\'t build that request.</string>
+    <!-- Managing a node: the stored entry the request names is gone. -->
+    <string name="manage_problem_not_found">The device no longer has it.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_not_implemented">Rejected: the device does not implement this setting.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_not_implemented">The device does not implement this.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_out_of_range">Rejected: the device says it is out of range.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_out_of_range">The device says a value is out of range.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_not_now">Rejected: the device\'s current state does not allow it.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_not_now">The device\'s current state does not allow this.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_too_large">Rejected: it is too large for the device to hold.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_too_large">This is too large for the device to hold.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_busy">Rejected: the device was busy.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_busy">The device was busy.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_not_permitted">Rejected: the device does not allow this change.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_not_permitted">The device does not allow this.</string>
+    <!-- Managing a node: under a setting it refused. -->
+    <string name="manage_rejected_no_status">The device rejected this value.</string>
+    <!-- Managing a node: it refused a request. -->
+    <string name="manage_refused_no_status">The device refused the request.</string>
+    <!-- Managing a node: under a setting it refused. The placeholder is a status name. -->
+    <string name="manage_rejected_other">Rejected: the device answered <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Managing a node: it refused a request. The placeholder is a status name. -->
+    <string name="manage_refused_other">The device refused the request: <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Managing a node: under a field whose value the device cannot hold. -->
+    <string name="manage_field_out_of_range">This value is out of range.</string>
+    <!-- Managing a node: under the bridge server’s host field. -->
+    <string name="manage_field_host_invalid">Enter a host name or an IP address.</string>
+    <!-- Managing a node: under the bridge server’s port field. The placeholders are the lowest and highest port. -->
+    <string name="manage_field_port_invalid">Enter a port from <xliff:g id="low" example="1">%1$d</xliff:g> to <xliff:g id="high" example="65,535">%2$d</xliff:g>.</string>
+    <!-- Managing a node: under the bridge server’s identity field. -->
+    <string name="manage_field_server_key_invalid">Enter a valid UMSH server identity, or leave it empty to clear it.</string>
+    <!-- Managing a node: under the local network group field. -->
+    <string name="manage_field_group_invalid">Enter a multicast group or a peer address, with an optional port.</string>
+    <!-- Managing a node: under the ingress limit field. The placeholders are the lowest and highest limit. -->
+    <string name="manage_field_limit_invalid" tools:ignore="PluralsCandidate">Enter a limit from <xliff:g id="low" example="1">%1$d</xliff:g> to <xliff:g id="high" example="65,535">%2$d</xliff:g> frames per minute.</string>
+    <!-- Managing a node: under a network address field. -->
+    <string name="manage_field_address_invalid">Enter a valid address for this network.</string>
+    <!-- Managing a node: under the prefix length field. -->
+    <string name="manage_field_prefix_invalid">Enter a prefix length that fits the address.</string>
+    <!-- Managing a node: under the router field. -->
+    <string name="manage_field_gateway_invalid">Enter a valid router address, or leave it empty.</string>
+    <!-- Managing a node: under the DNS resolvers field. -->
+    <string name="manage_field_resolver_invalid">Enter a valid address for each resolver.</string>
+    <!-- Managing a node: a value nobody has asked the device for yet. -->
+    <string name="manage_value_not_read">Not read</string>
+    <!-- Managing a node: the device holds no value for this right now. -->
+    <string name="manage_value_unavailable">Unavailable</string>
+    <!-- Managing a node: a value it reported could not be decoded. -->
+    <string name="manage_value_invalid">Invalid reading</string>
+    <!-- Managing a node: a value could not be read. -->
+    <string name="manage_value_read_failed">Read failed</string>
+    <!-- Managing a node: a value could not be read. The placeholder is a status name. -->
+    <string name="manage_value_read_failed_status">Read failed (<xliff:g id="status" example="Radio busy">%1$s</xliff:g>)</string>
+    <!-- Managing a node: a reported yes-or-no value. -->
+    <string name="manage_yes">Yes</string>
+    <!-- Managing a node: a reported yes-or-no value. -->
+    <string name="manage_no">No</string>
+    <!-- Power row: battery level. -->
+    <string name="manage_power_charge">Charge</string>
+    <!-- Power row: battery voltage. -->
+    <string name="manage_power_voltage">Voltage</string>
+    <!-- Power row: charging state. -->
+    <string name="manage_power_state">State</string>
+    <!-- Power row label when the battery gave no readings. -->
+    <string name="manage_power_battery">Battery</string>
+    <!-- Power: the device reports a battery but no readings from it. -->
+    <string name="manage_power_no_readings">No readings</string>
+    <!-- Power section heading. -->
+    <string name="manage_power_section_battery">Battery</string>
+    <!-- Power section heading. -->
+    <string name="manage_power_section_charging">Charging</string>
+    <!-- Power section heading: the battery gauge chip. -->
+    <string name="manage_power_section_gauge">Fuel gauge</string>
+    <!-- Power row: battery current; positive flows into the battery. -->
+    <string name="manage_power_current">Current</string>
+    <!-- Power row. -->
+    <string name="manage_power_remaining_capacity">Remaining capacity</string>
+    <!-- Power row: the gauge’s learned full capacity. -->
+    <string name="manage_power_full_capacity">Full capacity</string>
+    <!-- Power row: the battery’s nominal capacity. -->
+    <string name="manage_power_design_capacity">Design capacity</string>
+    <!-- Power row. -->
+    <string name="manage_power_battery_present">Battery present</string>
+    <!-- Power row: whether external power is connected. -->
+    <string name="manage_power_external_power">External power</string>
+    <!-- Power row: the gauge’s recommended charge voltage. -->
+    <string name="manage_power_requested_voltage">Requested charge voltage</string>
+    <!-- Power row. -->
+    <string name="manage_power_gauge_full">Gauge reports full</string>
+    <!-- Power row: whether the gauge is ready. -->
+    <string name="manage_power_initialized">Initialized</string>
+    <!-- Power row: whether the gauge smooths its readings. -->
+    <string name="manage_power_smoothing">Smoothing</string>
+    <!-- Power row: the gauge’s reporting format. -->
+    <string name="manage_power_format">Format</string>
+    <!-- Power row: raw gauge status bits. -->
+    <string name="manage_power_status_flags">Status flags</string>
+    <!-- Power row: raw gauge operation bits. -->
+    <string name="manage_power_operation_flags">Operation flags</string>
+    <!-- Power value: the gauge reports its largest value. -->
+    <string name="manage_power_maximum">Maximum</string>
+    <!-- Battery state. -->
+    <string name="manage_charge_discharging">Discharging</string>
+    <!-- Battery state. -->
+    <string name="manage_charge_charging">Charging</string>
+    <!-- Battery state. -->
+    <string name="manage_charge_charged">Charged</string>
+    <!-- Battery state: external power present, but not charging. -->
+    <string name="manage_charge_not_charging">Not charging</string>
+    <!-- Power value: a gauge format this app does not know. The placeholder is its number. -->
+    <string name="manage_power_format_unknown">Unknown (<xliff:g id="format" example="2">%1$d</xliff:g>)</string>
+    <!-- Sensors row. -->
+    <string name="manage_sensors_light">Ambient light</string>
+    <!-- Sensors section heading. -->
+    <string name="manage_sensors_temperature">Temperature</string>
+    <!-- Sensors row: a temperature sensor the device gave no name. The placeholder is its position in the list. -->
+    <string name="manage_sensors_unnamed">Temperature <xliff:g id="position" example="1">%1$d</xliff:g></string>
+    <!-- Sensors: the device reported an empty list of temperature sensors. -->
+    <string name="manage_sensors_none">No temperature sensors</string>
+    <!-- Sensors: the temperature sensor names were refused or not answered. -->
+    <string name="manage_sensors_names_unreadable">Sensor names could not be read.</string>
+    <!-- Sensors: the names did not decode, or name fewer sensors than it measures. -->
+    <string name="manage_sensors_names_incomplete">Sensor names are invalid or incomplete.</string>
+    <!-- A temperature in the locale’s unit, then in degrees Celsius. -->
+    <string name="manage_temperature_with_celsius"><xliff:g id="temperature" example="72.5 °F">%1$s</xliff:g> (<xliff:g id="celsius" example="22.5 °C">%2$s</xliff:g>)</string>
+    <!-- Statistics section heading. -->
+    <string name="manage_stats_transmit">Transmit</string>
+    <!-- Statistics row: packets sent. -->
+    <string name="manage_stats_packets">Packets</string>
+    <!-- Statistics row: transmissions put off because the channel was in use. -->
+    <string name="manage_stats_channel_busy">Deferred—channel busy</string>
+    <!-- Statistics row: the share of the past hour spent transmitting. -->
+    <string name="manage_stats_duty_cycle">Duty cycle</string>
+    <!-- Statistics section heading. -->
+    <string name="manage_stats_receive">Receive</string>
+    <!-- Statistics row: UMSH packets received. -->
+    <string name="manage_stats_umsh_packets">UMSH packets</string>
+    <!-- Statistics row: packets received damaged. -->
+    <string name="manage_stats_bad_crc">Bad CRC</string>
+    <!-- Statistics row: packets received of other protocols. -->
+    <string name="manage_stats_non_umsh">Non-UMSH packets</string>
+    <!-- Statistics row: packets addressed to this device. -->
+    <string name="manage_stats_for_this_node">For this node</string>
+    <!-- Statistics row: the share of the past five minutes other transmitters occupied the channel. -->
+    <string name="manage_stats_airtime_heard">Airtime heard</string>
+    <!-- Statistics row: how many repeaters the device heard in the past hour. -->
+    <string name="manage_stats_repeaters_heard">Repeaters heard</string>
+    <!-- Statistics section heading. -->
+    <string name="manage_stats_forwarding">Forwarding</string>
+    <!-- Statistics row: packets relayed. -->
+    <string name="manage_stats_forwarded">Forwarded</string>
+    <!-- Statistics row: packets not relayed by policy. -->
+    <string name="manage_stats_policy_dropped">Policy dropped</string>
+    <!-- Statistics row: relays called off because another node relayed first. -->
+    <string name="manage_stats_canceled">Canceled</string>
+    <!-- Statistics section heading: a product name, the other mesh protocol. -->
+    <string name="manage_stats_meshcore">MeshCore</string>
+    <!-- Statistics row: MeshCore packets heard. -->
+    <string name="manage_stats_seen">Seen</string>
+    <!-- Statistics row: MeshCore packets relayed along a route. -->
+    <string name="manage_stats_forwarded_routed">Forwarded routed</string>
+    <!-- Statistics row: MeshCore packets relayed by flooding. -->
+    <string name="manage_stats_forwarded_flood">Forwarded flood</string>
+    <!-- Statistics row: MeshCore packets not relayed. -->
+    <string name="manage_stats_declined">Declined</string>
+    <!-- Statistics row, a noun: how many times the device reset its radio chip. -->
+    <string name="manage_stats_radio_resets">Radio resets</string>
+    <!-- Statistics row: how long since the device started. -->
+    <string name="manage_stats_uptime">Uptime</string>
+    <!-- Statistics row: zeroes the counters; a confirmation follows. -->
+    <string name="manage_stats_reset">Reset counters…</string>
+    <!-- Statistics: reset confirmation title. -->
+    <string name="manage_stats_reset_title">Reset all counters?</string>
+    <!-- Statistics: reset confirmation message. -->
+    <string name="manage_stats_reset_body">Duty cycle and uptime are not reset.</string>
+    <!-- Statistics: reset confirmation button. -->
+    <string name="manage_stats_reset_confirm">Reset counters</string>
+    <!-- GNSS section heading. -->
+    <string name="manage_gnss_receiver">Receiver</string>
+    <!-- GNSS setting: whether the receiver runs. -->
+    <string name="manage_gnss_enabled">Receiver enabled</string>
+    <!-- GNSS section heading: what the receiver sees now. -->
+    <string name="manage_gnss_current_fix">Current fix</string>
+    <!-- GNSS row: the kind of position fix. -->
+    <string name="manage_gnss_fix">Fix</string>
+    <!-- GNSS value: no fix yet. -->
+    <string name="manage_gnss_searching">Searching</string>
+    <!-- GNSS value: a fix without altitude. -->
+    <string name="manage_gnss_fix_2d">2D</string>
+    <!-- GNSS value: a fix with altitude. -->
+    <string name="manage_gnss_fix_3d">3D</string>
+    <!-- GNSS value: a fix of a kind the device did not say. -->
+    <string name="manage_gnss_fix_unknown">Fix</string>
+    <!-- GNSS row. -->
+    <string name="manage_gnss_position">Position</string>
+    <!-- GNSS row. -->
+    <string name="manage_gnss_altitude">Altitude</string>
+    <!-- GNSS row. -->
+    <string name="manage_gnss_satellites_used">Satellites used</string>
+    <!-- GNSS row. -->
+    <string name="manage_gnss_satellites_in_view">Satellites in view</string>
+    <!-- GNSS value: latitude, then longitude. -->
+    <string name="manage_gnss_coordinates"><xliff:g id="latitude" example="44.05210°">%1$s</xliff:g>, <xliff:g id="longitude" example="−123.09210°">%2$s</xliff:g></string>
+    <!-- Manage device: the category of a device's radio settings. -->
+    <string name="manage_category_radio">Radio</string>
+    <!-- Manage device: the category of what a device advertises about itself, and where it is. -->
+    <string name="manage_category_identity">Identity</string>
+    <!-- Manage device: the category of a device's clock and time zone. -->
+    <string name="manage_category_time">Time</string>
+    <!-- TalkBack: a number field's name, then its unit's spoken name, such as "Frequency in kilohertz". -->
+    <string name="manage_number_label"><xliff:g id="title" example="Frequency">%1$s</xliff:g> in <xliff:g id="unit" example="kilohertz">%2$s</xliff:g></string>
+    <!-- Unit beside a frequency field: kilohertz. -->
+    <string name="manage_unit_khz">kHz</string>
+    <!-- Unit beside a transmit power field: decibel-milliwatts. -->
+    <string name="manage_unit_dbm">dBm</string>
+    <!-- Unit beside an altitude field: meters. -->
+    <string name="manage_unit_meters">m</string>
+    <!-- Unit beside an altitude field where the reader's measurement system uses feet. -->
+    <string name="manage_unit_feet">ft</string>
+    <!-- TalkBack: the unit dBm said in words, after a field's name, as in "Transmit power in decibel-milliwatts". -->
+    <string name="unit_name_dbm">decibel-milliwatts</string>
+    <!-- TalkBack: the unit dB said in words, after a field's name, as in "Minimum SNR in decibels". -->
+    <string name="unit_name_db">decibels</string>
+    <!-- Unit beside a latitude or longitude field: degrees. -->
+    <string name="manage_unit_degrees">°</string>
+    <!-- A setting that can be changed: the warning before applying, asked over the mesh, when the change can leave the device where it cannot be reached. Title, and its confirming button. -->
+    <string name="manage_radio_warning_title">Change this device\'s radio</string>
+    <!-- The message of the warning before applying new radio settings to a device over the mesh. -->
+    <string name="manage_radio_warning_body">A device left on a frequency or modem profile the rest of the mesh is not using cannot be reached to change back.</string>
+    <!-- Radio: section header over the radio profile picker. -->
+    <string name="manage_radio_section_preset">Preset</string>
+    <!-- Radio: the picker of vetted radio profiles. -->
+    <string name="manage_radio_profile">Radio profile</string>
+    <!-- Radio: the profile picker's value when the settings match no vetted profile. -->
+    <string name="manage_radio_profile_custom">Custom</string>
+    <!-- Radio: section header over whether the radio runs and its frequency. -->
+    <string name="manage_radio_section_radio">Radio</string>
+    <!-- Radio: whether the device's radio is on. -->
+    <string name="manage_radio_enabled">Radio enabled</string>
+    <!-- Radio: the frequency field. -->
+    <string name="manage_radio_frequency">Frequency</string>
+    <!-- Radio: section header over the LoRa modem settings. -->
+    <string name="manage_radio_section_modem">Modem profile</string>
+    <!-- Radio: the LoRa bandwidth picker. -->
+    <string name="manage_radio_bandwidth">Bandwidth</string>
+    <!-- Radio: the LoRa spreading factor picker. -->
+    <string name="manage_radio_spreading_factor">Spreading factor</string>
+    <!-- Radio: a LoRa spreading factor, such as SF8. SF is the usual abbreviation. -->
+    <string name="manage_radio_sf">SF<xliff:g id="factor" example="8">%1$d</xliff:g></string>
+    <!-- Radio: the LoRa coding rate picker. -->
+    <string name="manage_radio_coding_rate">Coding rate</string>
+    <!-- Radio: a LoRa coding rate, such as 4/5. -->
+    <string name="manage_radio_cr">4/<xliff:g id="denominator" example="5">%1$d</xliff:g></string>
+    <!-- Radio: section header over transmit power and the transmit limit. -->
+    <string name="manage_radio_section_transmit">Transmit</string>
+    <!-- Radio: the transmit power field. -->
+    <string name="manage_radio_power">Transmit power</string>
+    <!-- Radio: the picker of how much of each hour the device may transmit. -->
+    <string name="manage_radio_limit">Transmit limit</string>
+    <!-- Radio: under Transmit limit, how much of the past hour the device spent transmitting. -->
+    <string name="manage_radio_limit_used"><xliff:g id="percent" example="2.1%">%1$s</xliff:g> used in the past hour</string>
+    <!-- Radio: a transmit limit of none. -->
+    <string name="manage_radio_limit_disabled">Disabled</string>
+    <!-- Identity: section header over the device's name. -->
+    <string name="manage_identity_section_name">Name</string>
+    <!-- Identity: the device's name field. -->
+    <string name="manage_identity_name">Name</string>
+    <!-- Identity: section header over the role and flags the device advertises. -->
+    <string name="manage_identity_section_advertised">Advertised identity</string>
+    <!-- Identity: the role picker. -->
+    <string name="manage_identity_role">Role</string>
+    <!-- Identity: the role picker's first item: the device states no role and one is derived from what it does. -->
+    <string name="manage_identity_role_automatic">Automatic</string>
+    <!-- Identity: whether the device advertises that it moves around. -->
+    <string name="manage_identity_mobile">Device moves around</string>
+    <!-- Identity: whether the device can be found by others. -->
+    <string name="manage_identity_discoverable">Discoverable</string>
+    <!-- Identity: section header over where the device says it is. -->
+    <string name="manage_identity_section_position">Position</string>
+    <!-- Identity: the position a device keeps for itself, read-only. -->
+    <string name="manage_identity_position">Position</string>
+    <!-- Identity: the position row of a device that advertises none. -->
+    <string name="manage_identity_position_none">None advertised</string>
+    <!-- Field title: a position's latitude. -->
+    <string name="manage_identity_latitude">Latitude</string>
+    <!-- Field title: a position's longitude. -->
+    <string name="manage_identity_longitude">Longitude</string>
+    <!-- Identity: the altitude field. -->
+    <string name="manage_identity_altitude">Altitude</string>
+    <!-- Identity: opens a map to choose the device's position. -->
+    <string name="manage_identity_choose_on_map">Choose on map</string>
+    <!-- Identity: places the device where this phone is. -->
+    <string name="manage_identity_use_phone">Use this phone\'s position</string>
+    <!-- Identity: removes the device's advertised position. -->
+    <string name="manage_identity_clear_position">Clear position</string>
+    <!-- Identity: this phone could not read its own position. -->
+    <string name="manage_identity_phone_unavailable">This phone could not find where it is.</string>
+    <!-- Identity: shown with only approximate location allowed; precise location is needed to place a device. -->
+    <string name="manage_identity_allow_precise">Allow precise location to use this phone\'s position.</string>
+    <!-- Identity: asks for precise location again. -->
+    <string name="manage_identity_allow">Allow</string>
+    <!-- Identity: whether the device's receiver keeps its advertised position. -->
+    <string name="manage_identity_gnss_updates">Update position from GNSS</string>
+    <!-- Identity: the picker of how coarsely the position is reported. -->
+    <string name="manage_identity_precision">Reported precision</string>
+    <!-- Identity: section header over the device's announcements. -->
+    <string name="manage_identity_section_announcements">Announcements</string>
+    <!-- Identity: how often the device sends a beacon. -->
+    <string name="manage_identity_beacon">Beacon</string>
+    <!-- Identity: how often the device advertises its identity. -->
+    <string name="manage_identity_advert">Identity</string>
+    <!-- Identity: whether the device sends a beacon when it starts. -->
+    <string name="manage_identity_startup_beacon">Beacon at startup</string>
+    <!-- TalkBack: the name of the choice of how far an announcement sent now travels. -->
+    <string name="manage_identity_reach">Reach</string>
+    <!-- Identity: an announcement that only the device's neighbors hear. -->
+    <string name="manage_identity_reach_nearby">Nearby</string>
+    <!-- Identity: an announcement that travels across the whole mesh. -->
+    <string name="manage_identity_reach_mesh">Across the mesh</string>
+    <!-- Identity: asks the device to advertise its identity now. -->
+    <string name="manage_identity_send_advert">Send advertisement</string>
+    <!-- Identity: asks the device to send a beacon now. -->
+    <string name="manage_identity_send_beacon">Send beacon</string>
+    <!-- An announcement interval of zero. -->
+    <string name="manage_interval_off">Off</string>
+    <!-- An announcement interval in hours. -->
+    <plurals name="manage_interval_hours">
+        <item quantity="one">Every hour</item>
+        <item quantity="other">Every <xliff:g id="count" example="4">%d</xliff:g> hours</item>
+    </plurals>
+    <!-- An announcement interval in minutes. -->
+    <plurals name="manage_interval_minutes">
+        <item quantity="one">Every minute</item>
+        <item quantity="other">Every <xliff:g id="count" example="20">%d</xliff:g> minutes</item>
+    </plurals>
+    <!-- An announcement interval in seconds. -->
+    <plurals name="manage_interval_seconds">
+        <item quantity="one">Every second</item>
+        <item quantity="other">Every <xliff:g id="count" example="90">%d</xliff:g> seconds</item>
+    </plurals>
+    <!-- Time: how long since the device last restarted. -->
+    <string name="manage_time_uptime">Uptime</string>
+    <!-- Time: section header over the device's clock. -->
+    <string name="manage_time_section_clock">Clock</string>
+    <!-- Time: what the device's clock reads now. -->
+    <string name="manage_time_device_time">Device time</string>
+    <!-- Time: a device whose clock has not been set. -->
+    <string name="manage_time_not_set">Not set</string>
+    <!-- Time: how far the device's clock is from this phone's. -->
+    <string name="manage_time_drift">Drift</string>
+    <!-- Time: the device's clock is ahead of this phone's by a duration, such as "12 sec". -->
+    <string name="manage_time_drift_ahead"><xliff:g id="duration" example="12 sec">%1$s</xliff:g> ahead of this phone</string>
+    <!-- Time: the device's clock is behind this phone's by a duration, such as "12 sec". -->
+    <string name="manage_time_drift_behind"><xliff:g id="duration" example="12 sec">%1$s</xliff:g> behind this phone</string>
+    <!-- Time: sets the device's clock from this phone's, at once. -->
+    <string name="manage_time_set_from_phone">Set from this phone</string>
+    <!-- Time: section header over the time zone and clock format. -->
+    <string name="manage_time_section_zone">Time zone</string>
+    <!-- Time: the device's time zone; opens the list of zones. Also that list's title. -->
+    <string name="manage_time_zone">Time zone</string>
+    <!-- Time: a zone as the abbreviation it keeps now and its offset, such as "PDT (UTC−07:00)". -->
+    <string name="manage_time_zone_label"><xliff:g id="abbreviation" example="PDT">%1$s</xliff:g> (<xliff:g id="offset" example="UTC−07:00">%2$s</xliff:g>)</string>
+    <!-- Time: gives the device the time zone this phone is in. -->
+    <string name="manage_time_use_phone_zone">Use this phone\'s time zone</string>
+    <!-- Time: whether the device shows the time in 24-hour form. -->
+    <string name="manage_time_24h">24-hour clock</string>
+    <!-- Time: whether a GNSS fix sets the device's clock. -->
+    <string name="manage_time_trust">Trust the receiver\'s clock</string>
+    <!-- Time zone list: the search field's placeholder. -->
+    <string name="manage_time_zone_search">Zone or city</string>
+    <!-- Time zone list: no zone matches the search. -->
+    <string name="manage_time_zone_none">None</string>
+    <!-- Place picker: the full-screen dialog's title. -->
+    <string name="picker_title">Choose a place</string>
+    <!-- TalkBack: the place picker's button that centers the map on this phone. -->
+    <string name="picker_my_location">My location</string>
+    <!-- TalkBack: the state of My location while this phone's position is being read. -->
+    <string name="picker_reading">Finding this phone</string>
+    <!-- TalkBack: the place picker's map. -->
+    <string name="picker_map">Map</string>
+    <!-- Place picker: the readout before the map has a center. -->
+    <string name="picker_finding">Finding a place to start…</string>
+    <!-- Place picker: the readout of the place under the crosshair: latitude, then longitude. -->
+    <string name="picker_coordinates"><xliff:g id="latitude" example="44.052°">%1$s</xliff:g>, <xliff:g id="longitude" example="−123.087°">%2$s</xliff:g></string>
+    <!-- Place picker: the picker of the location cell size (how coarsely the place is reported). -->
+    <string name="picker_cell">Cell</string>
+    <!-- Place picker: shown once reading this phone's position failed. -->
+    <string name="picker_phone_failed">This phone could not find where it is. Move the map by hand.</string>
+    <!-- Place picker: hands the place under the crosshair back to the page that opened the picker. -->
+    <string name="picker_use">Use this place</string>
+    <!-- Managing a node: the Bluetooth category. -->
+    <string name="manage_category_bluetooth">Bluetooth</string>
+    <!-- Managing a node: the Wi-Fi category. -->
+    <string name="manage_category_wifi">Wi-Fi</string>
+    <!-- Managing a node: the IP networking category (addresses, routers, DNS). -->
+    <string name="manage_category_network">Network</string>
+    <!-- Managing a node: the category for carrying the mesh over IP (an internet server, the local network). -->
+    <string name="manage_category_bridge">Bridge</string>
+    <!-- Managing a node: the category listing the nodes it talks to and the nodes that administer it. -->
+    <string name="manage_category_peer_nodes">Peer nodes</string>
+    <!-- Bluetooth: whether the device's Bluetooth is on. -->
+    <string name="manage_bluetooth_enabled">Bluetooth enabled</string>
+    <!-- Bluetooth: section header over what the device reports about its Bluetooth. -->
+    <string name="manage_bluetooth_section_status">Status</string>
+    <!-- Bluetooth: how many phones the device has a pairing with. -->
+    <string name="manage_bluetooth_paired">Paired phones</string>
+    <!-- Bluetooth: whether a phone is on the device's Bluetooth now; the value is Yes or No. -->
+    <string name="manage_bluetooth_connected">Connected now</string>
+    <!-- Bluetooth: section header over pairing mode and Clear pairings. -->
+    <string name="manage_bluetooth_section_pairing">Pairing</string>
+    <!-- Bluetooth: whether another phone may pair without pressing anything on the device. -->
+    <string name="manage_bluetooth_pairing_mode">Pairing mode</string>
+    <!-- Bluetooth: forgets every phone paired with the device; opens a confirmation. -->
+    <string name="manage_bluetooth_clear">Clear pairings…</string>
+    <!-- Clear pairings confirmation: the title. -->
+    <string name="manage_bluetooth_clear_title">Clear every pairing?</string>
+    <!-- Clear pairings confirmation: the button that clears them. -->
+    <string name="manage_bluetooth_clear_confirm">Clear pairings</string>
+    <!-- Clear pairings confirmation, over the device's own Bluetooth, when the count of paired phones is unknown. -->
+    <string name="manage_bluetooth_clear_this_link_unknown">Every phone paired with this device, including this one, will be forgotten. The device then opens a pairing window so you can pair again.</string>
+    <!-- Clear pairings confirmation, over the device's own Bluetooth: the count of paired phones. -->
+    <plurals name="manage_bluetooth_clear_this_link">
+        <item quantity="one">This phone, the only one paired with this device, will be forgotten. The device then opens a pairing window so you can pair again.</item>
+        <item quantity="other">All <xliff:g id="count" example="3">%d</xliff:g> phones paired with this device, including this one, will be forgotten. The device then opens a pairing window so you can pair again.</item>
+    </plurals>
+    <!-- Clear pairings confirmation, device reached some other way than its own Bluetooth, when the count of paired phones is unknown. -->
+    <string name="manage_bluetooth_clear_other_link_unknown">Every phone paired with this device will be forgotten. The device then opens a pairing window so someone can pair again.</string>
+    <!-- Clear pairings confirmation, device reached some other way than its own Bluetooth: the count of paired phones. -->
+    <plurals name="manage_bluetooth_clear_other_link">
+        <item quantity="one">The one phone paired with this device will be forgotten. The device then opens a pairing window so someone can pair again.</item>
+        <item quantity="other">All <xliff:g id="count" example="3">%d</xliff:g> phones paired with this device will be forgotten. The device then opens a pairing window so someone can pair again.</item>
+    </plurals>
+    <!-- Confirmation title and button: turn off Bluetooth on a device being set up over it. -->
+    <string name="manage_bluetooth_end_session_title">End this session</string>
+    <!-- Confirmation message before turning off Bluetooth on a device being set up over it. -->
+    <string name="manage_bluetooth_end_session_body">Turning Bluetooth off disconnects the device and ends this setup session. The only way back is the controls on the device itself.</string>
+    <!-- Confirmation title and button: turn off Bluetooth on the radio this phone is using. -->
+    <string name="manage_bluetooth_disconnect_title">Disconnect this radio</string>
+    <!-- Confirmation message before turning off Bluetooth on the radio this phone is using. -->
+    <string name="manage_bluetooth_disconnect_body">Turning Bluetooth off disconnects the radio this phone is using, and the mesh goes with it. The only way back is the controls on the device itself.</string>
+    <!-- Confirmation title and button: open a managed device's Bluetooth pairing window. -->
+    <string name="manage_bluetooth_pairing_title">Turn on pairing mode</string>
+    <!-- Confirmation message before opening a managed device's Bluetooth pairing window. -->
+    <string name="manage_bluetooth_pairing_body">While pairing mode is on, any phone nearby can pair with this device. A phone that pairs can manage it and read everything it holds.</string>
+    <!-- Wi-Fi: whether the device's Wi-Fi station is on. -->
+    <string name="manage_wifi_enabled">Wi-Fi enabled</string>
+    <!-- Wi-Fi: section header over what the station is connected to. -->
+    <string name="manage_wifi_section_connection">Connection</string>
+    <!-- Wi-Fi: a Wi-Fi network's name, as a row label. -->
+    <string name="manage_wifi_network">Network</string>
+    <!-- Wi-Fi: what the station is doing, such as Connected. -->
+    <string name="manage_wifi_status">Status</string>
+    <!-- Wi-Fi: the hardware address of the access point the device is joined to. -->
+    <string name="manage_wifi_access_point">Access point</string>
+    <!-- Wi-Fi: the radio channel the device is on. -->
+    <string name="manage_wifi_channel">Channel</string>
+    <!-- Wi-Fi: a channel and its frequency, such as "6 (2437 MHz)". -->
+    <string name="manage_wifi_channel_value"><xliff:g id="channel" example="6">%1$s</xliff:g> (<xliff:g id="frequency" example="2437 MHz">%2$s</xliff:g>)</string>
+    <!-- Wi-Fi: a nearby network's channel, such as "Channel 36". -->
+    <string name="manage_wifi_channel_short">Channel <xliff:g id="channel" example="36">%1$s</xliff:g></string>
+    <!-- Wi-Fi: how strongly the device hears its access point. -->
+    <string name="manage_wifi_signal">Signal</string>
+    <!-- Wi-Fi: the device's own Wi-Fi hardware address. -->
+    <string name="manage_wifi_address">Wi-Fi address</string>
+    <!-- Wi-Fi: two details of a network side by side, such as "WPA3 · Joins only when chosen". -->
+    <string name="manage_wifi_detail"><xliff:g id="first" example="WPA3">%1$s</xliff:g> · <xliff:g id="second" example="Joins only when chosen">%2$s</xliff:g></string>
+    <!-- Wi-Fi: the station is not connected. -->
+    <string name="manage_wifi_link_down">Not connected</string>
+    <!-- Wi-Fi: the station is connecting. -->
+    <string name="manage_wifi_link_connecting">Connecting</string>
+    <!-- Wi-Fi: the station is connected. -->
+    <string name="manage_wifi_link_up">Connected</string>
+    <!-- Wi-Fi: the station reports a state this app does not know. -->
+    <string name="manage_wifi_link_unknown">Unknown</string>
+    <!-- Wi-Fi: why the station is not connected, after its state. -->
+    <string name="manage_wifi_reason_not_found">network not found</string>
+    <!-- Wi-Fi: why the station is not connected, after its state. -->
+    <string name="manage_wifi_reason_wrong_password">wrong password</string>
+    <!-- Wi-Fi: why the station is not connected, after its state. -->
+    <string name="manage_wifi_reason_rejected">rejected by the access point</string>
+    <!-- Wi-Fi: why the station is not connected, after its state. -->
+    <string name="manage_wifi_reason_lost">connection lost</string>
+    <!-- Wi-Fi: why the station is not connected, after its state. -->
+    <string name="manage_wifi_reason_unspecified">the device did not say why</string>
+    <!-- Wi-Fi: section header over the networks the device has stored. -->
+    <string name="manage_wifi_section_networks">Networks</string>
+    <!-- Wi-Fi: the device has no networks stored. -->
+    <string name="manage_wifi_no_networks">No networks stored.</string>
+    <!-- Wi-Fi: a stored network that does not broadcast its name. -->
+    <string name="manage_wifi_hidden">Hidden</string>
+    <!-- Wi-Fi: a stored network the device never joins by itself. -->
+    <string name="manage_wifi_joins_when_chosen">Joins only when chosen</string>
+    <!-- Wi-Fi: opens Add network, for a network that does not broadcast its name. -->
+    <string name="manage_wifi_add_hidden">Add hidden network</string>
+    <!-- TalkBack: a stored network's menu button. -->
+    <string name="manage_wifi_options">Network options</string>
+    <!-- Wi-Fi network menu: change a stored network. -->
+    <string name="manage_wifi_edit">Edit…</string>
+    <!-- Wi-Fi network menu and Edit network: whether the device may pick this network by itself. -->
+    <string name="manage_wifi_auto_join">Join automatically</string>
+    <!-- Wi-Fi network menu: leave the network the device is on. -->
+    <string name="manage_wifi_disconnect">Disconnect</string>
+    <!-- Wi-Fi network menu: forget a stored network; opens a confirmation. -->
+    <string name="manage_wifi_forget">Forget…</string>
+    <!-- Forget network confirmation: the title. -->
+    <string name="manage_wifi_forget_title">Forget this network?</string>
+    <!-- Forget network confirmation: the message. -->
+    <string name="manage_wifi_forget_body">The device forgets this network and its password.</string>
+    <!-- Forget network confirmation: the button. -->
+    <string name="manage_wifi_forget_confirm">Forget</string>
+    <!-- Wi-Fi: section header over the networks the device hears. -->
+    <string name="manage_wifi_section_nearby">Nearby</string>
+    <!-- Wi-Fi: asks the device what networks it hears, before it has heard any. -->
+    <string name="manage_wifi_scan">Scan for networks</string>
+    <!-- Wi-Fi: asks the device again what networks it hears. -->
+    <string name="manage_wifi_scan_again">Scan again</string>
+    <!-- Wi-Fi: the device is scanning for networks. -->
+    <string name="manage_wifi_scanning">Looking for networks…</string>
+    <!-- Wi-Fi: a nearby network the device already has stored. -->
+    <string name="manage_wifi_in_your_networks">In your networks</string>
+    <!-- Wi-Fi: a network with no name. -->
+    <string name="manage_wifi_hidden_network">Hidden network</string>
+    <!-- Wi-Fi: a nearby network whose security the device could not tell. -->
+    <string name="manage_wifi_security_unknown">Security unknown</string>
+    <!-- Wi-Fi security mode: no security. -->
+    <string name="manage_wifi_security_open">Open</string>
+    <!-- Wi-Fi security mode: the Wi-Fi Alliance's encrypted open networks (OWE). -->
+    <string name="manage_wifi_security_enhanced_open">Enhanced Open</string>
+    <!-- Wi-Fi security mode; a product name. -->
+    <string name="manage_wifi_security_wpa2" translatable="false">WPA2</string>
+    <!-- Wi-Fi security mode; a product name. -->
+    <string name="manage_wifi_security_wpa3" translatable="false">WPA3</string>
+    <!-- Wi-Fi security mode; a product name. -->
+    <string name="manage_wifi_security_wpa" translatable="false">WPA</string>
+    <!-- Wi-Fi security mode; a product name. -->
+    <string name="manage_wifi_security_wep" translatable="false">WEP</string>
+    <!-- Wi-Fi security mode: WPA2 with a sign-in server. -->
+    <string name="manage_wifi_security_wpa2_enterprise">WPA2 Enterprise</string>
+    <!-- Wi-Fi security mode: WPA3 with a sign-in server. -->
+    <string name="manage_wifi_security_wpa3_enterprise">WPA3 Enterprise</string>
+    <!-- Wi-Fi security mode: WPA3 Enterprise in its 192-bit form. -->
+    <string name="manage_wifi_security_wpa3_enterprise_192">WPA3 Enterprise 192-bit</string>
+    <!-- Wi-Fi security mode this app has no name for; the placeholder is its code. -->
+    <string name="manage_wifi_security_mode">Mode <xliff:g id="code" example="9">%1$d</xliff:g></string>
+    <!-- Confirmation title and button: turn off a managed device's Wi-Fi. -->
+    <string name="manage_wifi_off_title">Turn Wi-Fi off</string>
+    <!-- Confirmation message before turning off a managed device's Wi-Fi. -->
+    <string name="manage_wifi_off_body">The device disconnects from its network. If anything it carries depends on that connection, it stops until Wi-Fi is turned back on.</string>
+    <!-- Join network: the full-screen dialog's title. -->
+    <string name="manage_wifi_join_title">Join network</string>
+    <!-- Add network: the full-screen dialog's title, for a network the operator names. -->
+    <string name="manage_wifi_add_title">Add network</string>
+    <!-- Edit network: the full-screen dialog's title, for a stored network. -->
+    <string name="manage_wifi_edit_title">Edit network</string>
+    <!-- Join and Add network: the button that sends the network to the device. -->
+    <string name="manage_wifi_join">Join</string>
+    <!-- Add network: the field for the network's name. -->
+    <string name="manage_wifi_network_name">Network name</string>
+    <!-- Join and Edit network: the weakest Wi-Fi security the device accepts. -->
+    <string name="manage_wifi_minimum_security">Minimum security</string>
+    <!-- Join and Edit network: the Wi-Fi password field. -->
+    <string name="manage_wifi_password">Password</string>
+    <!-- Join network: placeholder for a password that must be entered. -->
+    <string name="manage_wifi_password_required">Required</string>
+    <!-- Edit network: placeholder for an empty password field, which keeps the stored one. -->
+    <string name="manage_wifi_password_unchanged">Unchanged</string>
+    <!-- Join and Edit network: under the password field. -->
+    <string name="manage_wifi_password_kept">Kept on the device. It is never sent back.</string>
+    <!-- Edit network: whether this network does not broadcast its name. -->
+    <string name="manage_wifi_hidden_network_switch">Hidden network</string>
+    <!-- Adding a Wi-Fi network: no name entered. -->
+    <string name="manage_wifi_entry_ssid_empty">Enter the network\'s name.</string>
+    <!-- Adding a Wi-Fi network: the name is longer than a network name can be. -->
+    <string name="manage_wifi_entry_ssid_too_long">That name is too long for a Wi-Fi network.</string>
+    <!-- Joining a Wi-Fi network: this security mode needs a password. -->
+    <string name="manage_wifi_entry_credential_required">Enter the password.</string>
+    <!-- Joining a Wi-Fi network: the password does not fit the chosen security mode. -->
+    <string name="manage_wifi_entry_credential_invalid">That is not a password this network\'s security can use.</string>
+    <!-- Joining a Wi-Fi network: the device's network list is full. -->
+    <string name="manage_wifi_refused_no_room">The device has no room for another network. Forget one first.</string>
+    <!-- Joining or editing a Wi-Fi network: the device rejected the password. -->
+    <string name="manage_wifi_refused_credential">The device would not take that password for this kind of network.</string>
+    <!-- Joining or editing a Wi-Fi network. The placeholder is a security mode, such as WPA3. -->
+    <string name="manage_wifi_refused_security">The device cannot use <xliff:g id="mode" example="WPA3">%1$s</xliff:g> on this network.</string>
+    <!-- Joining a Wi-Fi network: the device refused one security mode. The placeholders are security modes, such as WPA3 and WPA2. -->
+    <string name="manage_wifi_refused_security_weaker">The device cannot use <xliff:g id="mode" example="WPA3">%1$s</xliff:g> on this network. <xliff:g id="weaker" example="WPA2">%2$s</xliff:g> is also offered.</string>
+    <!-- Joining a Wi-Fi network: the device would not store it. The placeholder is a status name. -->
+    <string name="manage_wifi_refused_store_status">The device refused this network: <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Joining a Wi-Fi network: the device would not store it, and did not say why. -->
+    <string name="manage_wifi_refused_store">The device refused this network.</string>
+    <!-- Joining a Wi-Fi network. The placeholder is a status name. -->
+    <string name="manage_wifi_refused_turn_on_status">The device would not turn Wi-Fi on: <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Joining a Wi-Fi network: the device refused to switch its station on. -->
+    <string name="manage_wifi_refused_turn_on">The device would not turn Wi-Fi on.</string>
+    <!-- Joining a Wi-Fi network. The placeholder is a status name. -->
+    <string name="manage_wifi_refused_select_status">The device would not join this network: <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Joining a Wi-Fi network: the device refused to switch to it. -->
+    <string name="manage_wifi_refused_select">The device would not join this network.</string>
+    <!-- Editing a saved Wi-Fi network. The placeholder is a status name. -->
+    <string name="manage_wifi_refused_change_status">The device refused this change: <xliff:g id="status" example="Radio busy">%1$s</xliff:g>.</string>
+    <!-- Editing a saved Wi-Fi network: the device refused without saying why. -->
+    <string name="manage_wifi_refused_change">The device refused this change.</string>
+    <!-- Network: section header over the local network's multicast group, and the switch for it on Bridge. -->
+    <string name="manage_network_section_local">Local network</string>
+    <!-- Network: what an IP family or the local network is doing, such as Ready. -->
+    <string name="manage_network_status">Status</string>
+    <!-- Network: the multicast group (or peer address) the device joins on the local network. -->
+    <string name="manage_network_group">Group</string>
+    <!-- Placeholder: an empty field takes the device's default. -->
+    <string name="manage_network_default">Default</string>
+    <!-- Network: section header; the IP version, not translated. -->
+    <string name="manage_network_ipv4" translatable="false">IPv4</string>
+    <!-- Network: section header; the IP version, not translated. -->
+    <string name="manage_network_ipv6" translatable="false">IPv6</string>
+    <!-- Network: an IP address the device holds, or the field for a static one. -->
+    <string name="manage_network_address">Address</string>
+    <!-- Network: the IP gateway (default route) the device uses. An IP router; never "Repeater", which is a mesh node. -->
+    <string name="manage_network_router">Router</string>
+    <!-- Network: no router, or no resolvers in use. -->
+    <string name="manage_network_none">None</string>
+    <!-- Network: TalkBack name of the segmented button choosing how the device gets an address. -->
+    <string name="manage_network_method">How to get an address</string>
+    <!-- Network: the device takes an address from the network. -->
+    <string name="manage_network_automatic">Automatic</string>
+    <!-- Network: the operator states the device's address. -->
+    <string name="manage_network_static">Static</string>
+    <!-- Network: this IP family is turned off. -->
+    <string name="manage_network_off">Off</string>
+    <!-- Network: the length of a static address's network prefix, in bits. -->
+    <string name="manage_network_prefix">Prefix length</string>
+    <!-- Network: the unit of a prefix length. -->
+    <string name="manage_unit_bits">bits</string>
+    <!-- Network: under Status when another device holds the same address. -->
+    <string name="manage_network_conflict">Another device on this network is already using that address. Change it below, or switch to Automatic.</string>
+    <!-- Network: section header over the DNS resolvers. -->
+    <string name="manage_network_dns" translatable="false">DNS</string>
+    <!-- Network: the DNS resolvers list, before it has been read. -->
+    <string name="manage_network_resolvers">Resolvers</string>
+    <!-- Network: adds a DNS resolver field. -->
+    <string name="manage_network_add_resolver">Add resolver</string>
+    <!-- TalkBack: removes a DNS resolver from the list. -->
+    <string name="manage_network_remove_resolver">Remove resolver</string>
+    <!-- Network: the resolvers the device is actually using, such as "In use: 9.9.9.9, 192.168.4.1". -->
+    <string name="manage_network_in_use">In use: <xliff:g id="resolvers" example="9.9.9.9, 192.168.4.1">%1$s</xliff:g></string>
+    <!-- Network: the device is using no resolvers. -->
+    <string name="manage_network_in_use_none">In use: none</string>
+    <!-- IP family state. -->
+    <string name="manage_ip_state_off">Off</string>
+    <!-- IP family state: the link under it is down. -->
+    <string name="manage_ip_state_no_link">No link</string>
+    <!-- IP family state. -->
+    <string name="manage_ip_state_waiting">Waiting for an address</string>
+    <!-- IP family state: it holds an address. -->
+    <string name="manage_ip_state_ready">Ready</string>
+    <!-- IP family state: another device holds the same address. -->
+    <string name="manage_ip_state_conflict">Address conflict</string>
+    <!-- IP family state this app does not know. -->
+    <string name="manage_ip_state_unknown">Unknown</string>
+    <!-- Local network state. -->
+    <string name="manage_lan_state_off">Off</string>
+    <!-- Local network state: in the group. -->
+    <string name="manage_lan_state_connected">Connected</string>
+    <!-- Local network state: no network to join the group on. -->
+    <string name="manage_lan_state_no_network">No network</string>
+    <!-- Bridge: section header over the internet server's settings, shown when the device also has a local network bridge. -->
+    <string name="manage_bridge_section_server">Internet server</string>
+    <!-- Bridge: whether the device connects to the bridge server. -->
+    <string name="manage_bridge_enabled">Bridge enabled</string>
+    <!-- Bridge: the server's host name or address. -->
+    <string name="manage_bridge_host">Host</string>
+    <!-- Bridge: the server's port number. -->
+    <string name="manage_bridge_port">Port</string>
+    <!-- Bridge: the server's UMSH identity, which authenticates it. -->
+    <string name="manage_bridge_server_identity">Server identity</string>
+    <!-- Bridge: section header over the connection to the server. -->
+    <string name="manage_bridge_section_connection">Connection</string>
+    <!-- Bridge: what the connection to the server is doing. -->
+    <string name="manage_bridge_status">Status</string>
+    <!-- Bridge: what kind of node the device is across the bridge: Repeater or Leaf. -->
+    <string name="manage_bridge_node">Node</string>
+    <!-- Bridge: the device forwards traffic for other nodes. -->
+    <string name="manage_bridge_node_repeater">Repeater</string>
+    <!-- Bridge: the device does not forward traffic for other nodes (the bridging spec's term). -->
+    <string name="manage_bridge_node_leaf">Leaf</string>
+    <!-- Bridge: section header over the device's own UMSH identity. -->
+    <string name="manage_bridge_section_identity">Device identity</string>
+    <!-- Bridge: copies the device's identity. -->
+    <string name="manage_bridge_copy_identity">Copy device identity</string>
+    <!-- Bridge: under the device's identity. -->
+    <string name="manage_bridge_authorize">Authorize this identity on the bridge server.</string>
+    <!-- Notice after copying the device's identity (Android 12 and earlier). -->
+    <string name="manage_bridge_identity_copied">Device identity copied</string>
+    <!-- Bridge: the local network's limit on frames it takes in. -->
+    <string name="manage_bridge_frames_per_minute">Frames per minute</string>
+    <!-- Bridge connection state. -->
+    <string name="manage_bridge_state_disabled">Disabled</string>
+    <!-- Bridge connection state: no server is set. -->
+    <string name="manage_bridge_state_unconfigured">Unconfigured</string>
+    <!-- Bridge connection state. -->
+    <string name="manage_bridge_state_waiting">Waiting for network</string>
+    <!-- Bridge connection state. -->
+    <string name="manage_bridge_state_connecting">Connecting</string>
+    <!-- Bridge connection state. -->
+    <string name="manage_bridge_state_connected">Connected</string>
+    <!-- Bridge connection state: trying again after a failure. -->
+    <string name="manage_bridge_state_retrying">Retrying</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_resolve">The server address could not be resolved or its address family is unavailable.</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_connect">The connection to the server failed.</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_tls">The TLS connection failed.</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_auth">Authentication failed. Check the server identity and the server\'s authorized devices.</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_silent">The server stopped responding.</string>
+    <!-- Bridge: why the connection failed. -->
+    <string name="manage_bridge_reason_identity">The device identity is unavailable until the device restarts.</string>
+    <!-- Confirmation title and button: apply a static IP address to a managed device. -->
+    <string name="manage_network_static_title">Change addressing</string>
+    <!-- Confirmation message before applying a static IP address to a managed device. -->
+    <string name="manage_network_static_body">If the address you have set is not one this device\'s network will route, nothing reaches it over that network until someone changes it back from the device itself.</string>
+    <!-- Peer nodes: section header over the nodes the device talks to. -->
+    <string name="manage_peer_nodes_peers">Peers</string>
+    <!-- Peer nodes: under the Peers section. -->
+    <string name="manage_peer_nodes_peers_footer">The device reaches these nodes without this phone.</string>
+    <!-- Peer nodes: section header over the nodes that may change the device's settings. -->
+    <string name="manage_peer_nodes_administrators">Administrators</string>
+    <!-- Peer nodes: under the Administrators section. -->
+    <string name="manage_peer_nodes_administrators_footer">These nodes can change this device\'s settings over the mesh.</string>
+    <!-- Peer nodes: a listed node this phone has saved. -->
+    <string name="manage_peer_nodes_saved">Saved</string>
+    <!-- Peer nodes: a listed node this phone has not saved; its hint is under it. -->
+    <string name="manage_peer_nodes_unsaved">Unsaved node</string>
+    <!-- Peer nodes: this phone's own entry. -->
+    <string name="manage_peer_nodes_this_phone">This phone</string>
+    <!-- Peer nodes: an entry whose bytes are not a key. -->
+    <string name="manage_peer_nodes_unrecognized">Unrecognized key</string>
+    <!-- Peer nodes: opens a menu of saved nodes to add. -->
+    <string name="manage_peer_nodes_add">Add a node</string>
+    <!-- Peer nodes: an entry's menu item and TalkBack action that opens the node's page. -->
+    <string name="manage_peer_nodes_open">Open peer page</string>
+    <!-- Peer nodes: an entry's menu item and TalkBack action that takes it off the device's list. -->
+    <string name="manage_peer_nodes_remove">Remove</string>
+    <!-- Managing a node: the category that sets whether and what it forwards for the rest of the mesh. -->
+    <string name="manage_category_repeater">Repeater</string>
+    <!-- Repeater: section header over whether the device forwards other nodes' traffic. -->
+    <string name="manage_repeater_forwarding">Forwarding</string>
+    <!-- Repeater: TalkBack name of the segmented button choosing whether the device forwards other nodes' traffic. -->
+    <string name="manage_repeater_forward_for_others">Forward for others</string>
+    <!-- Forwarding mode: the device does not forward. -->
+    <string name="manage_repeater_mode_off">Off</string>
+    <!-- Forwarding mode: the device forwards only what no repeater carried. -->
+    <string name="manage_repeater_mode_adaptive">Adaptive</string>
+    <!-- Forwarding mode: the device is a repeater. -->
+    <string name="manage_repeater_mode_on">On</string>
+    <!-- Repeater: row title, what an adaptive forwarder is doing at the moment. -->
+    <string name="manage_repeater_now">Now</string>
+    <!-- What the device's forwarding is doing now, read while the mode is changing: on. -->
+    <string name="manage_repeater_state_forwarding">Forwarding</string>
+    <!-- Adaptive forwarding state: forwarding only where no other forwarder is heard. -->
+    <string name="manage_repeater_state_standby">Standing by</string>
+    <!-- Adaptive forwarding state: a nearby node depends on this one, so it is forwarding as a repeater does. -->
+    <string name="manage_repeater_state_engaged">Carrying traffic</string>
+    <!-- Adaptive forwarding state: the battery is low or the channel is busy, so the device forwards little or nothing. -->
+    <string name="manage_repeater_state_withheld">Holding back</string>
+    <!-- Repeater: section header over the routing regions whose floods the device forwards. Not radio bands. -->
+    <string name="manage_repeater_flood_regions">Flood regions</string>
+    <!-- Repeater: the field that adds a region to the list. -->
+    <string name="manage_region_add_field">Add region</string>
+    <!-- Repeater: placeholder in the field that adds a region: what can be typed. Keep "0x1234" as is. -->
+    <string name="manage_repeater_region_placeholder">Short code, name, or 0x1234</string>
+    <!-- TalkBack name of the button that adds the typed region to the list. -->
+    <string name="manage_region_add">Add</string>
+    <!-- TalkBack name of a region chip, which removes that region from the list. -->
+    <string name="manage_region_remove">Remove <xliff:g id="region" example="EUG">%1$s</xliff:g></string>
+    <!-- Managing a repeater: a region typed into its flood region list cannot be used. Keep "SJC", "WA" and "0x" as is. -->
+    <string name="manage_repeater_region_invalid">That region name is too long. Use up to 24 characters—a short code like SJC or WA, a region name, or 0x followed by four hex digits.</string>
+    <!-- Repeater: under an empty flood region list. -->
+    <string name="manage_repeater_regions_empty">With none listed, the device forwards every flood it hears.</string>
+    <!-- Repeater: opens Regions for this place, which suggests regions from where the node is. -->
+    <string name="manage_repeater_update_location">Update based on location</string>
+    <!-- Repeater: picker title, the region the device tags floods with that arrive carrying none. -->
+    <string name="manage_repeater_tag">Tag untagged floods</string>
+    <!-- Repeater: the tag picker's first item: floods that arrive with no region stay without one. -->
+    <string name="manage_repeater_leave_untagged">Leave untagged</string>
+    <!-- Repeater: section header over the signal levels below which the device does not forward. -->
+    <string name="manage_repeater_thresholds">Forwarding thresholds</string>
+    <!-- Repeater: the weakest signal strength the device forwards, in dBm. -->
+    <string name="manage_repeater_min_rssi">Minimum RSSI</string>
+    <!-- Repeater: the lowest signal-to-noise ratio the device forwards, in dB. -->
+    <string name="manage_repeater_min_snr">Minimum SNR</string>
+    <!-- Unit: decibels, as a signal-to-noise ratio. -->
+    <string name="manage_unit_db">dB</string>
+    <!-- Repeater: the row that opens the device's MeshCore forwarding, and that page's title. A protocol's name. -->
+    <string name="manage_meshcore_title" translatable="false">MeshCore</string>
+    <!-- Repeater: the MeshCore row's summary: the device forwards MeshCore traffic from every region. -->
+    <string name="manage_meshcore_summary_open">Forwarded · open regions</string>
+    <!-- Repeater: the MeshCore row's summary: the device forwards only MeshCore traffic scoped to its regions. -->
+    <string name="manage_meshcore_summary_scoped">Forwarded · scoped regions only</string>
+    <!-- Repeater: the MeshCore row's summary: the device forwards MeshCore traffic whatever region it carries. -->
+    <string name="manage_meshcore_summary_ignore">Forwarded · regions ignored</string>
+    <!-- Repeater: the MeshCore row's summary: the device does not forward MeshCore traffic. -->
+    <string name="manage_meshcore_summary_off">Not forwarded</string>
+    <!-- MeshCore: switch, whether the device also forwards MeshCore traffic. -->
+    <string name="manage_meshcore_forward">Forward MeshCore</string>
+    <!-- MeshCore: picker title, how the device treats the regions MeshCore traffic carries. -->
+    <string name="manage_meshcore_policy">Region policy</string>
+    <!-- MeshCore region policy: forward traffic from any region. -->
+    <string name="manage_meshcore_policy_open">Open</string>
+    <!-- MeshCore region policy: forward only traffic scoped to a listed region. -->
+    <string name="manage_meshcore_policy_scoped">Scoped only</string>
+    <!-- MeshCore region policy: forward without regard to regions. -->
+    <string name="manage_meshcore_policy_ignore">Ignore</string>
+    <!-- MeshCore: under the switch when the device's identity key cannot forward MeshCore. -->
+    <string name="manage_meshcore_identity">Unavailable for this device\'s identity key.</string>
+    <!-- MeshCore: section header over the MeshCore region names the device forwards for. -->
+    <string name="manage_meshcore_regions">Regions</string>
+    <!-- MeshCore: placeholder in the field that adds a region name. -->
+    <string name="manage_meshcore_region_placeholder">Region name</string>
+    <!-- Managing a repeater: a MeshCore region name typed into its list cannot be used. Keep "$" as is. -->
+    <string name="manage_meshcore_region_invalid">Use 1 to 30 characters, not starting with $.</string>
+    <!-- Full-screen dialog title: suggests a repeater's routing regions from where the node is. -->
+    <string name="region_suggestion_title">Regions for this place</string>
+    <!-- Regions for this place: section header over the places to suggest regions from. -->
+    <string name="region_suggestion_place">Place</string>
+    <!-- Regions for this place: a place to suggest from, this phone's own position. -->
+    <string name="region_place_phone">This phone</string>
+    <!-- Regions for this place: under This phone. -->
+    <string name="region_place_phone_detail">When you are next to the node.</string>
+    <!-- Regions for this place: a place to suggest from, the position the node advertises. -->
+    <string name="region_place_advertised">Where the node says it is</string>
+    <!-- Regions for this place: under Where the node says it is. -->
+    <string name="region_place_advertised_detail">Its advertised position.</string>
+    <!-- Regions for this place: a place to suggest from, the node's own GNSS fix, offered when it differs from what the node advertises. -->
+    <string name="region_place_gnss">The node\'s own fix</string>
+    <!-- Regions for this place: under The node's own fix. -->
+    <string name="region_place_gnss_detail">Where its receiver puts it.</string>
+    <!-- Regions for this place: a place to suggest from, coordinates typed or chosen on a map. -->
+    <string name="region_place_manual">Enter coordinates</string>
+    <!-- Regions for this place: under Enter coordinates. -->
+    <string name="region_place_manual_detail">For a node somewhere else.</string>
+    <!-- Regions for this place: while this phone's position is being read. -->
+    <string name="region_phone_finding">Finding this phone…</string>
+    <!-- Regions for this place: this phone's position could not be read. -->
+    <string name="region_phone_unavailable">This phone could not find where it is.</string>
+    <!-- Regions for this place: the chosen place, then how wide its uncertainty is, such as "44.0521°, −123.0868° · about 611 m across". -->
+    <string name="region_place_summary"><xliff:g id="coordinates" example="44.0521°, −123.0868°">%1$s</xliff:g> · about <xliff:g id="size" example="611 m">%2$s</xliff:g> across</string>
+    <!-- Regions for this place: while the region database is consulted. -->
+    <string name="region_looking_up">Looking up this place…</string>
+    <!-- Regions for this place: section header over the regions the database says cover the place. -->
+    <string name="region_covers">Covers this place</string>
+    <!-- Regions for this place: the database knows no region there. -->
+    <string name="region_none_cover">The database has no regions covering this place.</string>
+    <!-- Regions for this place: the region data release the answers came from. The placeholder is a version, not translated. -->
+    <string name="region_data_version">Region data <xliff:g id="version" example="2026.34.1">%1$s</xliff:g>.</string>
+    <!-- Regions for this place: a region whose margin, not its area, includes the place. The placeholder is the kind of region, such as "metro area". -->
+    <string name="region_nearby"><xliff:g id="layer" example="metro area">%1$s</xliff:g>—nearby, not inside</string>
+    <!-- Regions for this place: the place's uncertainty straddles a boundary. The placeholder is a list of regions. -->
+    <string name="region_uncertain">This position is not precise enough to say which side of a boundary the node is on, so both sides are suggested: <xliff:g id="regions" example="CA and NV">%1$s</xliff:g>.</string>
+    <!-- Regions for this place: section header over what each choice would change in the repeater's list. -->
+    <string name="region_change">What would change</string>
+    <!-- Regions for this place: a suggested region not yet listed. -->
+    <string name="region_change_added">added</string>
+    <!-- Regions for this place: a suggested region already listed. -->
+    <string name="region_change_listed">already listed</string>
+    <!-- Regions for this place: a listed region the place does not account for. "Add" and "Replace" are the two buttons. -->
+    <string name="region_change_kept">kept by Add, dropped by Replace</string>
+    <!-- Regions for this place: row title, the region suggested to tag untagged floods with. -->
+    <string name="region_change_tag">Tag untagged floods with</string>
+    <!-- Regions for this place: the suggestion adds and drops nothing. -->
+    <string name="region_change_none">This node already forwards for exactly these regions.</string>
+    <!-- Regions for this place: neither button would change anything. -->
+    <string name="region_nothing_to_do">Nothing to do—this node\'s regions already match this place.</string>
+    <!-- Regions for this place: button, adds the suggested regions not yet listed and keeps the rest. -->
+    <plurals name="region_add_missing">
+        <item quantity="one">Add <xliff:g id="count" example="1">%d</xliff:g> missing</item>
+        <item quantity="other">Add <xliff:g id="count" example="2">%d</xliff:g> missing</item>
+    </plurals>
+    <!-- Regions for this place: button, makes the list exactly the suggestion. -->
+    <string name="region_replace_all">Replace all</string>
+    <!-- Region kind: an airport's code. -->
+    <string name="region_layer_airport">airport</string>
+    <!-- Region kind: an IATA location code that is not an airport. -->
+    <string name="region_layer_location_code">location code</string>
+    <!-- Region kind: a metropolitan area. -->
+    <string name="region_layer_metro">metro area</string>
+    <!-- Region kind: a country. -->
+    <string name="region_layer_country">country</string>
+    <!-- Region kind: a state or province. -->
+    <string name="region_layer_state">state or province</string>
+    <!-- Region kind: a region with a name of its own, such as Willamette Valley. -->
+    <string name="region_layer_custom">named region</string>
+    <!-- Region kind: one this app has no name for. -->
+    <string name="region_layer_other">region</string>
+    <!-- Regions for this place: the bundled region file is not a region database. -->
+    <string name="region_error_not_database">The bundled region file is not a region database.</string>
+    <!-- Regions for this place: the region database is newer than this app. -->
+    <string name="region_error_unsupported">The region database was built for a newer version of this app. Update UMSH to use it.</string>
+    <!-- Regions for this place: this build cannot search the region database. -->
+    <string name="region_error_spatial">This build cannot search the region database—its copy of SQLite has no spatial index.</string>
+    <!-- Regions for this place: the region database is damaged. -->
+    <string name="region_error_corrupt">The region database opened but could not be read.</string>
+    <!-- Regions for this place: the place is not a real position. -->
+    <string name="region_error_invalid_position">That is not a position this app can look anything up for.</string>
+    <!-- Regions for this place: the place is too uncertain to suggest from. -->
+    <string name="region_error_too_coarse">That position covers too much ground to suggest regions from. Choose a more precise source.</string>
+    <!-- Regions for this place: a region the repeater lists cannot be read as one. -->
+    <string name="region_error_invalid_code">One of the regions already configured could not be read as a region.</string>
+    <!-- Regions for this place: the region database is not answering. -->
+    <string name="region_error_unavailable">The region database could not be opened.</string>
+    <!-- Settings › Radios: opens device setup (`device-setup.svg`). -->
+    <string name="settings_set_up_device">Set up a device</string>
+    <!-- Device setup: the goal chooser's title (board 1). -->
+    <string name="setup_title">Set up a device</string>
+    <!-- Device setup goal, and the title of its pages: the device will be a mobile node that reports where it is. -->
+    <string name="setup_goal_tracker">Set up a tracker</string>
+    <!-- Device setup goal detail, under "Set up a tracker". -->
+    <string name="setup_goal_tracker_detail">A mobile node with its own identity. It does not forward traffic.</string>
+    <!-- Device setup goal, and the title of its pages: the device will forward traffic for the mesh. -->
+    <string name="setup_goal_repeater">Set up a repeater</string>
+    <!-- Device setup goal detail, under "Set up a repeater". -->
+    <string name="setup_goal_repeater_detail">Forwards traffic for the mesh, optionally only in some regions.</string>
+    <!-- Device setup choice, and the title of its list: open the settings of a device that is already set up. -->
+    <string name="setup_goal_change">Change a device’s settings</string>
+    <!-- Device setup choice detail, under "Change a device’s settings". -->
+    <string name="setup_goal_change_detail">A device that is already set up.</string>
+    <!-- Device setup: header over the devices the scan found (board 2). -->
+    <string name="setup_available_devices">Available devices</string>
+    <!-- Device setup: under the list while the scan looks. -->
+    <string name="setup_looking">Looking for devices</string>
+    <!-- Device setup: under "Looking for devices": what makes a device appear. -->
+    <string name="setup_open_window">Open the device’s pairing window.</string>
+    <!-- Device setup: in place of the model, on the row of this phone's own radio, which cannot be chosen. -->
+    <string name="setup_this_phones_radio">This phone’s radio</string>
+    <!-- TalkBack: the state of this phone's own radio's row in device setup's list. -->
+    <string name="setup_row_unavailable">Unavailable</string>
+    <!-- Device setup: long-press item on a device this phone associated. -->
+    <string name="setup_remove">Remove</string>
+    <!-- Device setup: confirmation title before removing a device from this phone's list. The placeholder is the device's name. -->
+    <string name="setup_remove_title">Remove <xliff:g id="name" example="Spencer Butte">%1$s</xliff:g>?</string>
+    <!-- Device setup: confirmation body before removing a device from this phone's list. -->
+    <string name="setup_remove_body">This phone stops listing it.</string>
+    <!-- Device setup: Connecting's line (board 3). The placeholder is the device's name. -->
+    <string name="setup_connecting">Connecting to <xliff:g id="name" example="Spencer Butte">%1$s</xliff:g>…</string>
+    <!-- Device setup: Connecting's line, for a device that has not said its name. -->
+    <string name="setup_connecting_unnamed">Connecting…</string>
+    <!-- Device setup: under Connecting's line. -->
+    <string name="setup_keep_nearby">Keep it on and nearby.</string>
+    <!-- Device setup form: the device's name field. -->
+    <string name="setup_name">Name</string>
+    <!-- Device setup form: section header over the radio profile. -->
+    <string name="setup_section_radio">Radio</string>
+    <!-- Device setup form: section header over whether the device forwards. -->
+    <string name="setup_section_forwarding">Forwarding</string>
+    <!-- Device setup form: section header over the regions a repeater forwards for. A routing domain, not a radio band. -->
+    <string name="setup_section_regions">Routing regions</string>
+    <!-- Device setup form: section header over whether the device answers who-are-you requests. -->
+    <string name="setup_section_identity">Identity</string>
+    <!-- Device setup form: section header over the device's positioning. -->
+    <string name="setup_section_position">Position</string>
+    <!-- Device setup form: section header over what the device announces on its own. -->
+    <string name="setup_section_announcements">Announcements</string>
+    <!-- Device setup form: section header over the nodes that may manage the device. -->
+    <string name="setup_section_administrators">Administrators</string>
+    <!-- Device setup form: the radio profile row's title when it is not a vetted preset. -->
+    <string name="setup_radio_custom">Custom</string>
+    <!-- Device setup form: the radio profile row's title while a profile must still be chosen. -->
+    <string name="setup_radio_choose">Choose</string>
+    <!-- Device setup form: the radio profile was copied from this phone's radio. The placeholder is that radio's name. -->
+    <string name="setup_radio_copied_from">Copied from <xliff:g id="name" example="T1000-E 4F2A">%1$s</xliff:g></string>
+    <!-- Device setup form: the radio profile was copied from this phone's radio, which has no name. -->
+    <string name="setup_radio_copied">Copied from this phone’s radio</string>
+    <!-- Device setup form: the operator chose a radio profile for the device. -->
+    <string name="setup_radio_chosen">Set for this device</string>
+    <!-- Device setup: no radio profile could be copied, and the operator must choose one. -->
+    <string name="setup_radio_choose_no_companion">This phone has no companion radio to copy a profile from. Choose the profile your local mesh uses before continuing.</string>
+    <!-- Device setup: no radio profile could be copied, and the operator must choose one. -->
+    <string name="setup_radio_choose_companion_unreported">This phone’s radio did not report its modem settings. Choose the profile your local mesh uses before continuing.</string>
+    <!-- Device setup: no radio profile could be copied, and the operator must choose one. -->
+    <string name="setup_radio_choose_device_unreported">This device did not report its modem settings. Choose the profile your local mesh uses before continuing.</string>
+    <!-- Device setup: no radio profile could be copied, and the device's own is left as it is. -->
+    <string name="setup_radio_kept_no_companion">This phone has no companion radio to copy a profile from, so this device keeps the profile it already had.</string>
+    <!-- Device setup: no radio profile could be copied, and the device's own is left as it is. -->
+    <string name="setup_radio_kept_companion_unreported">This phone’s radio did not report its modem settings, so this device keeps the profile it already had.</string>
+    <!-- Device setup: no radio profile could be copied, and the device's own is left as it is. -->
+    <string name="setup_radio_kept_device_unreported">This device did not report its modem settings, so it keeps the profile it already had.</string>
+    <!-- Device setup form: a repeater forwards only floods heard at least this strongly. -->
+    <string name="setup_min_signal">Minimum signal</string>
+    <!-- Device setup form: a repeater forwards only floods heard at least this clearly. -->
+    <string name="setup_min_quality">Minimum quality</string>
+    <!-- Device setup form: a forwarding threshold that is not set. -->
+    <string name="setup_threshold_off">Off</string>
+    <!-- Device setup form: a signal-strength threshold. The placeholder is a signed number, such as −110. -->
+    <string name="setup_dbm"><xliff:g id="value" example="−110">%1$s</xliff:g> dBm</string>
+    <!-- Device setup form: a signal-to-noise threshold. The placeholder is a signed number, such as −5. -->
+    <string name="setup_db"><xliff:g id="value" example="−5">%1$s</xliff:g> dB</string>
+    <!-- Device setup: the radio profile editor's title, above the form. -->
+    <string name="setup_radio_title">Radio</string>
+    <!-- Device setup form: the device answers nearby nodes that ask it to identify itself. -->
+    <string name="setup_discoverable">Discoverable</string>
+    <!-- Device setup form: the device's positioning receiver is on. -->
+    <string name="setup_gnss">GNSS receiver</string>
+    <!-- Device setup form: fixes update the position the device advertises. -->
+    <string name="setup_share_location">Share location in identity</string>
+    <!-- Device setup form: how often the device sends a beacon. -->
+    <string name="setup_beacon">Beacon</string>
+    <!-- Device setup form: how often the device advertises its identity. -->
+    <string name="setup_advert">Identity</string>
+    <!-- Device setup form: whether the device sends a beacon when it starts. -->
+    <string name="setup_startup_beacon">Beacon at startup</string>
+    <!-- Device setup form: this phone's own entry in the device's administrator list, as a switch. -->
+    <string name="setup_this_phone">This phone</string>
+    <!-- Device setup form: under the administrators (board 5). -->
+    <string name="setup_administrators_footer">Administrators can change this device’s settings over the mesh.</string>
+    <!-- Device setup form: the button that writes the form to the device (board 4). -->
+    <string name="setup_apply">Set up</string>
+    <!-- TalkBack: Set up's state while it writes. -->
+    <string name="setup_applying">Setting up</string>
+    <!-- Device setup form: while the regions around the phone are looked up, under the chips. -->
+    <string name="setup_regions_looking">Looking up the regions around this phone…</string>
+    <!-- Device setup form: under the chips, after they were filled in from where the phone is. -->
+    <string name="setup_regions_filled">Filled in from where this phone is.</string>
+    <!-- Device setup form: puts back the regions the device was holding before they were filled in. -->
+    <string name="setup_regions_undo">Undo</string>
+    <!-- Device setup form: the region database found no regions around the phone. -->
+    <string name="setup_regions_none">The region database knows of no regions around this phone, so this device forwards traffic from everywhere.</string>
+    <!-- Device setup result headline: a tracker was set up (board 6). -->
+    <string name="setup_done_tracker">Tracker set up</string>
+    <!-- Device setup result headline: a repeater was set up (board 6). -->
+    <string name="setup_done_repeater">Repeater set up</string>
+    <!-- Device setup result: everything was saved but the device's clock. -->
+    <string name="setup_done_clock_failed">The clock could not be set</string>
+    <!-- Device setup: records the device in Peers. -->
+    <string name="setup_save_to_peers">Save to Peers</string>
+    <!-- Device setup: the device is recorded in Peers. -->
+    <string name="setup_saved_to_peers">Saved to Peers</string>
+    <!-- Failure dialog title: a device being set up was not recorded in Peers. -->
+    <string name="setup_save_failed_title">Couldn’t save to Peers</string>
+    <!-- Failure dialog body: a device being set up was not recorded in Peers. -->
+    <string name="setup_save_failed_body">UMSH couldn’t write to its storage on this phone, so the device wasn’t saved.</string>
+    <!-- Device setup result: opens Manage device over the same session. -->
+    <string name="setup_review_all">Review all settings</string>
+    <!-- Device setup result: back to the goal chooser for the next device. -->
+    <string name="setup_another">Set up another device</string>
+    <!-- Device setup result: closes the flow. -->
+    <string name="setup_done">Done</string>
+    <!-- Failure dialog title: the device saved, then something did not check out (board 7). -->
+    <string name="setup_check_title">Check the device</string>
+    <!-- Device setup: after a setting read back differently, under the setting's own sentence. -->
+    <string name="setup_check_body">It saved its settings, but what it read back afterward is not what it was asked for. Read the device again before relying on this configuration.</string>
+    <!-- Failure dialog title: the session to the device being set up failed. -->
+    <string name="setup_connection_lost">Connection lost</string>
+    <!-- Failure dialog title: a device connected but reported no settings. -->
+    <string name="setup_configuration_unavailable">Configuration unavailable</string>
+    <!-- Device setup: another device's session is still open. -->
+    <string name="setup_failure_in_progress">Finish the current radio setup first.</string>
+    <!-- Device setup: the device answered, but not as a UMSH device this app can manage. -->
+    <string name="setup_failure_incompatible">That device is not one this app can manage.</string>
+    <!-- Device setup: the chosen device is this phone's own radio. -->
+    <string name="setup_failure_companion">Manage this phone’s radio from its companion radio screen.</string>
+    <!-- Device setup: a device cannot be set up because it reported no settings. -->
+    <string name="setup_refusal_not_reported">That device connected but did not report its settings. It may be running firmware this app does not understand.</string>
+    <!-- Device setup: a device cannot be set up as a tracker because it has no identity of its own. -->
+    <string name="setup_refusal_no_identity">This device does not carry its own node identity, so it cannot act as a tracker. You can still change its settings from “Change a device’s settings”.</string>
+    <!-- Device setup: a device cannot be set up as a tracker because it cannot announce itself. -->
+    <string name="setup_refusal_no_advert">This device cannot announce itself on a schedule, so nothing would hear from it as it moved. You can still change its settings from “Change a device’s settings”.</string>
+    <!-- Device setup: a device cannot be set up as a repeater because it cannot forward. -->
+    <string name="setup_refusal_cannot_forward">This device cannot forward other nodes’ traffic, so it cannot act as a repeater. Set it up as a tracker instead.</string>
+    <!-- Device setup: a device cannot be set up as a repeater because it did not report its forwarding policy. -->
+    <string name="setup_refusal_forwarding_unreported">This device would not report its forwarding policy, so setting one here would write over whatever it is holding. Open “Change a device’s settings” to see what it reports.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_radio_switch">The device reported the radio switch back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_frequency">The device reported the frequency back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_bandwidth">The device reported the bandwidth back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_spreading_factor">The device reported the spreading factor back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_coding_rate">The device reported the coding rate back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_transmit_limit">The device reported the transmit limit back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_role">The device reported the advertised role back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. Mobility: whether it says it moves. -->
+    <string name="setup_differs_mobility">The device reported its mobility back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_discoverability">The device reported discoverability back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_forwarding">The device reported its forwarding policy back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. MeshCore is a product name. -->
+    <string name="setup_differs_meshcore">The device reported MeshCore forwarding back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_time_zone">The device reported the time zone back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. 12- or 24-hour. -->
+    <string name="setup_differs_clock_format">The device reported the clock format back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_positioning">The device reported its positioning settings back differently.</string>
+    <!-- Device setup: after saving, the device reported a setting other than what it was asked for. -->
+    <string name="setup_differs_announcements">The device reported what it announces back differently.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_radio_switch">The radio switch can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_frequency">The frequency can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_bandwidth">The bandwidth can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_spreading_factor">The spreading factor can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_coding_rate">The coding rate can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_transmit_limit">The transmit limit can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_role">The advertised role can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. Mobility: whether the device says it moves. -->
+    <string name="setup_cannot_mobility">Mobility can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_discoverability">Discoverability can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_forwarding">The forwarding policy can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. MeshCore is a product name. -->
+    <string name="setup_cannot_meshcore">MeshCore forwarding can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_time_zone">The time zone can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. 12- or 24-hour. -->
+    <string name="setup_cannot_clock_format">The clock format can’t be set to its current value.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_positioning">The positioning settings can’t be set to their current values.</string>
+    <!-- Device setup: a setting holds a value the device cannot take, so Set up is unavailable. -->
+    <string name="setup_cannot_announcements">The announcement settings can’t be set to their current values.</string>
+    <!-- Device setup: the device saved, and then could not be read to check what it saved. -->
+    <string name="setup_status_not_verified">The device saved its settings, but they could not be read back. Read it again before relying on them.</string>
+    <!-- Device setup: the settings were saved, the administrator list was not. -->
+    <string name="setup_status_administrators">The device took its settings but not the list of who may manage it. Read it again before relying on being able to reach it over the mesh.</string>
+    <!-- Device setup: the apply was stopped during the device's save. -->
+    <string name="setup_status_interrupted">Setup was stopped while the device was saving. It may or may not have kept these settings—connect to it again and check.</string>
+    <!-- Device setup: the apply was stopped after the device saved and before it was checked. -->
+    <string name="setup_status_interrupted_configured">Setup was stopped after the device saved its settings, so they were not checked. Read it again before relying on them.</string>
+    <!-- Device setup: the device went quiet during the save. -->
+    <string name="setup_status_no_answer">The device stopped answering while saving. It may or may not have kept these settings—connect to it again and check.</string>
+    <!-- Device setup: the settings were not sent because the app was still busy with the device. -->
+    <string name="setup_status_busy">The app was still reading from the device. Nothing was changed on it.</string>
+    <!-- Device setup: the device's answer to the save could not be read. -->
+    <string name="setup_status_unreadable">The device answered in a form this app does not understand, so it may or may not have kept these settings. Its firmware and this app may be out of step—connect to it again and check.</string>
+    <!-- Device setup: the device could not be reached during the save; whether anything was sent is unknown. -->
+    <string name="setup_status_unreachable">The device could not be reached. Check its settings before relying on them.</string>
+    <!-- Device setup: the device refused the settings. -->
+    <string name="setup_status_refused">The device rejected these settings. Its previous configuration is still in effect.</string>
+    <!-- Device setup: the app could not build the configuration, so nothing was sent. -->
+    <string name="setup_status_not_built">This app could not send these settings. Nothing was changed on the device.</string>
+    <!-- Device setup: the device lacks what the configuration needs, so nothing was sent. -->
+    <string name="setup_status_unsupported">The device does not support these settings. Nothing was changed on it.</string>
+    <!-- Device setup: the configuration failed for a reason that does not say what the device holds. -->
+    <string name="setup_status_other">Setup did not finish. Check the device’s settings before relying on them.</string>
 </resources>

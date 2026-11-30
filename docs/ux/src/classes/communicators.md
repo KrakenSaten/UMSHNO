@@ -38,6 +38,35 @@ Cancel leaves the channel with the draft kept; before anything else, it
 drops the action. **Certify and Send** (or **Certify**) goes ahead, and the
 channel asks no more until the next boot. Nothing about it is saved.
 
+## Editing and deleting
+
+A message of mine can be edited or deleted from its menu, as the
+[editing and deleting mockups](../hardware/mockups/communicator-edit-delete.svg)
+draw it. The rules match the phones.
+
+- **Edit** is offered for four hours after the message was written. The
+  conversation turns to the message, which wears a dotted outline, and the
+  header reads **Editing**. Its words go into the composer, drawn as my
+  bubble, so an edit never looks like a reply. Any draft is set aside until
+  the edit ends. Enter sends the edit; leaving with changes asks to **Send
+  edit**, **Discard edit**, or **Keep editing**. An edited message's caption
+  reads **Edited** ahead of its delivery state.
+- **Delete** is offered as long as the message stands, and takes it back for
+  everyone after **Delete for everyone**. It leaves **You deleted a message**
+  in its place. Enter on an emptied edit asks the same.
+- **View original**, on any edited message, shows the words as first
+  received.
+
+## Missing parts
+
+A long message arrives in parts, and some may never come. Its menu offers
+**Ask for missing parts** after Reply while its sender can be asked: their
+full address is known, and the message is recent enough for them to keep
+it. One press asks for every missing part, as the
+[missing parts mockups](../hardware/mockups/communicator-repair.svg) draw it.
+The missing dots go back to waiting while the answers come; if none does,
+they go back to missing. On EMERGENCY, asking waits on its warning.
+
 ## Adding peers
 
 Every communicator adds peers without anyone typing an address. A board
@@ -159,6 +188,44 @@ with how each was heard and when. A repeater unheard for hours fades, and one
 reached over a bridge reads **Bridged**. A press opens a known repeater, or
 asks who holds a bare hint. **Refresh** asks again, and **Load more** fetches
 the rest of a long list.
+
+## Map
+
+The [map mockups](../hardware/mockups/communicator-map.svg) draw this
+section.
+
+**Map** is a fourth section on the rail, between Peers and Device. It draws
+every node with a position: one that placed itself, or one a repeater's listing
+placed. North is up, over ordinary light map tiles from the SD card, with a
+scale bar.
+Tiles follow MeshCore's layout, `/tiles/{zoom}/{x}/{y}.png`. Framing uses whole
+tile zoom levels, so tiles the card holds draw pixel for pixel, and the map is
+never shown wider than the card's shallowest level. Where the card lacks a tile,
+the nearest tile up to two levels above it is enlarged. Beyond that, or with no
+card, a faint grid stands in and nothing else changes. Markers wear their avatar's shape and color, and markers that
+would touch merge into a count. A node that shared only a rough area draws
+hollow and is left out of the overview's framing.
+
+- Entering shows the overview: the device and every node heard in the past
+  day, framed together. With neither, it shows where a node was last heard.
+- Turning steps through the nodes nearest first, or by name without a fix.
+  Each is framed with the device and shown in a card along the bottom, with
+  how it is reached, when it was heard, and its distance and bearing.
+- A press on a node opens it as Peers would; holding the wheel opens its menu.
+  A press on the overview picks how recent a position must be, and whether to
+  show only saved peers.
+- **Move** is a stop between the overview and the nearest node. Pressing it
+  enters movement mode, with a crosshair at the center: WASD pans, held keys
+  keep panning, and the wheel zooms. When a marker is near the crosshair, the
+  card is that node and a press focuses it; otherwise the card gives the
+  crosshair's coordinates. Backspace leaves movement mode.
+- Typing filters by name, outside movement mode.
+- A peer with a position gets a **Location** row that opens the map on it.
+- On the T-Deck, buttons for back, zoom in, zoom out and Move line the map's
+  edges. The trackball steps on either axis, and pans in movement mode. A drag
+  pans and enters movement mode, and two fingers pinch to zoom about the point
+  between them. Tapping a marker focuses it, and tapping a cluster zooms in one
+  level.
 
 ## Keyboard and auxiliary controls
 

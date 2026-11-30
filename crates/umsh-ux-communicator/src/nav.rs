@@ -4,25 +4,25 @@
 //! Opening and leaving screens happen here and nowhere else, whether a
 //! press or a key asked for it.
 
-use buoyant::focus::{FocusKey, FocusState};
+use umsh_embedded_gui::{FocusKey, FocusState};
 
-use buoyant::view::EditBuffer;
 use heapless::String;
+use umsh_embedded_gui::EditBuffer;
 
 use crate::avatar::Title;
 pub use crate::clock_settings::{ClockPage, DateParts, Part, ZoneFind};
+use crate::display_settings::GammaTest;
 use crate::keyboard::Field;
 #[cfg(feature = "directional")]
 use crate::model::Directions;
 use crate::model::{
     AUTO_LOCK_CHOICES, BANDWIDTHS, CODING_RATES, ChannelAccess, ChannelEntry, ChatId, ChatKind,
-    ChatSummary, Details, Exchange, Found, FoundKind, HintRead, Invite, KeyboardSettings, Listing,
-    LoraChoice, MAX_FOUND, MAX_HINT_READS, MAX_LISTED, MAX_PATH, MAX_REPEATERS, MAX_SCREENS,
-    Member, MessageId, NearbyId, PeerDetail, PeerEntry, PeerId, PingView, Profile, RadioSettings,
-    Reaction, Repeater, RouteKind, SPREADING_FACTORS, Section, Shareable, State, TRANSMIT_LIMITS,
-    TRANSMIT_POWER, word_match,
+    ChatSummary, Details, Draft, Exchange, Found, FoundKind, HintRead, Invite, KeyboardSettings,
+    Listing, LoraChoice, MAX_FOUND, MAX_HINT_READS, MAX_LISTED, MAX_PATH, MAX_REPEATERS,
+    MAX_SCREENS, Member, MessageId, NearbyId, PeerDetail, PeerEntry, PeerId, PingView, Profile,
+    REPEAT_DELAY_CHOICES, REPEAT_INTERVAL_CHOICES, RadioSettings, Reaction, Repeater, RouteKind,
+    SPREADING_FACTORS, Section, Shareable, State, TRANSMIT_LIMITS, TRANSMIT_POWER, word_match,
 };
-use crate::ui::GammaTest;
 pub use crate::wifi_settings::{NetworkText, PasswordText, WifiPage};
 
 use crate::text::SharedText;
@@ -69,6 +69,10 @@ pub struct PingSummary {
     pub at: u64,
 }
 
+pub(crate) mod places;
+
+pub use places::{MapMenu, MapView};
+
 /// The names of focusable elements. The high byte says what kind of element
 /// a key names, so keys of different kinds never collide.
 pub mod keys {
@@ -91,8 +95,10 @@ pub mod keys {
     const NEIGHBOR: u32 = 0x2200_0000;
     const SHEET: u32 = 0x2700_0000;
     const PATH: u32 = 0x2B00_0000;
+    const MAP_KIND: u32 = 0x3200_0000;
     const WIFI_ROW: u32 = 0x2E00_0000;
     const LORA_CHOICE_ROW: u32 = 0x2F00_0000;
+    const REPEAT_ROW: u32 = 0x3200_0000;
     /// Add hop's known repeaters, then the repeater hints typed text fixes.
     const PICK: u32 = 0x3000_0000;
     const PICK_HINT: u32 = 0x100;
@@ -109,11 +115,16 @@ pub mod keys {
     pub const VIEW_MEMBER: FocusKey = FocusKey(ACTION | 0x102);
     /// The actions menu's Join, on a message carrying an invitation.
     pub const JOIN: FocusKey = FocusKey(ACTION | 0x103);
-    /// The actions menu's Retry and Delete, on an unconfirmed message.
+    /// The actions menu's Retry, on an unconfirmed message, and Delete, on
+    /// one of mine.
     pub const RETRY: FocusKey = FocusKey(ACTION | 0x104);
     pub const DELETE_MESSAGE: FocusKey = FocusKey(ACTION | 0x105);
     /// The actions menu's Show, on a message carrying a contact.
     pub const VIEW_CONTACT: FocusKey = FocusKey(ACTION | 0x106);
+    /// The actions menu's Edit, on a message of mine.
+    pub const EDIT_MESSAGE: FocusKey = FocusKey(ACTION | 0x107);
+    /// Ask for missing parts, in a message's actions.
+    pub const ASK_PARTS: FocusKey = FocusKey(ACTION | 0x108);
     /// What the details screen shows, which the wheel scrolls through,
     /// and what it says under its repeaters.
     pub const DETAIL_LIST: FocusKey = FocusKey(0x0600_0000);
@@ -136,6 +147,32 @@ pub mod keys {
     pub const FORGET_CANCEL: FocusKey = FocusKey(0x0C00_0008);
     pub const PEER_SHARE: FocusKey = FocusKey(0x0C00_0009);
     pub const PEER_ALIAS: FocusKey = FocusKey(0x0C00_000A);
+    /// A placed peer's Location, which opens the map on them.
+    pub const PEER_LOCATION: FocusKey = FocusKey(0x0C00_000B);
+
+    /// The map, which takes the wheel and the keys, its stops (the
+    /// overview, Move, and each node) its own.
+    pub const MAP: FocusKey = FocusKey(MAP_KIND);
+    /// A node's menu.
+    pub const MAP_MESSAGE: FocusKey = FocusKey(MAP_KIND | 2);
+    pub const MAP_SHOW: FocusKey = FocusKey(MAP_KIND | 3);
+    pub const MAP_PING: FocusKey = FocusKey(MAP_KIND | 4);
+    /// The overview's menu: Saved only, after the choices of how recent.
+    pub const MAP_SAVED_ONLY: FocusKey = FocusKey(MAP_KIND | 5);
+    /// The buttons a finger reaches over the map: back, and zooming.
+    pub const MAP_BACK: FocusKey = FocusKey(MAP_KIND | 6);
+    pub const MAP_ZOOM_IN: FocusKey = FocusKey(MAP_KIND | 7);
+    pub const MAP_ZOOM_OUT: FocusKey = FocusKey(MAP_KIND | 8);
+    /// The map beside the rail, which a finger opens.
+    pub const MAP_PREVIEW: FocusKey = FocusKey(MAP_KIND | 9);
+    /// Move, as a finger presses it.
+    pub const MAP_MOVE: FocusKey = FocusKey(MAP_KIND | 10);
+
+    /// One of the overview menu's choices of how recent, by its place.
+    #[must_use]
+    pub const fn map_recency(index: usize) -> FocusKey {
+        FocusKey(MAP_KIND | 0x10 | (index as u32 & 0xF))
+    }
     /// The Route screen's Reset route, and its Ping when no route is held.
     pub const ROUTE_RESET: FocusKey = FocusKey(0x2C00_0000);
     pub const ROUTE_PING: FocusKey = FocusKey(0x2C00_0001);
@@ -158,6 +195,27 @@ pub mod keys {
     /// The editor's Add hop, and Add hop's field while text is typed.
     pub const ROUTE_ADD: FocusKey = FocusKey(0x2C00_000D);
     pub const PICK_FIELD: FocusKey = FocusKey(0x2C00_000E);
+    /// Rows of the Route and Ping screens that never take focus, named so
+    /// their lists can tell their rows apart: a path's own, past the
+    /// repeaters' [`path`] keys; Route's readouts; and how Ping's pings
+    /// went, the earlier ones by [`ping_earlier`].
+    pub const PATH_YOU: FocusKey = FocusKey(PATH | 0x100);
+    pub const PATH_FIRST_HOP: FocusKey = FocusKey(PATH | 0x101);
+    pub const PATH_UNNAMED: FocusKey = FocusKey(PATH | 0x102);
+    pub const PATH_LAST_HOP: FocusKey = FocusKey(PATH | 0x103);
+    pub const PATH_END: FocusKey = FocusKey(PATH | 0x104);
+    pub const ROUTE_FLOODS: FocusKey = FocusKey(0x2C00_0020);
+    pub const ROUTE_HELD: FocusKey = FocusKey(0x2C00_0021);
+    pub const ROUTE_CONFIRMED: FocusKey = FocusKey(0x2C00_0022);
+    pub const PING_LATEST: FocusKey = FocusKey(0x2C00_0023);
+    pub const PING_EARLIER: FocusKey = FocusKey(0x2C00_0024);
+
+    /// The Ping screen's earlier ping at `index`, the latest first. Never
+    /// focused.
+    #[must_use]
+    pub const fn ping_earlier(index: usize) -> FocusKey {
+        FocusKey(0x2C00_0030 + index as u32)
+    }
     /// Neighbors on a repeater's page, and Load more and Refresh under
     /// the list.
     pub const MEMBER_NEIGHBORS: FocusKey = FocusKey(0x0700_0003);
@@ -326,6 +384,8 @@ pub mod keys {
     pub const CAPITALIZE: FocusKey = FocusKey(0x1700_0000);
     pub const PERIOD: FocusKey = FocusKey(0x1700_0001);
     pub const KEYBOARD_LIGHT: FocusKey = FocusKey(0x1700_0002);
+    pub const REPEAT_DELAY: FocusKey = FocusKey(0x1700_0003);
+    pub const REPEAT_RATE: FocusKey = FocusKey(0x1700_0004);
     /// LoRa's Transmit power row, and the field it opens.
     pub const TRANSMIT_POWER: FocusKey = FocusKey(0x0E00_0001);
     pub const POWER_FIELD: FocusKey = FocusKey(0x1800_0000);
@@ -366,6 +426,10 @@ pub mod keys {
     /// The learned route, offered in place of one held by hand.
     pub const LEARNED_USE: FocusKey = FocusKey(0x1900_0007);
     pub const LEARNED_KEEP: FocusKey = FocusKey(0x1900_0008);
+    /// Leaving an edit that changed the words.
+    pub const EDIT_SEND: FocusKey = FocusKey(0x1900_0009);
+    pub const EDIT_DISCARD: FocusKey = FocusKey(0x1900_000A);
+    pub const EDIT_KEEP: FocusKey = FocusKey(0x1900_000B);
     /// Shut down's confirmation.
     pub const SHUT_DOWN_CONFIRM: FocusKey = FocusKey(0x1600_0000);
     pub const SHUT_DOWN_CANCEL: FocusKey = FocusKey(0x1600_0001);
@@ -450,6 +514,13 @@ pub mod keys {
     #[must_use]
     pub const fn auto_lock_choice(index: usize) -> FocusKey {
         FocusKey(AUTO_LOCK_ROW | (index as u32 & !KIND))
+    }
+
+    /// One of Repeat delay's or Repeat rate's choices, by its place among
+    /// them.
+    #[must_use]
+    pub const fn repeat_choice(index: usize) -> FocusKey {
+        FocusKey(REPEAT_ROW | (index as u32 & !KIND))
     }
 
     /// A radio profile in the list of them, by its place there.
@@ -562,7 +633,8 @@ pub mod keys {
         match key.0 & !KIND {
             0 => Some(Section::Chats),
             1 => Some(Section::Peers),
-            2 => Some(Section::Device),
+            2 => Some(Section::Map),
+            3 => Some(Section::Device),
             _ => None,
         }
     }
@@ -615,12 +687,35 @@ pub enum Unsent {
     Resend(MessageId),
     /// Its Delete, or its channel's Leave, asking to be confirmed.
     ConfirmDelete(MessageId),
+    /// Leaving the edit of a message of mine that changed its words,
+    /// asking what becomes of the edit.
+    LeaveEdit,
     /// The warning before the first thing sent on `EMERGENCY` since the
     /// device started, asking to be certified, with what waits on it.
     CertifyEmergency { then: Certified },
     /// The route learned while the peer's was held by hand, offered in
     /// its place.
     Learned,
+}
+
+/// A message of mine being edited in the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageEdit {
+    pub message: MessageId,
+    /// The words that are to replace the message's.
+    pub text: Draft,
+    /// The message's words when the edit began.
+    pub original: SharedText,
+    /// The message the draft replied to, set aside with it.
+    pub reply: Option<MessageId>,
+}
+
+impl MessageEdit {
+    /// Whether the words differ from the message's.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.text.text() != self.original.as_str()
+    }
 }
 
 /// What waits on `EMERGENCY`'s warning: anything that would go on the air
@@ -637,6 +732,8 @@ pub enum Certified {
     Retry(MessageId),
     /// A message of mine, deleted for everyone.
     Delete(MessageId),
+    /// The edit of a message of mine.
+    Edit(MessageId),
     /// A message missing here, asked for again.
     Repair(MessageId),
 }
@@ -647,7 +744,7 @@ impl Unsent {
     pub const fn message(self) -> Option<MessageId> {
         match self {
             Self::Resend(message) | Self::ConfirmDelete(message) => Some(message),
-            Self::CertifyEmergency { .. } | Self::Learned => None,
+            Self::LeaveEdit | Self::CertifyEmergency { .. } | Self::Learned => None,
         }
     }
 }
@@ -695,6 +792,10 @@ pub enum DevicePage {
     LoraChoice { choice: LoraChoice },
     /// The keyboard's settings.
     Keyboard { settings: KeyboardSettings },
+    /// How long a key is held before it repeats.
+    RepeatDelay,
+    /// How quickly a held key repeats.
+    RepeatRate,
     /// The directions the trackball acts in.
     Trackball,
     /// The radio's transmit power, being typed.
@@ -780,6 +881,9 @@ pub enum Screen {
         reply: Option<MessageId>,
         /// What is open over an unconfirmed message.
         unsent: Option<Unsent>,
+        /// The message of mine being edited in the composer, the draft set
+        /// aside meanwhile.
+        edit: Option<MessageEdit>,
     },
     /// How a message reached this device, or how mine went.
     Details {
@@ -875,6 +979,8 @@ pub enum Screen {
         name: JoinName,
         focus: FocusState,
     },
+    /// The map: every placed node over the tiles.
+    Map { map: MapView, focus: FocusState },
 }
 
 // The navigation stack holds `MAX_SCREENS` of these, so a variant that
@@ -1288,6 +1394,7 @@ impl Screen {
             | Self::Ping { focus, .. }
             | Self::Channel { focus, .. }
             | Self::Device { focus, .. }
+            | Self::Map { focus, .. }
             | Self::Setup { focus, .. } => focus,
         }
     }
@@ -1362,6 +1469,7 @@ impl Screen {
             | Self::Ping { focus, .. }
             | Self::Channel { focus, .. }
             | Self::Device { focus, .. }
+            | Self::Map { focus, .. }
             | Self::Setup { focus, .. } => focus,
         }
     }
@@ -1399,7 +1507,8 @@ impl State {
         }
     }
 
-    /// The row to focus on returning to the list: the one left, or the first.
+    /// The row to focus on returning to the list: the one left, or the first;
+    /// Find's field, where Find is open in the Chats list's place.
     fn list_row(&self) -> Option<FocusKey> {
         let remembered = match self.screens.first() {
             Some(Screen::Chats { row, .. }) => *row,
@@ -1408,20 +1517,28 @@ impl State {
         remembered
             .filter(|row| self.lists(*row))
             .or_else(|| match self.section {
+                Section::Chats if self.find_query().is_some() => Some(keys::FIND_FIELD),
                 Section::Chats => self.node.chat_at(0).map(keys::chat),
                 Section::Peers => Some(keys::ADD_PEER),
+                // The map is a screen of its own; the rail holds its place.
+                Section::Map => Some(keys::rail(Section::Map)),
                 Section::Device => Some(keys::IDENTITY),
             })
     }
 
-    /// Whether `row` is a row of the list shown.
+    /// Whether `row` is a row of the list shown: of Find, while it is open
+    /// in the Chats list's place.
     fn lists(&self, row: FocusKey) -> bool {
         match self.section {
+            Section::Chats if self.find_query().is_some() => {
+                row == keys::FIND_FIELD || (0..self.found().0.len()).any(|i| row == keys::found(i))
+            }
             Section::Chats => keys::chat_of(row).is_some_and(|chat| self.node.chat(chat).is_some()),
             Section::Peers => {
                 row == keys::ADD_PEER
                     || keys::peer_of(row).is_some_and(|peer| self.peer(peer).is_some())
             }
+            Section::Map => row == keys::rail(Section::Map),
             Section::Device => keys::is_category(row),
         }
     }
@@ -1561,6 +1678,16 @@ impl State {
     pub fn enter_section(&mut self, section: Section) {
         self.section = section;
         self.focus_list();
+        if section == Section::Map {
+            self.open_map(None);
+        }
+    }
+
+    /// Makes `section` the one entered, focus left where it is: a touch acts
+    /// on a row of a list the rail only previews, and what it opens, or
+    /// asks, belongs to that list.
+    pub(crate) fn enter_list(&mut self, section: Section) {
+        self.section = section;
     }
 
     /// Opens the conversation of `chat`, with its composer focused.
@@ -1579,6 +1706,7 @@ impl State {
             actions: None,
             reply: None,
             unsent: None,
+            edit: None,
         });
         self.refresh_learned_route(false);
     }
@@ -1596,7 +1724,16 @@ impl State {
         } else {
             keys::REPLY
         };
-        if let Some(Screen::Conversation { actions, focus, .. }) = self.screens.last_mut() {
+        // Never over a card: one popover at a time; and not while a message
+        // is being edited, which is all the conversation is doing.
+        if let Some(Screen::Conversation {
+            actions,
+            unsent: None,
+            edit: None,
+            focus,
+            ..
+        }) = self.screens.last_mut()
+        {
             *actions = Some(message);
             focus.request(first);
         }
@@ -1725,9 +1862,16 @@ impl State {
     }
 
     /// Opens the warning over the conversation shown, Cancel focused, with
-    /// `then` waiting on it.
+    /// `then` waiting on it, in place of any actions menu.
     pub(crate) fn ask_certify(&mut self, then: Certified) {
-        if let Some(Screen::Conversation { unsent, focus, .. }) = self.screens.last_mut() {
+        if let Some(Screen::Conversation {
+            actions,
+            unsent,
+            focus,
+            ..
+        }) = self.screens.last_mut()
+        {
+            *actions = None;
             *unsent = Some(Unsent::CertifyEmergency { then });
             focus.request(keys::EMERGENCY_CANCEL);
         }
@@ -1756,6 +1900,7 @@ impl State {
             | Certified::Retry(message)
             | Certified::Delete(message)
             | Certified::Repair(message) => keys::message(message),
+            Certified::Edit(_) => keys::COMPOSER,
         });
         self.emergency_certified = true;
         match then {
@@ -1763,23 +1908,38 @@ impl State {
             Certified::Contact(peer) => _ = self.send_contact_to(chat, peer),
             Certified::React(message, reaction) => self.react(message, reaction),
             Certified::Retry(message) => self.retry(message),
-            Certified::Delete(message) => self.node.delete_message(chat, message),
+            Certified::Delete(message) => self.delete_now(chat, message),
+            Certified::Edit(message) => self.send_edit_now(chat, message),
             Certified::Repair(message) => self.ask_for_missing(message),
         }
     }
 
     /// Turns the warning down: closes it. One over a draft or a contact
-    /// leaves the conversation, the draft kept; one over a message goes
-    /// back to the message. Returns `false`, doing nothing, when the
+    /// leaves the conversation, the draft kept; one over an edit goes back
+    /// to it; one over a message goes back to the message. Returns `false`, doing nothing, when the
     /// warning is not open.
     pub fn decline_emergency(&mut self) -> bool {
-        let Some(Screen::Conversation { unsent, focus, .. }) = self.screens.last_mut() else {
+        let Some(Screen::Conversation {
+            unsent,
+            focus,
+            edit,
+            ..
+        }) = self.screens.last_mut()
+        else {
             return false;
         };
         let Some(Unsent::CertifyEmergency { then }) = *unsent else {
             return false;
         };
         *unsent = None;
+        // Over an emptied edit's deletion, back to the edit.
+        if let Certified::Delete(message) = then
+            && edit.as_ref().is_some_and(|edit| edit.message == message)
+        {
+            focus.request(keys::COMPOSER);
+            self.edit_opened = true;
+            return true;
+        }
         match then {
             Certified::Draft | Certified::Contact(_) => self.back(),
             Certified::React(message, _)
@@ -1787,6 +1947,12 @@ impl State {
             | Certified::Delete(message)
             | Certified::Repair(message) => {
                 focus.request(keys::message(message));
+                true
+            }
+            // Back to the edit, its words kept.
+            Certified::Edit(_) => {
+                focus.request(keys::COMPOSER);
+                self.edit_opened = true;
                 true
             }
         }
@@ -1820,8 +1986,13 @@ impl State {
         let Some(&Screen::Conversation { chat, reply, .. }) = self.screens.last() else {
             return;
         };
+        let editing = matches!(
+            self.screens.last(),
+            Some(Screen::Conversation { edit: Some(_), .. })
+        );
         let writing = unasked
             && (reply.is_some()
+                || editing
                 || self.keyboard.editing()
                 || self
                     .chats
@@ -2049,6 +2220,17 @@ impl State {
         if let Some(Screen::Peer { detail, alias, .. }) = self.screens.last_mut() {
             *alias = JoinName::with_text(detail.alias.clone().unwrap_or_default());
         }
+    }
+
+    /// Leaves the saved peer's screen. An edit of the alias still open is
+    /// ended first, keeping the alias as typed: it would end only after the
+    /// screen has gone, too late to alias the peer from it. An alias at
+    /// rest is left as it is.
+    pub fn back_from_peer(&mut self) -> bool {
+        if self.keyboard.editing() {
+            self.alias_peer();
+        }
+        self.back()
     }
 
     /// Opens the direct chat with the saved peer shown.
@@ -2647,6 +2829,16 @@ impl State {
         }
     }
 
+    /// Leaves the Identity screen. An edit still open is ended first,
+    /// renaming this node as typed: it would end only after the screen has
+    /// gone, too late to rename from it. A name at rest is left as it is.
+    pub fn leave_identity(&mut self) -> bool {
+        if self.keyboard.editing() {
+            self.rename_identity();
+        }
+        self.back()
+    }
+
     /// Shows this node's code.
     pub fn open_identity_code(&mut self) {
         self.open_share(Shareable::Identity);
@@ -2945,15 +3137,24 @@ impl State {
     }
 
     /// Reads the settings shown from the node again: this node's name, and
-    /// the radio's and the keyboard's settings.
+    /// the radio's and the keyboard's settings. A name being edited on the
+    /// Identity screen keeps what has been typed.
     pub(crate) fn refresh_settings(&mut self) {
         let node = self.node;
         self.status.device_name = node.device_name();
         self.status.silent = node.sound_enabled() == Some(false);
         self.clock = node.clock();
         node.wifi(&mut self.wifi);
-        for screen in &mut self.screens {
+        // Only the screen on top can be edited.
+        let edited = (self.screens.len().checked_sub(1)).filter(|_| self.keyboard.editing());
+        for (index, screen) in self.screens.iter_mut().enumerate() {
             match screen {
+                Screen::Device {
+                    page: DevicePage::Identity { name },
+                    ..
+                } if edited != Some(index) => {
+                    *name = NameText::with_text(self.status.device_name.clone());
+                }
                 Screen::Device {
                     page: DevicePage::Radio { settings } | DevicePage::Lora { settings },
                     ..
@@ -3091,6 +3292,58 @@ impl State {
 
     pub fn toggle_keyboard_light(&mut self) {
         self.change_keyboard(|s| s.light = !s.light);
+    }
+
+    /// Shows Repeat delay's choices, the one in force focused.
+    pub fn open_repeat_delay(&mut self) {
+        let Some(repeat) = self.node.keyboard().repeat else {
+            return;
+        };
+        let current = REPEAT_DELAY_CHOICES
+            .iter()
+            .position(|&c| c == repeat.delay)
+            .unwrap_or(0);
+        _ = self.screens.push(Screen::Device {
+            page: DevicePage::RepeatDelay,
+            focus: FocusState::requesting(keys::repeat_choice(current)),
+        });
+    }
+
+    /// Shows Repeat rate's choices, the one in force focused.
+    pub fn open_repeat_rate(&mut self) {
+        let Some(repeat) = self.node.keyboard().repeat else {
+            return;
+        };
+        let current = REPEAT_INTERVAL_CHOICES
+            .iter()
+            .position(|&c| c == repeat.interval)
+            .unwrap_or(0);
+        _ = self.screens.push(Screen::Device {
+            page: DevicePage::RepeatRate,
+            focus: FocusState::requesting(keys::repeat_choice(current)),
+        });
+    }
+
+    /// Sets how long a key is held before it repeats, 0 for never, and
+    /// returns to Keyboard.
+    pub fn choose_repeat_delay(&mut self, delay: u16) {
+        self.back();
+        self.change_keyboard(|s| {
+            if let Some(repeat) = s.repeat.as_mut() {
+                repeat.delay = delay;
+            }
+        });
+    }
+
+    /// Sets the time between a held key's repeats, and returns to
+    /// Keyboard.
+    pub fn choose_repeat_rate(&mut self, interval: u16) {
+        self.back();
+        self.change_keyboard(|s| {
+            if let Some(repeat) = s.repeat.as_mut() {
+                repeat.interval = interval;
+            }
+        });
     }
 
     /// Records the keyboard light as the keyboard itself switched it.
@@ -3312,9 +3565,8 @@ impl State {
     /// Turns the board off, confirmed: the screen says so, and the board,
     /// finding [`State::ending`] set by an input, does it.
     pub fn shut_down(&mut self) {
-        if let Some(Screen::Chats { confirm, .. }) = self.screens.last_mut() {
-            *confirm = None;
-        }
+        // Its row keeps focus under the screen that says so.
+        self.device_confirm(None, keys::SHUT_DOWN);
         self.shutting_down();
     }
 
@@ -3382,6 +3634,7 @@ impl State {
         match self.screens.last() {
             Some(Screen::Chats { .. }) => self.hold_chat(),
             Some(Screen::Conversation { .. }) => self.hold_message(),
+            Some(Screen::Map { .. }) => self.hold_map(),
             _ => false,
         }
     }
@@ -3389,13 +3642,20 @@ impl State {
     /// Opens the menu of the chat focused in the Chats list, with its
     /// first choice focused.
     fn hold_chat(&mut self) -> bool {
-        let Some(Screen::Chats { focus, menu, .. }) = self.screens.last() else {
+        let Some(Screen::Chats { focus, .. }) = self.screens.last() else {
             return false;
         };
-        if menu.is_some() {
-            return false;
-        }
         let Some(chat) = focus.current().and_then(keys::chat_of) else {
+            return false;
+        };
+        self.open_chat_menu(chat)
+    }
+
+    /// Opens the menu of `chat` in the Chats list, as a finger held on its
+    /// row does, with its first choice focused. Returns whether it opened:
+    /// not over another menu, nor for a chat gone since.
+    pub(crate) fn open_chat_menu(&mut self, chat: ChatId) -> bool {
+        let Some(Screen::Chats { menu: None, .. }) = self.screens.last() else {
             return false;
         };
         if !self.keep_chat(chat) {
@@ -3498,7 +3758,21 @@ impl State {
         let Some(chat) = self.menu_chat() else {
             return;
         };
+        // The row that takes its place is focused, or the rail where none
+        // does: asked for now, not once the node says the chat is gone,
+        // since its own row may be gone before then.
+        let at = self.chats.iter().position(|c| c.id == chat);
+        let next = at
+            .and_then(|i| {
+                self.chats
+                    .get(i + 1)
+                    .or_else(|| self.chats.get(i.checked_sub(1)?))
+            })
+            .map_or(keys::rail(Section::Chats), |c| keys::chat(c.id));
         self.close_chat_menu();
+        if let Some(Screen::Chats { focus, .. }) = self.screens.last_mut() {
+            focus.request(next);
+        }
         if self.is_channel(chat) {
             self.node.leave_channel(chat);
         } else {
@@ -3594,6 +3868,16 @@ impl State {
         if let Some(name) = self.channel_name_mut() {
             *name = JoinName::with_text(shown);
         }
+    }
+
+    /// Leaves the channel's screen. An edit of its name still open is
+    /// ended first, renaming the channel as typed, as
+    /// [`back_from_peer`](Self::back_from_peer) keeps an alias.
+    pub fn back_from_channel(&mut self) -> bool {
+        if self.keyboard.editing() {
+            self.rename_channel();
+        }
+        self.back()
     }
 
     /// Turns the shown channel's notifications on or off.
@@ -3744,9 +4028,10 @@ impl State {
     }
 
     /// Keeps what the node does for a screen in step with what is shown:
-    /// Add peer's session, and the counters' reads.
+    /// Add peer's session, the counters' reads, and the nodes placed.
     pub(crate) fn settle(&mut self) {
         self.settle_meet();
+        self.settle_places();
         let counting = !self.lock.locked
             && matches!(
                 self.screen(),
@@ -3911,8 +4196,8 @@ impl State {
         }
     }
 
-    /// Asks to confirm deleting the unconfirmed message whose actions menu
-    /// is open, Cancel focused.
+    /// Asks to confirm deleting the message of mine whose actions menu is
+    /// open, Cancel focused.
     pub fn ask_delete_message(&mut self) {
         let Some(message) = self.close_actions() else {
             return;
@@ -3940,6 +4225,16 @@ impl State {
         if self.must_certify(chat) {
             self.ask_certify(Certified::Delete(message));
             return;
+        }
+        self.delete_now(chat, message);
+    }
+
+    /// Deletes my `message` in `chat` for everyone. An edit emptied of its
+    /// words ends in the deletion it asked for.
+    fn delete_now(&mut self, chat: ChatId, message: MessageId) {
+        if self.editing().is_some_and(|edit| edit.message == message) {
+            self.end_edit();
+            self.focus().request(keys::message(message));
         }
         self.node.delete_message(chat, message);
     }
@@ -3977,6 +4272,211 @@ impl State {
         match self.screens.last_mut() {
             Some(Screen::Conversation { reply, .. }) => reply.take().is_some(),
             _ => false,
+        }
+    }
+
+    /// Asks for the missing parts of the message whose actions menu is
+    /// open.
+    pub fn ask_parts_from_actions(&mut self) {
+        if let Some(message) = self.close_actions() {
+            self.ask_for_missing(message);
+        }
+    }
+
+    /// Starts editing the message of mine whose actions menu is open: its
+    /// words go into the composer, the draft and any reply set aside.
+    pub fn edit_from_actions(&mut self) {
+        let Some(message) = self.close_actions() else {
+            return;
+        };
+        let Some(chat) = self.conversation.as_ref().map(|c| c.chat) else {
+            return;
+        };
+        let Some(found) = self.open_message(message) else {
+            return;
+        };
+        if !self.node.revisable(chat, message).edit {
+            return;
+        }
+        // Kept where the draft is, and growing as far.
+        let Some(text) = self
+            .chat(chat)
+            .map(|c| c.draft.storage().clone().with_words(found.text.clone()))
+        else {
+            return;
+        };
+        if let Some(Screen::Conversation {
+            reply, focus, edit, ..
+        }) = self.screens.last_mut()
+        {
+            *edit = Some(MessageEdit {
+                message,
+                text: EditBuffer::with_text(text),
+                original: found.text,
+                reply: reply.take(),
+            });
+            focus.request(keys::COMPOSER);
+            // Ready to type in, as a field a screen opens on is.
+            self.edit_opened = true;
+        }
+    }
+
+    /// The edit under way in the conversation shown.
+    #[must_use]
+    pub fn editing(&self) -> Option<&MessageEdit> {
+        match self.screens.last() {
+            Some(Screen::Conversation { edit, .. }) => edit.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What the composer of `chat` edits: the edit under way, else the
+    /// draft.
+    pub fn composer_mut(&mut self, chat: ChatId) -> Option<&mut Draft> {
+        let editing = matches!(
+            self.screens.last(),
+            Some(Screen::Conversation { chat: shown, edit: Some(_), .. }) if *shown == chat
+        );
+        if !editing {
+            return self.draft_mut(chat);
+        }
+        match self.screens.last_mut() {
+            Some(Screen::Conversation {
+                edit: Some(edit), ..
+            }) => Some(&mut edit.text),
+            _ => None,
+        }
+    }
+
+    /// Enter in the composer of `chat`: sends the edit under way, else the
+    /// draft.
+    pub fn submit(&mut self, chat: ChatId) {
+        if self.editing().is_some() {
+            self.send_edit();
+        } else {
+            self.send(chat);
+        }
+    }
+
+    /// Sends the edit under way. Words that change nothing end it, sending
+    /// nothing; none at all ask to delete the message instead, Cancel
+    /// focused.
+    pub fn send_edit(&mut self) {
+        let Some(chat) = self.conversation.as_ref().map(|c| c.chat) else {
+            return;
+        };
+        let Some(Screen::Conversation {
+            edit: Some(edit),
+            unsent,
+            focus,
+            ..
+        }) = self.screens.last_mut()
+        else {
+            return;
+        };
+        let message = edit.message;
+        if !edit.changed() {
+            self.end_edit();
+            return;
+        }
+        if edit.text.text().trim().is_empty() {
+            *unsent = Some(Unsent::ConfirmDelete(message));
+            focus.request(keys::DELETE_MESSAGE_CANCEL);
+            return;
+        }
+        if self.must_certify(chat) {
+            self.ask_certify(Certified::Edit(message));
+            return;
+        }
+        self.send_edit_now(chat, message);
+    }
+
+    /// Sends the edit of `message` in `chat` under way, and ends it once it
+    /// is on its way. One the node cannot send yet stays open, its words
+    /// kept, as a draft does; one of a message that can no longer be edited
+    /// ends, unsent.
+    fn send_edit_now(&mut self, chat: ChatId, message: MessageId) {
+        if self.airtime_wait.is_some() {
+            return;
+        }
+        let Some(edit) = self.editing().filter(|edit| edit.message == message) else {
+            return;
+        };
+        let secret = self.chat(chat).is_some_and(ChatSummary::composes_secret);
+        if self
+            .node
+            .edit_message(chat, message, edit.text.text(), secret)
+        {
+            self.end_edit();
+            self.chime(Cue::Sent);
+        } else if !self.node.revisable(chat, message).edit {
+            self.end_edit();
+            self.chime(Cue::Unconfirmed);
+        }
+    }
+
+    /// Ends the edit under way, sending nothing, and goes back to the
+    /// draft and what it replied to.
+    fn end_edit(&mut self) {
+        if let Some(Screen::Conversation {
+            edit,
+            unsent,
+            focus,
+            reply,
+            ..
+        }) = self.screens.last_mut()
+        {
+            if let Some(edit) = edit.take() {
+                *reply = edit.reply;
+            }
+            if *unsent == Some(Unsent::LeaveEdit) {
+                *unsent = None;
+            }
+            focus.request(keys::COMPOSER);
+        }
+    }
+
+    /// Backspace, or the header's way back, while a message is edited:
+    /// leaving an edit that changed the words asks what becomes of it,
+    /// Keep editing focused; one that changed nothing just ends. Returns
+    /// whether an edit was under way.
+    pub fn leave_edit(&mut self) -> bool {
+        let Some(Screen::Conversation {
+            edit: Some(edit),
+            unsent,
+            focus,
+            ..
+        }) = self.screens.last_mut()
+        else {
+            return false;
+        };
+        if edit.changed() {
+            *unsent = Some(Unsent::LeaveEdit);
+            focus.request(keys::EDIT_KEEP);
+        } else {
+            self.end_edit();
+        }
+        true
+    }
+
+    /// Sends the edit being left.
+    pub fn send_edit_on_leaving(&mut self) {
+        self.keep_editing();
+        self.send_edit();
+    }
+
+    /// Discards the edit being left, and goes back to the draft.
+    pub fn discard_edit(&mut self) {
+        self.end_edit();
+    }
+
+    /// Goes back to the edit that leaving it, or emptying it, asked about,
+    /// ready to type in.
+    pub fn keep_editing(&mut self) {
+        if let Some(Screen::Conversation { unsent, focus, .. }) = self.screens.last_mut() {
+            *unsent = None;
+            focus.request(keys::COMPOSER);
+            self.edit_opened = true;
         }
     }
 
@@ -4024,6 +4524,7 @@ impl State {
             && !matches!(self.screens.last(), Some(Screen::Conversation { .. }))
         {
             self.screens.pop();
+            self.settle_places();
         }
     }
 
@@ -4804,6 +5305,10 @@ impl State {
         // The route editor goes back to the route before leaving it.
         if self.route_draft().is_some() {
             self.route_edit_back();
+            return true;
+        }
+        // An edit ends before the conversation is left.
+        if self.leave_edit() {
             return true;
         }
         self.leave()

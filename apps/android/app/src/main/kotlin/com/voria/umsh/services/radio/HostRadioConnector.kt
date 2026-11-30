@@ -28,13 +28,21 @@ import kotlinx.coroutines.withTimeoutOrNull
  * nothing behind; one associated before the attempt keeps its
  * association, unless it refused this phone's keys. Leaving the page
  * before the radio came up does the same.
+ *
+ * The device an administrative session holds is refused: Choose a radio
+ * leaves it out already, and a second GATT client would claim it mid-setup.
  */
 class HostRadioConnector(
     private val host: AppCoreHost,
     private val associations: RadioAssociations,
+    private val administered: AdministeredNow? = null,
 ) : ScannedRadioConnector {
     override suspend fun connect(radio: HeardRadio, page: ConfirmationPage): ConnectOutcome {
         val address = radio.address
+        if (administered?.holds(address) == true) {
+            AppLog.w(TAG, "connect a radio: the device is being administered")
+            return ConnectOutcome.Failed(ConnectFailure.ConnectFailed)
+        }
         val known = associations.associationFor(address)
         val associationId = when {
             known != null -> {
@@ -102,7 +110,7 @@ class HostRadioConnector(
             // what this phone kept for it is dead, and adding it again needs
             // a new association (and on API 36+ a new bond), so it goes too.
             return letGo(choice, failure, outcome?.phase, keepBinding && !refused)
-        } catch (cancelled: CancellationException) {
+        } catch (canceled: CancellationException) {
             // The page went before the radio came up: leaving it is
             // calling the attempt off, so the radio is let go here too,
             // once the bind itself has finished, unless another choice has
@@ -112,7 +120,7 @@ class HostRadioConnector(
                 AppLog.i(TAG, "connect a radio: left before attaching; letting it go")
                 host.forgetRadio(keepBinding, choice).join()
             }
-            throw cancelled
+            throw canceled
         } finally {
             // The bind takes the scanned device; one that never bound
             // leaves nothing for a later connection to take by mistake.
