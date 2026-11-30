@@ -59,6 +59,17 @@ pub const fn pairing_meets_policy(pin_configured: bool, authenticated: bool) -> 
     !pin_configured || authenticated
 }
 
+/// Whether a bond met at the protected GATT edge may open ULCP.
+///
+/// The stack writes a new bond into its live table before it reports the
+/// pairing, and the report can be lost, so the edge, which persists the
+/// bonds it meets, judges them too. A bond the store already holds is
+/// kept: it is how a bond made before a PIN was set keeps working. Any
+/// other is held to [`pairing_meets_policy`].
+pub const fn bond_meets_policy(pin_configured: bool, authenticated: bool, persisted: bool) -> bool {
+    persisted || pairing_meets_policy(pin_configured, authenticated)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingFailureClass {
     ConfirmValue,
@@ -163,6 +174,16 @@ mod tests {
         // Without a PIN, Just Works is the documented first-pairing path.
         assert!(pairing_meets_policy(false, false));
         assert!(pairing_meets_policy(false, true));
+    }
+
+    #[test]
+    fn the_gatt_edge_keeps_only_held_or_authenticated_bonds_once_a_pin_is_set() {
+        // A Just Works bond whose pairing report was lost: refused.
+        assert!(!bond_meets_policy(true, false, false));
+        // A Just Works bond made before the PIN, which the store holds: kept.
+        assert!(bond_meets_policy(true, false, true));
+        assert!(bond_meets_policy(true, true, false));
+        assert!(bond_meets_policy(false, false, false));
     }
 
     #[test]

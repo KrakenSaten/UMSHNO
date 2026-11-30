@@ -45,6 +45,18 @@ pub enum BondUpsert {
     Inserted { evicted: Option<StoredBond> },
 }
 
+/// Whether `bonds` holds `bond` itself: the same identity address and the
+/// same long-term key. A pairing under a known host's address produces a
+/// new key, so it is not the bond the store holds, however the address
+/// matches.
+pub fn holds_bond(bonds: &[StoredBond], bond: &StoredBond) -> bool {
+    bonds.iter().any(|held| {
+        held.address_kind == bond.address_kind
+            && held.address == bond.address
+            && held.ltk == bond.ltk
+    })
+}
+
 /// Insert or refresh `bond` in `bonds`, which is kept ordered
 /// least-recently-used-first / most-recently-used-last (index 0 is the
 /// eviction candidate). A bond matching by `address_kind` + `address` is
@@ -772,6 +784,21 @@ mod tests {
             is_bonded: true,
             name_refresh_pending: false,
         }
+    }
+
+    /// A bond is the store's only with the key the store holds: a new
+    /// pairing under a known host's address is a different bond.
+    #[test]
+    fn holds_bond_matches_address_and_key() {
+        let held = [bond(1), bond(2)];
+        assert!(holds_bond(&held, &bond(2)));
+        assert!(!holds_bond(&held, &bond(3)));
+        let rekeyed = StoredBond {
+            ltk: [0xEE; 16],
+            security_level: 1,
+            ..bond(2)
+        };
+        assert!(!holds_bond(&held, &rekeyed));
     }
 
     fn addresses(bonds: &heapless::Vec<StoredBond, MAX_BONDS>) -> std::vec::Vec<u8> {

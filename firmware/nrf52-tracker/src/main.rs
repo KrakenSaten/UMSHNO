@@ -134,7 +134,8 @@ compile_error!(
 #[cfg(target_os = "none")]
 mod firmware {
     use super::ble_security::{
-        PairingFailureClass, PairingRuntime, pairing_enabled, pairing_meets_policy,
+        PairingFailureClass, PairingRuntime, bond_meets_policy, pairing_enabled,
+        pairing_meets_policy,
     };
     use super::ble_store::{self, Snapshot, StoredBond};
     use super::proto_store;
@@ -1795,6 +1796,21 @@ mod firmware {
         PAIRING_LOCKOUT_DEADLINE.lock(|d| d.borrow_mut().close());
     }
 
+    /// Whether the store holds `bond` itself, key and all.
+    async fn bond_is_held(store: &BleStoreMutex, bond: &BondInformation) -> bool {
+        ble_store::holds_bond(&store.lock().await.snapshot().bonds, &stored_bond(bond))
+    }
+
+    /// Whether `bond`, found in the live table, may open ULCP: one the store
+    /// holds, or one whose pairing meets the PIN policy.
+    async fn bond_may_stand(store: &BleStoreMutex, bond: &BondInformation) -> bool {
+        bond_meets_policy(
+            PAIRING_PIN.load(Ordering::Acquire) != u32::MAX,
+            bond.security_level == SecurityLevel::EncryptedAuthenticated,
+            bond_is_held(store, bond).await,
+        )
+    }
+
     async fn persist_bond(
         store: &BleStoreMutex,
         bond: &BondInformation,
@@ -3069,13 +3085,28 @@ mod firmware {
                             .as_ref()
                             .map(|bond| bond.identity)
                             .unwrap_or_else(|| conn.raw().peer_identity());
-                        match stack.remove_bond_information(identity) {
-                            Ok(()) => {
-                                debug_log(format_args!("pairing unauthenticated bond remove=ok"))
+                        // Only a bond this pairing made goes. One the store
+                        // holds, from an earlier pairing of the same host,
+                        // stays: a pairing that bonded nothing leaves it live.
+                        let live = stack.with_bond_information(|bonds| {
+                            bonds
+                                .iter()
+                                .find(|bond| bond.identity.match_identity(&identity))
+                                .cloned()
+                        });
+                        let held = match &live {
+                            Some(live) => bond_is_held(store, live).await,
+                            None => true,
+                        };
+                        if !held {
+                            match stack.remove_bond_information(identity) {
+                                Ok(()) => debug_log(format_args!(
+                                    "pairing unauthenticated bond remove=ok"
+                                )),
+                                Err(error) => debug_log(format_args!(
+                                    "pairing unauthenticated bond remove=FAILED error={error:?}"
+                                )),
                             }
-                            Err(error) => debug_log(format_args!(
-                                "pairing unauthenticated bond remove=FAILED error={error:?}"
-                            )),
                         }
                         debug_log(format_args!(
                             "disconnect initiated by unauthenticated pairing with a PIN set"
@@ -3291,7 +3322,21 @@ mod firmware {
                                 .find(|bond| bond.identity.match_identity(&peer))
                                 .cloned()
                         });
+                        // The pairing report that would have judged this
+                        // bond can be lost; the stack has written the bond
+                        // by then. So the bonds met here are judged too.
+                        let refused = match &bond {
+                            Some(bond) => !bond_may_stand(store, bond).await,
+                            None => false,
+                        };
                         match bond {
+                            Some(bond) if refused => {
+                                debug_log(format_args!(
+                                    "protected bond refused: unauthenticated with a PIN set"
+                                ));
+                                let _ = stack.remove_bond_information(bond.identity);
+                                false
+                            }
                             Some(bond) if !bond_identity_is_persistable(&bond) => {
                                 debug_log(format_args!("protected bond identity=pending"));
                                 false
