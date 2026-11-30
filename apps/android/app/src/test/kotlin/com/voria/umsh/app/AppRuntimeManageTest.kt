@@ -78,9 +78,12 @@ class AppRuntimeManageTest {
         withTimeout(BUDGET_MS) { lease.view.first { it.readings[UlcpManageCategory.STATISTICS]?.properties?.statForwarded == 0u && !it.busy } }
         assertNotNull(lease.view.value.readings.getValue(UlcpManageCategory.STATISTICS).properties.uptimeSeconds)
 
-        // The soft device has no bootloader to enter.
-        val dfu = withTimeout(BUDGET_MS) { lease.enterDfu(UlcpDfuMode.DEFAULT).await() }
+        // The soft device has no bootloader to enter. A wired mode reaches it and is unsupported; a mode
+        // that is or may be wireless is refused to an administrator over the mesh before it does.
+        val dfu = withTimeout(BUDGET_MS) { lease.enterDfu(UlcpDfuMode.UF2).await() }
         assertEquals(MobileManagementOutcome.Failed(MobileManagementProblem.DfuUnsupported), dfu)
+        val refused = withTimeout(BUDGET_MS) { lease.enterDfu(UlcpDfuMode.DEFAULT).await() }
+        assertEquals(MobileManagementOutcome.Failed(MobileManagementProblem.DfuRefused(NOT_PERMITTED)), refused)
         assertFalse(lease.view.value.enteredDfu)
         lease.release()
 
@@ -213,6 +216,9 @@ class AppRuntimeManageTest {
 
     private companion object {
         const val BUDGET_MS = 30_000L
+
+        /** `STATUS_NOT_PERMITTED`, as the core reports a refused DFU. */
+        const val NOT_PERMITTED = 22u
 
         /** The MAC's retry budget across the staged mesh, with room. */
         const val UNREACHABLE_BUDGET_MS = 120_000L
