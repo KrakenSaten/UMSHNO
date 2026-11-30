@@ -97,6 +97,11 @@ where
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(name.to_owned())
+        // A whole device, its MAC included, lives inside the future, which
+        // is polled (and moved during construction) on this thread's stack.
+        // The platform default for a secondary thread (512 KiB–2 MiB) is
+        // not enough headroom for that, as for the mobile mesh worker.
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
