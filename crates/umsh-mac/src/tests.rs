@@ -2405,6 +2405,60 @@ fn a_new_peers_first_baseline_survives_a_power_loss() {
     assert!(receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, 4).is_some());
 }
 
+/// A store with room for a bounded number of baselines, as the device's
+/// counter map is, makes room for a new one by dropping the least recently
+/// used. Newcomers that each send a frame and are then let go must not push
+/// out a quiet peer the MAC still holds: its baseline gone, a restart would
+/// take a replay of its frames as first contact.
+#[test]
+fn newcomers_do_not_push_a_held_peers_baseline_out_of_a_bounded_store() {
+    let mut mac = make_mac();
+    // As many RX boundaries as the MAC holds peers.
+    mac.counter_store().rx_capacity.set(Some(16));
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let quiet = DummyIdentity::new([0xAB; 32]);
+    let keys = rx_test_peer(&mut mac, local_id, &quiet);
+    for counter in 1..=3 {
+        assert!(receive_rx_test_unicast(&mut mac, local_id, &quiet, &keys, counter).is_some());
+    }
+    assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 1);
+
+    // Twice the store's room in newcomers, each heard once, written, and
+    // let go, its baseline kept as a released peer's is.
+    for seed in 0x20..0x40u8 {
+        let newcomer = DummyIdentity::new([seed; 32]);
+        let newcomer_keys = rx_test_peer(&mut mac, local_id, &newcomer);
+        assert!(
+            receive_rx_test_unicast(&mut mac, local_id, &newcomer, &newcomer_keys, 1).is_some()
+        );
+        assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 1);
+        assert!(mac.remove_peer(newcomer.public_key()));
+    }
+    let stored = mac.counter_store().loaded.borrow().clone();
+    assert_eq!(
+        stored.get(&rx_store_key(quiet.public_key())),
+        Some(&3),
+        "the held peer's baseline was dropped"
+    );
+
+    // Power lost: a new MAC over what the store holds, and the quiet
+    // peer's captured frames replayed.
+    let mut rebooted = make_mac();
+    let local_id = rebooted
+        .add_identity(DummyIdentity::new([0x10; 32]))
+        .unwrap();
+    *rebooted.counter_store().loaded.borrow_mut() = stored;
+    let keys = rx_test_peer(&mut rebooted, local_id, &quiet);
+    block_on(rebooted.load_all_persisted_rx_counters()).unwrap();
+    for counter in 1..=3 {
+        assert!(
+            receive_rx_test_unicast(&mut rebooted, local_id, &quiet, &keys, counter).is_none(),
+            "a replay of counter {counter} was accepted"
+        );
+    }
+    assert!(receive_rx_test_unicast(&mut rebooted, local_id, &quiet, &keys, 4).is_some());
+}
+
 /// A boundary restored from storage is a baseline: nothing behind it is
 /// accepted, the backward window included.
 #[test]
@@ -16308,6 +16362,12 @@ struct DummyCounterStore {
     failing_loads: Cell<u32>,
     /// How many of the next stores fail.
     failing_stores: Cell<u32>,
+    /// When set, the store holds at most this many RX boundaries and makes
+    /// room as the device's counter map does: by dropping the least
+    /// recently loaded, stored, or retained one, without a word.
+    rx_capacity: Cell<Option<usize>>,
+    /// Contexts from least to most recently used.
+    recency: RefCell<std::vec::Vec<std::vec::Vec<u8>>>,
 }
 
 impl DummyCounterStore {
@@ -16315,6 +16375,30 @@ impl DummyCounterStore {
         let remaining = budget.get();
         budget.set(remaining.saturating_sub(1));
         remaining > 0
+    }
+
+    fn touch(&self, context: &[u8]) {
+        let mut recency = self.recency.borrow_mut();
+        recency.retain(|held| held != context);
+        recency.push(context.to_vec());
+    }
+
+    /// Drop least recently used RX boundaries past the capacity.
+    fn make_room(&self) {
+        let Some(capacity) = self.rx_capacity.get() else {
+            return;
+        };
+        let is_rx = |context: &[u8]| context.starts_with(b"mac.rx:");
+        let mut loaded = self.loaded.borrow_mut();
+        let mut recency = self.recency.borrow_mut();
+        while loaded.keys().filter(|context| is_rx(context)).count() > capacity {
+            let oldest = recency
+                .iter()
+                .position(|context| is_rx(context) && loaded.contains_key(context))
+                .expect("an RX boundary to drop");
+            let dropped = recency.remove(oldest);
+            loaded.remove(&dropped);
+        }
     }
 }
 
@@ -16324,14 +16408,21 @@ impl CounterStore for DummyCounterStore {
         if Self::take_failure(&self.failing_loads) {
             return Err(());
         }
+        self.touch(context);
         Ok(*self.loaded.borrow().get(context).unwrap_or(&0))
     }
     async fn store(&self, context: &[u8], value: u32) -> Result<(), Self::Error> {
         if Self::take_failure(&self.failing_stores) {
             return Err(());
         }
+        self.touch(context);
         self.loaded.borrow_mut().insert(context.to_vec(), value);
         self.stored.borrow_mut().push((context.to_vec(), value));
+        self.make_room();
+        Ok(())
+    }
+    async fn retain(&self, context: &[u8]) -> Result<(), Self::Error> {
+        self.touch(context);
         Ok(())
     }
     async fn flush(&self) -> Result<(), Self::Error> {

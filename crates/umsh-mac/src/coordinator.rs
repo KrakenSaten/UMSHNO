@@ -1905,6 +1905,7 @@ impl<
         // task that services the MAC, and a list of `PEERS` there is paid
         // for once per task.
         let mut failure = None;
+        let mut retained = false;
         let mut index = 0;
         while let Some(entry) = self.rx_windows.registered_at(index) {
             index += 1;
@@ -1925,6 +1926,20 @@ impl<
             if value == entry.persisted_rx_counter() {
                 entry.mark_persisted(value);
                 continue;
+            }
+            // A baseline the store does not hold yet may take the place of
+            // one it does. A bounded store drops what was least recently
+            // used, which can be a quiet peer the MAC still holds; its next
+            // restart would then take a replay of its frames as first
+            // contact. Retaining every held window first leaves the store
+            // only baselines of peers already let go to drop.
+            if entry.persisted_rx_counter() == 0 && !retained {
+                retained = true;
+                if let Err(error) = self.retain_rx_counters().await {
+                    MacCounters::bump(&mut self.counters.rx_counter_persist_failures);
+                    failure.get_or_insert(error);
+                    continue;
+                }
             }
             match self
                 .counter_store
@@ -1963,6 +1978,21 @@ impl<
             Some(error) => Err(error),
             None => Ok(written),
         }
+    }
+
+    /// Tell the store that every registered window's baseline is still
+    /// relied on ([`CounterStore::retain`]), so a bounded store making room
+    /// drops none of them.
+    async fn retain_rx_counters(&mut self) -> Result<(), <P::CounterStore as CounterStore>::Error> {
+        let mut index = 0;
+        while let Some(entry) = self.rx_windows.registered_at(index) {
+            index += 1;
+            let key = *entry.key();
+            self.counter_store
+                .retain(&rx_counter_key_bytes(&key.0))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Persist every receive baseline that has moved past what the store

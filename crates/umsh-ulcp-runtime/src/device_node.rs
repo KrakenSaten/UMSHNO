@@ -177,6 +177,12 @@ pub const NODE_PEERS: usize = MAX_NODE_PEERS;
 #[cfg(feature = "communicator")]
 pub const NODE_PEERS: usize = 2 * MAX_NODE_PEERS;
 
+// The counter map holds the device identity's TX boundary and an RX
+// boundary for every peer the MAC holds, with room to spare: the MAC
+// retains its peers' boundaries before writing a new one, and the map
+// can then make room by dropping a boundary nobody holds.
+const _: () = assert!(NODE_PEERS + 1 < crate::counter_map::MAX_ENTRIES);
+
 /// The MAC's identities: the device identity, and on a communicator one
 /// ephemeral identity for each session with forward secrecy that its chats
 /// can hold at once.
