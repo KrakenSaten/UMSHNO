@@ -88,3 +88,9 @@ release tags were not pushed: they name upstream releases.
 | S1: a new peer's receive baseline is written at once | Yes | Offer upstream |
 | S5: `umshctl` administrator key is owner-only | Yes | Offer upstream |
 | S6: X25519 secrets wiped on drop | Yes | Offer upstream |
+| Upstream sync at `916db86e5` (M2) | Yes | Merge commit; UEP-0020 comes with it |
+| C1: a mesh administrator may enter only a wired DFU mode | Yes (behavior) | Offer upstream |
+| C2: with a PIN set, an unauthenticated pairing is refused | Yes | Offer upstream |
+| C3: held peers' receive baselines kept in a bounded counter store | Yes | `CounterStore::retain`; offer upstream |
+| P1: Route Retry holds a confirmed route in doubt | Yes (behavior) | Offer upstream |
+| P2: an administrator's receive baseline moves forward only | Yes (behavior) | Offer upstream with a note against UEP-0007 |
