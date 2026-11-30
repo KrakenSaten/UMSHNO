@@ -382,6 +382,9 @@ async fn run_op(ctl: &mut Ctl<'_>, op: Operation, no_save: bool) -> Result<()> {
                 Some(Status::UNIMPLEMENTED | Status::INVALID_COMMAND) => {
                     bail!("this firmware does not support the requested DFU mode")
                 }
+                Some(Status::NOT_PERMITTED) => {
+                    bail!("over the mesh, the device enters only a wired DFU mode (uf2 or serial)")
+                }
                 Some(status) => bail!("the device refused DFU entry: {status:?}"),
                 None => bail!("DFU entry could not be confirmed: unexpected response"),
             }

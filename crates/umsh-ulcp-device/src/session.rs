@@ -5655,6 +5655,17 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     return None;
                 }
                 match umsh_ulcp::DfuMode::parse(received.payload) {
+                    // The bootloaders do not authenticate an image, so a
+                    // wireless DFU mode hands the device to whoever in
+                    // radio range uploads first. An administrator may name
+                    // a wired mode, which needs a cable at the device;
+                    // Default is refused because on some boards it is BLE.
+                    Ok(umsh_ulcp::DfuMode::Default | umsh_ulcp::DfuMode::Ble)
+                        if self.is_admin() =>
+                    {
+                        self.complete(tid, Status::NOT_PERMITTED, emit);
+                        None
+                    }
                     Ok(mode) => Some(Effect::Dfu { tid, mode }),
                     Err(status) => {
                         self.complete(tid, status, emit);
@@ -12689,6 +12700,7 @@ mod tests {
         let (emitted, effect) = dispatch(&mut session, &buf[..len], 0);
         assert!(emitted.is_empty());
         assert_eq!(effect, None);
+        let len = frame::dfu(&mut buf, 0, Some(umsh_ulcp::DfuMode::Uf2)).unwrap();
         let mut replies = std::vec::Vec::new();
         let effect = session.handle_admin_frame(&buf[..len], 0, 180, &mut |bytes: &[u8]| {
             replies.push(bytes.to_vec())
@@ -12697,11 +12709,57 @@ mod tests {
             effect,
             Some(Effect::Dfu {
                 tid: 0,
-                mode: umsh_ulcp::DfuMode::Default
+                mode: umsh_ulcp::DfuMode::Uf2
             })
         );
         session.respond_dfu(0, Ok(()), &mut |bytes: &[u8]| replies.push(bytes.to_vec()));
         assert_eq!(parse_prop_is(&replies[0]).0, 0);
+    }
+
+    /// No bootloader authenticates an image, so a wireless DFU mode lets
+    /// whoever in radio range uploads first replace the firmware—and read
+    /// the identity it leaves in flash. An administrator over the mesh is
+    /// not at the device, so it may name a wired mode only. Default is
+    /// BLE on some boards, and is refused too. The device's own interface
+    /// and the tethered host keep every mode.
+    #[test]
+    fn an_administrator_cannot_open_a_wireless_dfu_window() {
+        let mut buf = [0; 16];
+        for mode in [
+            None,
+            Some(umsh_ulcp::DfuMode::Default),
+            Some(umsh_ulcp::DfuMode::Ble),
+        ] {
+            let mut session = test_session();
+            let len = frame::dfu(&mut buf, 0, mode).unwrap();
+            let mut replies = std::vec::Vec::new();
+            let effect = session.handle_admin_frame(&buf[..len], 0, 180, &mut |bytes: &[u8]| {
+                replies.push(bytes.to_vec())
+            });
+            session.end_admin_exchange();
+            assert_eq!(effect, None, "{mode:?} entered DFU");
+            let (_, key, value) = parse_prop_is(&replies[0]);
+            assert_eq!(key, prop::LAST_STATUS);
+            assert_eq!(pui::decode(&value).unwrap().0, Status::NOT_PERMITTED.0);
+        }
+        for mode in [umsh_ulcp::DfuMode::Serial, umsh_ulcp::DfuMode::Uf2] {
+            let mut session = test_session();
+            let len = frame::dfu(&mut buf, 0, Some(mode)).unwrap();
+            let effect = session.handle_admin_frame(&buf[..len], 0, 180, &mut |_| {});
+            session.end_admin_exchange();
+            assert_eq!(effect, Some(Effect::Dfu { tid: 0, mode }));
+        }
+        let mut session = test_session();
+        let len = frame::dfu(&mut buf, 5, Some(umsh_ulcp::DfuMode::Ble)).unwrap();
+        let effect = session.handle_device_frame(&buf[..len], 0, &mut |_| {});
+        session.end_admin_exchange();
+        assert_eq!(
+            effect,
+            Some(Effect::Dfu {
+                tid: 5,
+                mode: umsh_ulcp::DfuMode::Ble
+            })
+        );
     }
 
     /// `CMD_REBOOT` is the platform's to perform, and a platform that

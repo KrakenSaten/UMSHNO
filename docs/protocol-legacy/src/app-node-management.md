@@ -186,8 +186,15 @@ A pending handoff belongs to its retained reply. Retries cannot initiate
 another handoff. If transmission fails, is canceled, or exceeds the
 completion deadline, the device remains running and replaces the retained
 success with a failure, so a later retry cannot falsely confirm entry.
-Normal administrator authorization applies; DFU preserves saved settings
-and credentials. The administrator stops operating on the target after
+An administrator may request only a wired method: Serial/USB-CDC or UF2.
+Default and BLE are answered `STATUS_NOT_PERMITTED`, Default because it is
+BLE on some platforms. A bootloader that does not authenticate the image
+it receives hands a device in wireless DFU to whoever in radio range
+uploads first, and that image can read the identity and credentials DFU
+leaves in place; an administrator over the mesh is, by definition, not
+at the device to make sure the upload is its own. The device's own
+interface and a local binding may request any method. DFU preserves
+saved settings and credentials. The administrator stops operating on the target after
 confirmed entry, while its companion-radio connection remains intact.
 
 ### Retries and At-Most-Once Processing {#at-most-once}
