@@ -321,6 +321,20 @@ pub trait CounterStore {
     async fn store(&self, context: &[u8], value: u32) -> Result<(), Self::Error>;
     /// Flush any buffered state to durable storage.
     async fn flush(&self) -> Result<(), Self::Error>;
+
+    /// Mark `context` as one whose stored value the caller still relies on.
+    ///
+    /// A store with room for a bounded number of contexts makes room for a
+    /// new one by dropping one it holds. It must drop the context least
+    /// recently loaded, stored, or retained, and never a TX boundary. The
+    /// caller retains every context it relies on before it stores one the
+    /// store may not hold yet, so what such a store drops is a value the
+    /// caller has let go of. A store that never drops a context has
+    /// nothing to do here.
+    async fn retain(&self, context: &[u8]) -> Result<(), Self::Error> {
+        let _ = context;
+        Ok(())
+    }
 }
 
 /// No-op counter store—counters restart from zero every boot.

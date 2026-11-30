@@ -145,6 +145,15 @@ impl<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFlash + 'static>
         Ok(())
     }
 
+    async fn retain(&self, context: &[u8]) -> Result<(), Self::Error> {
+        // A use like any other: the map makes room by dropping the least
+        // recently used RX boundary, so a retained one is the last to go.
+        // The order is not a change worth a flush of its own; it rides
+        // along with the next write.
+        let _ = self.counters.lock().await.map.recall(context);
+        Ok(())
+    }
+
     async fn flush(&self) -> Result<(), Self::Error> {
         let mut counters = self.counters.lock().await;
         if !counters.dirty {
