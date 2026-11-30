@@ -760,13 +760,26 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
         // definition a node this device must be able to unseal a request
         // from and seal an answer to, and registering it is what lets
         // both travel under the ordinary source hint.
+        //
+        // An administrator's requests change the device, so a replay of one
+        // must never be accepted again. A counter resynchronization moves an
+        // administrator's baseline forward only: one that lost its counter
+        // state and restarted below it is not heard again until its counter
+        // passes that baseline, or until it is listed under a new key. The
+        // mark is set as the peer is registered; before that, a key is a
+        // stranger, which is never resynchronized at all.
         for public_key in snapshot.peers.iter().chain(snapshot.admins.iter()) {
             if node.peer(PublicKey(*public_key)).await.is_err() {
                 debug_log(format_args!(
                     "node dev-sync: peer {:02x}{:02x}.. register FAILED",
                     public_key[0], public_key[1]
                 ));
-            } else if !registered.contains(public_key) {
+                continue;
+            }
+            let administrator = snapshot.admins.contains(public_key);
+            mac.set_forward_resync_only(&PublicKey(*public_key), administrator)
+                .await;
+            if !registered.contains(public_key) {
                 let _ = registered.push(*public_key);
             }
         }

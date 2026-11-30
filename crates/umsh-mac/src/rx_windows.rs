@@ -113,6 +113,17 @@ impl RxWindow {
         self.replay_window.accept(counter, mic, now_ms)
     }
 
+    /// Whether making `counter` the baseline would move an established
+    /// baseline back, or leave it where it is: every counter between the
+    /// two would be accepted again, captured frames included.
+    pub fn adoption_moves_back(&self, counter: u32) -> bool {
+        if !self.replay_window.is_established() {
+            return false;
+        }
+        let ahead = counter.wrapping_sub(self.replay_window.last_accepted);
+        ahead == 0 || ahead > u32::MAX / 2
+    }
+
     /// Make `counter` the baseline outright, as a counter resynchronization
     /// does, and write it at the next pass. With `mic`, the frame that
     /// carried it is accepted too, so its later copies are duplicates.

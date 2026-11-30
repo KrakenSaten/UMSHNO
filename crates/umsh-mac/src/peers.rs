@@ -241,6 +241,9 @@ pub struct PeerInfo {
     /// An acknowledgment from this peer has completed a send of ours: proof
     /// of an exchange, which a key minted to send one frame does not have.
     pub acknowledged: bool,
+    /// A counter resynchronization may move this peer's receive baseline
+    /// forward only ([`Mac::set_forward_resync_only`](crate::Mac::set_forward_resync_only)).
+    pub(crate) forward_resync_only: bool,
 }
 
 /// What an entry rests on, for choosing which may give way to a newcomer.
@@ -274,6 +277,7 @@ impl PeerInfo {
             trace_owed: false,
             last_seen_ms,
             acknowledged: false,
+            forward_resync_only: false,
         }
     }
 

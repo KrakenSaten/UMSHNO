@@ -5423,9 +5423,14 @@ impl<
         // now holds our answer, so the counter its Verify Frame
         // carried is its baseline—unless something accepted from
         // it since has already put the window in step.
+        let forward_only = self
+            .peer_registry
+            .lookup_by_key(peer)
+            .is_some_and(|(_, info)| info.forward_resync_only);
         if let Some(adoption) = pending.adopt_on_ack
             && let Some(entry) = self.rx_windows.get_mut(peer)
             && entry.replay_window.last_accepted == adoption.seen_last_accepted
+            && !(forward_only && entry.adoption_moves_back(adoption.counter))
         {
             entry.adopt_baseline(adoption.counter, None, now_ms);
         }
@@ -6796,11 +6801,42 @@ impl<
     /// copies are recognized as duplicates.
     fn adopt_rx_baseline(&mut self, peer_id: PeerId, counter: u32, mic: Option<&[u8]>) -> bool {
         let now_ms = self.clock.now_ms();
+        let forward_only = self
+            .peer_registry
+            .get(peer_id)
+            .is_some_and(|info| info.forward_resync_only);
         let Some(entry) = self.judging_rx_window(peer_id, now_ms) else {
             return false;
         };
+        if forward_only && entry.adoption_moves_back(counter) {
+            return false;
+        }
         entry.adopt_baseline(counter, mic, now_ms);
         true
+    }
+
+    /// Let a counter resynchronization move `key`'s receive baseline
+    /// forward only, or anywhere again. Returns whether `key` is a
+    /// registered peer.
+    ///
+    /// A peer that lost its counter state restarts below the baseline it
+    /// left, and resynchronizing to that reopens every counter in between:
+    /// frames captured from before the loss are accepted again. For most
+    /// peers that is the documented price of recovering without a manual
+    /// step. For an identity whose requests change the device, such as an
+    /// administrator's, it is not: refused, such a peer is heard again once
+    /// its counter passes the old baseline, or under a new key.
+    pub fn set_forward_resync_only(&mut self, key: &PublicKey, forward_only: bool) -> bool {
+        let Some((peer_id, _)) = self.peer_registry.lookup_by_key(key) else {
+            return false;
+        };
+        match self.peer_registry.get_mut(peer_id) {
+            Some(info) => {
+                info.forward_resync_only = forward_only;
+                true
+            }
+            None => false,
+        }
     }
 
     /// What to do with an authenticated frame from a known peer whose
