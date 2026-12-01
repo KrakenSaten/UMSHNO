@@ -2459,6 +2459,32 @@ fn newcomers_do_not_push_a_held_peers_baseline_out_of_a_bounded_store() {
     assert!(receive_rx_test_unicast(&mut rebooted, local_id, &quiet, &keys, 4).is_some());
 }
 
+/// A pass whose retain fails stores no baseline the store does not hold
+/// yet: storing one unretained lets a bounded store drop a held peer's
+/// baseline to make room. They stay due, and the next pass writes them.
+#[test]
+fn a_failed_retain_stores_no_new_baseline_in_that_pass() {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let first = DummyIdentity::new([0xAB; 32]);
+    let second = DummyIdentity::new([0xAC; 32]);
+    let first_keys = rx_test_peer(&mut mac, local_id, &first);
+    let second_keys = rx_test_peer(&mut mac, local_id, &second);
+    assert!(receive_rx_test_unicast(&mut mac, local_id, &first, &first_keys, 1).is_some());
+    assert!(receive_rx_test_unicast(&mut mac, local_id, &second, &second_keys, 1).is_some());
+
+    mac.counter_store().failing_retains.set(1);
+    assert!(block_on(mac.service_rx_counter_persistence()).is_err());
+    assert_eq!(
+        *mac.counter_store().stored.borrow(),
+        [],
+        "a new baseline was stored without the held ones retained"
+    );
+    assert_eq!(mac.counters().rx_counter_persist_failures, 1);
+
+    assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 2);
+}
+
 /// A boundary restored from storage is a baseline: nothing behind it is
 /// accepted, the backward window included.
 #[test]
@@ -16493,6 +16519,8 @@ struct DummyCounterStore {
     failing_loads: Cell<u32>,
     /// How many of the next stores fail.
     failing_stores: Cell<u32>,
+    /// How many of the next retains fail.
+    failing_retains: Cell<u32>,
     /// When set, the store holds at most this many RX boundaries and makes
     /// room as the device's counter map does: by dropping the least
     /// recently loaded, stored, or retained one, without a word.
@@ -16553,6 +16581,9 @@ impl CounterStore for DummyCounterStore {
         Ok(())
     }
     async fn retain(&self, context: &[u8]) -> Result<(), Self::Error> {
+        if Self::take_failure(&self.failing_retains) {
+            return Err(());
+        }
         self.touch(context);
         Ok(())
     }
