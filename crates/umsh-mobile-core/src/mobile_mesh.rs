@@ -1360,13 +1360,18 @@ enum BridgeRadioError {
 struct BridgeTransmitCompletions {
     next_id: AtomicU64,
     failure_generation: AtomicU64,
-    /// A link-wide failure was declared and the worker has not yet handled
-    /// it. While set, no new transmission may reach the platform: the MAC's
-    /// in-progress drain loop would otherwise keep dispatching the frames
-    /// queued behind the one the failure caught mid-flight, because each
-    /// later `transmit` call samples the generation only after the bump.
-    /// The worker clears the flag when it cancels the affected tickets.
-    poisoned: AtomicBool,
+    /// Link-wide failures declared, and those the worker has handled. While
+    /// any declared one is unhandled, the bridge is poisoned and no new
+    /// transmission may reach the platform: the MAC's in-progress drain loop
+    /// would otherwise keep dispatching the frames queued behind the one the
+    /// failure caught mid-flight, because each later `transmit` call samples
+    /// the generation only after the bump. Counts rather than a flag, so the
+    /// worker finishing one failure cannot clear another declared meanwhile.
+    failures_declared: AtomicU64,
+    failures_handled: AtomicU64,
+    /// The session is ending: nothing reaches the platform again, whatever
+    /// the worker handles before it ends.
+    closed: AtomicBool,
     /// A failure waits for the worker to cancel its tickets. A flag and a
     /// wakeup rather than a queued command, so a full command queue can
     /// never lose one and leave the bridge poisoned for good.
@@ -1383,7 +1388,9 @@ impl BridgeTransmitCompletions {
         Self {
             next_id: AtomicU64::new(1),
             failure_generation: AtomicU64::new(0),
-            poisoned: AtomicBool::new(false),
+            failures_declared: AtomicU64::new(0),
+            failures_handled: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             failure_requested: AtomicBool::new(false),
             failure: tokio::sync::Notify::new(),
             pending: Mutex::new(BTreeMap::new()),
@@ -1402,7 +1409,8 @@ impl BridgeTransmitCompletions {
     ) -> Result<Option<u64>, BridgeRadioError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
         let mut pending = self.pending.lock().map_err(|_| BridgeRadioError::Closed)?;
-        if self.poisoned.load(Ordering::SeqCst)
+        if self.is_poisoned()
+            || self.closed.load(Ordering::SeqCst)
             || generation != self.failure_generation.load(Ordering::SeqCst)
         {
             return Ok(None);
@@ -1411,20 +1419,33 @@ impl BridgeTransmitCompletions {
         Ok(Some(id))
     }
 
+    fn is_poisoned(&self) -> bool {
+        self.failures_declared.load(Ordering::SeqCst)
+            != self.failures_handled.load(Ordering::SeqCst)
+    }
+
     /// Declare a link-wide failure: refuse new platform dispatches until the
     /// worker has cancelled what the failure covers.
     fn poison(&self) {
-        self.poisoned.store(true, Ordering::SeqCst);
+        self.failures_declared.fetch_add(1, Ordering::SeqCst);
         self.failure_generation.fetch_add(1, Ordering::SeqCst);
         self.failure_requested.store(true, Ordering::SeqCst);
         self.failure.notify_one();
     }
 
-    /// Wait until a failure has been declared, and take it.
-    async fn failure_declared(&self) {
+    /// Refuse every platform dispatch from now on: the session is ending.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until a failure has been declared, and take it. Answers what
+    /// the worker covers by handling it, for
+    /// [`clear_poison`](Self::clear_poison): every failure declared before
+    /// it looked, since one declared after takes another turn.
+    async fn failure_declared(&self) -> u64 {
         loop {
             if self.failure_requested.swap(false, Ordering::SeqCst) {
-                return;
+                return self.failures_declared.load(Ordering::SeqCst);
             }
             self.failure.notified().await;
         }
@@ -1445,8 +1466,11 @@ impl BridgeTransmitCompletions {
         true
     }
 
-    fn clear_poison(&self) {
-        self.poisoned.store(false, Ordering::SeqCst);
+    /// The worker has cancelled what the failures up to `taken` (from
+    /// [`failure_declared`](Self::failure_declared)) cover. One declared
+    /// since keeps the bridge poisoned until it is handled too.
+    fn clear_poison(&self, taken: u64) {
+        self.failures_handled.fetch_max(taken, Ordering::SeqCst);
     }
 
     /// The platform's radio result for frame `id`: whether it found the
@@ -3070,6 +3094,10 @@ impl MobileMeshSession {
     /// on the app core's worker, never as a blocking join. Every call on
     /// the session fails with `SessionUnavailable` afterward.
     pub(crate) async fn shutdown(&self) {
+        // Closed before the poison, which the worker clears once it has
+        // cancelled the batch in flight: the commands queued ahead of
+        // `Shutdown` must not put new frames on the platform after that.
+        self.transmit_completions.close();
         self.transmit_completions.poison();
         self.transmit_completions.fail_all();
         let _ = self.commands.send(WorkerCommand::Shutdown).await;
@@ -3577,6 +3605,7 @@ impl MobileMeshSession {
 
 impl Drop for MobileMeshSession {
     fn drop(&mut self) {
+        self.transmit_completions.close();
         self.transmit_completions.fail_all();
         // Best effort: a full queue still ends the worker, once it has
         // taken what is queued and finds the channel closed.
@@ -4635,7 +4664,7 @@ async fn run_worker(
         loop {
             tokio::select! {
                 biased;
-                () = worker_completions.failure_declared() => {
+                taken = worker_completions.failure_declared() => {
                     let now_ms = handle.now_ms().await;
                     for receipt in chat_queue.fail_all(&mut chat.facade, now_ms) {
                         let _ = handle.cancel_pending_ack(identity_id, receipt).await;
@@ -4643,7 +4672,7 @@ async fn run_worker(
                     publish_chat_drain(chat.drain(), &mut chat_queue, &chat_events);
                     // Every frame the failure covered is now cancelled; new
                     // transmissions may reach the platform again.
-                    worker_completions.clear_poison();
+                    worker_completions.clear_poison(taken);
                 }
                 command = commands.recv() => {
                     match command {
@@ -8464,8 +8493,8 @@ mod tests {
 
     /// A transmit whose wait timed out is retired; the platform's report for
     /// it, arriving later, must not fail the batch now in flight.
-    #[test]
-    fn a_late_failure_report_fails_nothing_in_flight() {
+    #[tokio::test]
+    async fn a_late_failure_report_fails_nothing_in_flight() {
         let completions = BridgeTransmitCompletions::new(None);
         let (stuck_completion, _stuck_wait) = oneshot::channel();
         let stuck = completions
@@ -8476,7 +8505,7 @@ mod tests {
         // then the worker once it has cancelled the batch.
         completions.poison();
         assert!(completions.complete(stuck, false));
-        completions.clear_poison();
+        completions.clear_poison(completions.failure_declared().await);
 
         let (completion, mut in_flight_wait) = oneshot::channel();
         let in_flight = completions
@@ -8486,7 +8515,7 @@ mod tests {
         let generation = completions.generation();
 
         assert!(!completions.report(stuck, false), "it finds no ticket");
-        assert!(!completions.poisoned.load(Ordering::SeqCst));
+        assert!(!completions.is_poisoned());
         assert_eq!(completions.generation(), generation);
         assert!(in_flight_wait.try_recv().is_err(), "still in flight");
 
@@ -8508,7 +8537,7 @@ mod tests {
         let generation = completions.generation();
 
         assert!(completions.report(id, false));
-        assert!(completions.poisoned.load(Ordering::SeqCst));
+        assert!(completions.is_poisoned());
         assert_eq!(completions.generation(), generation + 1);
         assert_eq!(wait.try_recv(), Ok(false));
         assert!(!completions.report(id, false), "reported once");
@@ -8649,6 +8678,61 @@ mod tests {
                 .await
                 .is_err(),
             "two declarations before the worker looked are one failure"
+        );
+    }
+
+    /// A failure declared while the worker is still cancelling an earlier
+    /// one keeps the bridge poisoned until the worker has handled it too:
+    /// the first one's handling must not let the frames queued behind the
+    /// second reach the platform.
+    #[tokio::test]
+    async fn a_failure_declared_while_one_is_handled_stays_poisoned() {
+        let completions = BridgeTransmitCompletions::new(None);
+        completions.poison();
+        let first = completions.failure_declared().await;
+        // The link fails again while the worker cancels the first batch.
+        completions.poison();
+        completions.clear_poison(first);
+        let (completion, _wait) = oneshot::channel();
+        assert_eq!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap(),
+            None,
+            "the second failure's batch reached the platform"
+        );
+
+        // Once the worker has handled the second too, frames flow again.
+        let second = tokio::time::timeout(Duration::from_secs(1), completions.failure_declared())
+            .await
+            .expect("the second failure takes a turn of its own");
+        completions.clear_poison(second);
+        let (completion, _wait) = oneshot::channel();
+        assert!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A session shutting down poisons the bridge to release the frame in
+    /// flight; the worker clears that poison as it cancels the batch, before
+    /// it reaches `Shutdown`. The commands queued ahead of it must still put
+    /// nothing on the platform.
+    #[tokio::test]
+    async fn a_closed_bridge_dispatches_nothing_once_its_failure_is_handled() {
+        let completions = BridgeTransmitCompletions::new(None);
+        completions.close();
+        completions.poison();
+        completions.clear_poison(completions.failure_declared().await);
+        assert!(!completions.is_poisoned());
+        let (completion, _wait) = oneshot::channel();
+        assert_eq!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap(),
+            None
         );
     }
 
