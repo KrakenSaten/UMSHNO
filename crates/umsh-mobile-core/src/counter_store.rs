@@ -648,6 +648,53 @@ mod tests {
         assert_eq!(store.load_boundary(b"primary".to_vec()).unwrap(), 128);
     }
 
+    /// Where a boundary is kept and the bytes it is kept as. A phone reads
+    /// what an earlier build wrote, so neither may change under a round
+    /// trip that would still pass.
+    #[test]
+    fn a_boundary_file_is_named_and_laid_out_as_before() {
+        let (directory, store) = store();
+        store.commit_boundary(b"primary".to_vec(), 0x80).unwrap();
+        let kept = fs::read(directory.path().join("counters/7072696d617279.ctr")).unwrap();
+        assert_eq!(
+            kept,
+            [
+                b'U', b'M', b'C', b'T', 0x01, 0x00, 0x00, 0x00, // magic, version
+                0x00, 0x00, 0x00, 0x80, // boundary
+                0x68, 0x75, 0xF2, 0x69, // checksum
+            ]
+        );
+
+        // A file an earlier build wrote loads.
+        let mut earlier = kept.clone();
+        earlier[8..12].copy_from_slice(&0x0100u32.to_be_bytes());
+        let checksum = checksum(&earlier[..12]).to_be_bytes();
+        earlier[12..].copy_from_slice(&checksum);
+        fs::write(directory.path().join("counters/6f74686572.ctr"), earlier).unwrap();
+        assert_eq!(store.load_boundary(b"other".to_vec()).unwrap(), 0x0100);
+    }
+
+    /// Where a node's forward-secrecy records are kept: the bytes given,
+    /// in a file named for the node.
+    #[tokio::test]
+    async fn forward_secrecy_records_are_kept_where_they_were() {
+        let (directory, store) = store();
+        let node = umsh_core::PublicKey([0x11; 32]);
+        store
+            .keep_forward_secrecy_records(&node, &[1, 2, 3])
+            .await
+            .unwrap();
+        let path = directory
+            .path()
+            .join("counters")
+            .join(format!("{}.pfs", "11".repeat(32)));
+        assert_eq!(fs::read(&path).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            store.load_forward_secrecy_records(&node).await.unwrap(),
+            [1, 2, 3]
+        );
+    }
+
     #[test]
     fn failures_before_rename_preserve_previous_boundary() {
         for stage in [CommitStage::Written, CommitStage::FileSynced] {

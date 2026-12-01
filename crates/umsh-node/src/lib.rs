@@ -2550,6 +2550,26 @@ mod tests {
         assert_eq!(PfsSessionRecord::decode(&encoded[..10]), None);
     }
 
+    /// The bytes a record is kept as. A phone reads what an earlier build
+    /// kept, so the layout must not change under a round trip that would
+    /// still pass.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_record_layout_is_fixed() {
+        let record = retired_record(0x0A0B_0C0D, Some(0x0102_0304));
+        let mut expected = vec![0x01];
+        expected.extend_from_slice(&[0x55; 32]);
+        expected.extend_from_slice(&[0x66; 32]);
+        expected.extend_from_slice(&[0x77; 32]);
+        expected.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x0A, 0x0B, 0x0C, 0x0D]);
+        assert_eq!(record.encode()[..], expected[..]);
+        assert_eq!(PfsSessionRecord::decode(&expected), Some(record));
+
+        // An unknown expiry is kept as zero.
+        let open = retired_record(60, None);
+        assert_eq!(open.encode()[97..], [0, 0, 0, 0, 0, 0, 0, 60]);
+    }
+
     #[cfg(feature = "software-crypto")]
     #[test]
     fn pfs_record_is_never_held_past_its_lifetime() {
