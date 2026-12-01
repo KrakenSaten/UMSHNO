@@ -29,6 +29,7 @@ impl Worker {
         self.set_owner(Some(address.clone()));
         #[cfg(test)]
         if let Some(gate) = &self.hooks.start_gate {
+            self.hooks.start_gate_reached.notify_one();
             let _ = gate.acquire().await;
         }
 

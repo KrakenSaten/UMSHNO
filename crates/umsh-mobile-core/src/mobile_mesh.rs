@@ -1449,6 +1449,17 @@ impl BridgeTransmitCompletions {
         self.poisoned.store(false, Ordering::SeqCst);
     }
 
+    /// The platform's radio result for frame `id`: whether it found the
+    /// frame still waiting. A rejected frame fails the whole outbound batch,
+    /// so a failure poisons before it releases the wait, keeping the MAC
+    /// drain from dispatching the frames queued behind it.
+    fn report(&self, id: u64, transmitted: bool) -> bool {
+        if !transmitted && !self.poison_if_pending(id) {
+            return false;
+        }
+        self.complete(id, transmitted)
+    }
+
     fn complete(&self, id: u64, transmitted: bool) -> bool {
         self.pending
             .lock()
@@ -2820,16 +2831,13 @@ impl MobileMeshSession {
         frame_id: u64,
         transmitted: bool,
     ) -> Result<(), MobileMeshError> {
-        if !transmitted {
-            // A rejected frame fails the whole outbound batch. Poison before
-            // releasing this frame's wait so the MAC drain cannot dispatch
-            // the frames queued behind it (see fail_outbound_transmissions).
-            if self.commands.is_closed() || !self.transmit_completions.poison_if_pending(frame_id) {
-                return Err(MobileMeshError::SessionUnavailable);
-            }
+        // A failure needs the worker to cancel the batch it poisons (see
+        // fail_outbound_transmissions).
+        if !transmitted && self.commands.is_closed() {
+            return Err(MobileMeshError::SessionUnavailable);
         }
         self.transmit_completions
-            .complete(frame_id, transmitted)
+            .report(frame_id, transmitted)
             .then_some(())
             .ok_or(MobileMeshError::SessionUnavailable)
     }
@@ -8447,15 +8455,63 @@ mod tests {
         }
 
         // The platform's own watchdog now reports the long-gone frame as
-        // failed. It belongs to no frame in flight, so it fails nothing.
+        // failed: it finds no ticket. That it fails nothing in flight is
+        // `a_late_failure_report_fails_nothing_in_flight`; here, the frame
+        // in flight can reach its own virtual-time deadline, which poisons
+        // the bridge too, at any moment this real-time thread looks.
         assert!(session.complete_outbound_frame(stuck, false).is_err());
-        assert!(
-            !session
-                .transmit_completions
-                .poisoned
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "a late failure report failed the frame now in flight"
-        );
+    }
+
+    /// A transmit whose wait timed out is retired; the platform's report for
+    /// it, arriving later, must not fail the batch now in flight.
+    #[test]
+    fn a_late_failure_report_fails_nothing_in_flight() {
+        let completions = BridgeTransmitCompletions::new(None);
+        let (stuck_completion, _stuck_wait) = oneshot::channel();
+        let stuck = completions
+            .allocate(completions.generation(), stuck_completion)
+            .unwrap()
+            .unwrap();
+        // What `BridgeRadio::transmit` does when the wait times out, and
+        // then the worker once it has cancelled the batch.
+        completions.poison();
+        assert!(completions.complete(stuck, false));
+        completions.clear_poison();
+
+        let (completion, mut in_flight_wait) = oneshot::channel();
+        let in_flight = completions
+            .allocate(completions.generation(), completion)
+            .unwrap()
+            .unwrap();
+        let generation = completions.generation();
+
+        assert!(!completions.report(stuck, false), "it finds no ticket");
+        assert!(!completions.poisoned.load(Ordering::SeqCst));
+        assert_eq!(completions.generation(), generation);
+        assert!(in_flight_wait.try_recv().is_err(), "still in flight");
+
+        // The frame in flight is still the platform's to report.
+        assert!(completions.report(in_flight, true));
+        assert_eq!(in_flight_wait.try_recv(), Ok(true));
+    }
+
+    /// A failure reported for a frame still waiting poisons the bridge
+    /// before it releases that wait.
+    #[test]
+    fn a_failure_report_poisons_before_it_releases_the_wait() {
+        let completions = BridgeTransmitCompletions::new(None);
+        let (completion, mut wait) = oneshot::channel();
+        let id = completions
+            .allocate(completions.generation(), completion)
+            .unwrap()
+            .unwrap();
+        let generation = completions.generation();
+
+        assert!(completions.report(id, false));
+        assert!(completions.poisoned.load(Ordering::SeqCst));
+        assert_eq!(completions.generation(), generation + 1);
+        assert_eq!(wait.try_recv(), Ok(false));
+        assert!(!completions.report(id, false), "reported once");
     }
 
     /// The virtual-time seam: with the worker runtime's clock paused, the
