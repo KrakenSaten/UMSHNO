@@ -9411,6 +9411,9 @@ mod tests {
                 },
             )
             .unwrap();
+        // Before the frame: until a capture is installed, nothing is
+        // logged, and the worker may judge it at once.
+        crate::logging::capture::install();
         bob.receive(MobileMeshRxRecord {
             data: forged.as_bytes().to_vec(),
             rssi_dbm: Some(-70),
@@ -9422,7 +9425,6 @@ mod tests {
         })
         .unwrap();
 
-        crate::logging::capture::install();
         let mut refusal = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while refusal.is_none() {
@@ -10230,9 +10232,11 @@ mod tests {
             was_acknowledged: false,
             age_seconds: 0,
         };
+        // Before the frame: until a capture is installed, nothing is
+        // logged, and the worker may judge it at once.
+        crate::logging::capture::install();
         bob.receive(rx(forged.as_bytes().to_vec())).unwrap();
 
-        crate::logging::capture::install();
         let mut refusal = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while refusal.is_none() {
