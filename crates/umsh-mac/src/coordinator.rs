@@ -1904,12 +1904,18 @@ impl<
         // with nothing kept beside it per peer: this future sits in every
         // task that services the MAC, and a list of `PEERS` there is paid
         // for once per task.
+        //
+        // Strangers are visited too, for the writes demoted peers still owe
+        // ([`RxWindows::unregister`]).
         let mut failure = None;
-        let mut retained = false;
+        // Whether this pass has retained every held window: not yet tried,
+        // done, or failed, which leaves the rest of the pass's new
+        // baselines due rather than written unretained.
+        let mut retained: Option<bool> = None;
         let mut index = 0;
-        while let Some(entry) = self.rx_windows.registered_at(index) {
+        while let Some((entry, due)) = self.rx_windows.persistence_at(index) {
             index += 1;
-            if !entry.needs_persist() {
+            if !due {
                 continue;
             }
             let (key, restored) = (*entry.key(), entry.is_restored());
@@ -1933,12 +1939,19 @@ impl<
             // restart would then take a replay of its frames as first
             // contact. Retaining every held window first leaves the store
             // only baselines of peers already let go to drop.
-            if entry.persisted_rx_counter() == 0 && !retained {
-                retained = true;
-                if let Err(error) = self.retain_rx_counters().await {
-                    MacCounters::bump(&mut self.counters.rx_counter_persist_failures);
-                    failure.get_or_insert(error);
-                    continue;
+            if entry.persisted_rx_counter() == 0 {
+                match retained {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        let result = self.retain_rx_counters().await;
+                        retained = Some(result.is_ok());
+                        if let Err(error) = result {
+                            MacCounters::bump(&mut self.counters.rx_counter_persist_failures);
+                            failure.get_or_insert(error);
+                            continue;
+                        }
+                    }
                 }
             }
             match self
@@ -1960,7 +1973,7 @@ impl<
 
         let written = self
             .rx_windows
-            .registered()
+            .all()
             .filter(|entry| entry.is_stored())
             .count();
         if written != 0 {
@@ -1970,7 +1983,7 @@ impl<
                 }
                 return Err(error);
             }
-            for entry in self.rx_windows.registered_mut() {
+            for entry in self.rx_windows.all_mut() {
                 entry.settle_stored();
             }
         }

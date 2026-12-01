@@ -122,6 +122,8 @@ impl MobileCounterStore {
         let files = Arc::new(CounterFiles {
             root,
             #[cfg(test)]
+            on_replace_refused: std::sync::Mutex::new(None),
+            #[cfg(test)]
             held_keep: std::sync::Mutex::new(None),
         });
         let (jobs, queue) = mpsc::channel();
@@ -262,6 +264,9 @@ impl MobileCounterStore {
 /// The records themselves, touched only by the commit thread.
 struct CounterFiles {
     root: PathBuf,
+    /// Run once, the next time a replace is refused for a moment.
+    #[cfg(test)]
+    on_replace_refused: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Hold the next keep of forward-secrecy records on the thread: tell
     /// the first sender when it is held, and go on once the second is
     /// told, or dropped.
@@ -419,7 +424,18 @@ impl CounterFiles {
             fail_at(failpoint, CommitStage::FileSynced)?;
             drop(file);
 
-            replace_durably(&temporary, destination).map_err(|_| CounterStoreError::IoFailure)?;
+            replace_patiently(&temporary, destination, || {
+                #[cfg(test)]
+                if let Some(refused) = self
+                    .on_replace_refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    refused();
+                }
+            })
+            .map_err(|_| CounterStoreError::IoFailure)?;
             fail_at(failpoint, CommitStage::Renamed)?;
             sync_directory(&self.root).map_err(|_| CounterStoreError::IoFailure)?;
             Ok(())
@@ -527,6 +543,42 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How many times a replace refused for a moment is tried again.
+const REPLACE_RETRIES: u32 = 8;
+
+/// [`replace_durably`], tried again while another process holds either file
+/// open for a moment. On Windows a file opened without delete sharing
+/// cannot be replaced, and a scanner or indexer opens one just after it is
+/// written. A refusal that outlasts the retries is the error. The wait
+/// falls on the store's own thread.
+fn replace_patiently(from: &Path, to: &Path, mut refused: impl FnMut()) -> std::io::Result<()> {
+    let mut wait = std::time::Duration::from_millis(1);
+    let mut retries = 0;
+    loop {
+        match replace_durably(from, to) {
+            Err(error) if retries < REPLACE_RETRIES && is_momentary_refusal(&error) => {
+                refused();
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(64));
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether `error` is Windows refusing a replace because another process
+/// holds one of the files open.
+fn is_momentary_refusal(error: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
 /// Rename `from` over `to`. On Windows the move is write-through, so it
 /// returns only once the new record is on disk: a plain rename there is
 /// journaled for consistency but may be lost by a power cut, which would
@@ -626,6 +678,31 @@ mod tests {
             MobileCounterStore::new(directory.path().join("counters").display().to_string())
                 .unwrap();
         assert_eq!(reopened.load_boundary(b"primary".to_vec()).unwrap(), 256);
+    }
+
+    /// Windows refuses to replace a file another process has open without
+    /// sharing delete access, as a scanner or indexer does for a moment
+    /// after a file is written. The commit tries again rather than fail.
+    #[cfg(windows)]
+    #[test]
+    fn a_replace_refused_while_another_process_reads_the_record_is_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let (_directory, store) = store();
+        store.commit_boundary(b"primary".to_vec(), 128).unwrap();
+        let scanner = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(store.files.record_path(b"primary").unwrap())
+            .unwrap();
+        *store.files.on_replace_refused.lock().unwrap() = Some(Box::new(move || drop(scanner)));
+
+        store.commit_boundary(b"primary".to_vec(), 256).unwrap();
+        assert!(
+            store.files.on_replace_refused.lock().unwrap().is_none(),
+            "the replace was never refused"
+        );
+        assert_eq!(store.load_boundary(b"primary".to_vec()).unwrap(), 256);
     }
 
     #[test]

@@ -448,14 +448,19 @@ fn gated() -> (Core, Arc<TestHooks>) {
 }
 
 /// Start `seed`'s identity in the background, and wait until it is held
-/// at the gate.
-async fn start_held(core: &Core, seed: u8) -> tokio::task::JoinHandle<Result<(), MobileAppError>> {
+/// at the gate. The lifecycle reads `Starting` before the start has set the
+/// owner and raised the lists, so only the gate itself says it is held.
+async fn start_held(
+    core: &Core,
+    hooks: &TestHooks,
+    seed: u8,
+) -> tokio::task::JoinHandle<Result<(), MobileAppError>> {
     let app = core.core.clone();
     let starting = tokio::spawn(async move { app.start(identity(seed)).await });
-    core.until("starting", |core| {
-        core.status().unwrap().lifecycle == MobileAppLifecycle::Starting
-    })
-    .await;
+    tokio::time::timeout(Duration::from_secs(10), hooks.start_gate_reached.notified())
+        .await
+        .expect("never: held at the gate");
+    assert_eq!(core.lifecycle(), MobileAppLifecycle::Starting);
     starting
 }
 
@@ -473,7 +478,7 @@ fn pushed_names(hooks: &TestHooks) -> Vec<String> {
 #[tokio::test]
 async fn a_command_made_while_starting_runs_once_the_start_is_done() {
     let (core, hooks) = gated();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
     let owner = identity(3).public_identity().canonical_address;
 
     let app = core.core.clone();
@@ -507,7 +512,7 @@ async fn a_command_made_while_starting_runs_once_the_start_is_done() {
 #[tokio::test]
 async fn lists_read_while_starting_are_raised_again_once_running() {
     let (core, hooks) = gated();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
     // A listener that read everything while the start held, before the
     // built-in channels and the public conversation were written.
     let early = core.core.poll_changes();
@@ -534,7 +539,7 @@ async fn a_command_made_while_a_start_fails_is_not_running() {
         .unwrap();
     // A file where the counter directory goes.
     std::fs::write(core.counter_directory(), b"in the way").unwrap();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
 
     let app = core.core.clone();
     let advertised = tokio::spawn(async move { app.advertise_identity().await });
@@ -647,7 +652,7 @@ fn starts_announced(hooks: &TestHooks) -> usize {
 #[tokio::test]
 async fn an_erase_while_starting_waits_and_then_runs() {
     let (core, hooks) = gated();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
     let app = core.core.clone();
     let erasing = tokio::spawn(async move { app.erase(false).await });
     still_waiting(&[&erasing]).await;
@@ -674,7 +679,7 @@ async fn an_erase_while_a_start_fails_runs_from_failed() {
     let (core, hooks) = gated();
     // A file where the counter directory goes.
     std::fs::write(core.counter_directory(), b"in the way").unwrap();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
     let app = core.core.clone();
     let erasing = tokio::spawn(async move { app.erase(false).await });
     still_waiting(&[&erasing]).await;
@@ -699,7 +704,7 @@ async fn an_erase_while_a_start_fails_runs_from_failed() {
 #[tokio::test]
 async fn an_erase_queued_behind_a_stop_finds_the_core_stopped() {
     let (core, hooks) = gated();
-    let starting = start_held(&core, 3).await;
+    let starting = start_held(&core, &hooks, 3).await;
     let app = core.core.clone();
     let stopping = tokio::spawn(async move { app.stop().await });
     still_waiting(&[&stopping]).await;
