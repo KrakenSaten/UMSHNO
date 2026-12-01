@@ -8701,8 +8701,7 @@ mod tests {
                 tokio::task::yield_now().await;
             };
             // What complete_outbound_frame does with a rejection.
-            assert!(completions.poison_if_pending(id));
-            assert!(completions.complete(id, false));
+            assert!(completions.report(id, false));
         };
         let (sent, ()) = tokio::join!(radio.transmit(&[1, 2, 3], TxOptions::default()), platform);
         assert!(
