@@ -57,6 +57,10 @@ pub struct MobileCounterStore {
     jobs: mpsc::Sender<Job>,
     #[cfg(test)]
     files: Arc<CounterFiles>,
+    /// Stall the next keep of forward-secrecy records before it is queued,
+    /// until the sender is told or dropped.
+    #[cfg(test)]
+    stalled_keep: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 /// One operation for the commit thread, and where its result goes.
@@ -119,6 +123,8 @@ impl MobileCounterStore {
             root,
             #[cfg(test)]
             on_replace_refused: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            held_keep: std::sync::Mutex::new(None),
         });
         let (jobs, queue) = mpsc::channel();
         let worker = files.clone();
@@ -132,6 +138,8 @@ impl MobileCounterStore {
             jobs,
             #[cfg(test)]
             files,
+            #[cfg(test)]
+            stalled_keep: std::sync::Mutex::new(None),
         }))
     }
 
@@ -156,29 +164,41 @@ impl MobileCounterStore {
     /// The records `node` keeps of its sessions with forward secrecy, as
     /// [`umsh_node::PfsSessionRecord::encode_all`] wrote them: empty when
     /// it keeps none.
-    pub(crate) fn load_forward_secrecy_records(
+    pub(crate) async fn load_forward_secrecy_records(
         &self,
         node: &umsh_core::PublicKey,
     ) -> Result<Vec<u8>, CounterStoreError> {
         let node = *node;
-        self.block(|reply| Job::LoadRecords { node, reply })?
+        self.queue(|reply| Job::LoadRecords { node, reply }).await?
     }
 
     /// Keep `records` as everything `node` holds of its sessions with
     /// forward secrecy, as durably as a counter boundary, in turn with the
     /// boundaries.
-    pub(crate) fn keep_forward_secrecy_records(
+    pub(crate) async fn keep_forward_secrecy_records(
         &self,
         node: &umsh_core::PublicKey,
         records: &[u8],
     ) -> Result<(), CounterStoreError> {
         let node = *node;
         let records = records.to_vec();
-        self.block(|reply| Job::KeepRecords {
+        #[cfg(test)]
+        {
+            let stalled = self
+                .stalled_keep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(stalled) = stalled {
+                let _ = stalled.await;
+            }
+        }
+        self.queue(|reply| Job::KeepRecords {
             node,
             records,
             reply,
-        })?
+        })
+        .await?
     }
 
     /// Land everything asked for so far, then end the thread. Afterward
@@ -189,6 +209,34 @@ impl MobileCounterStore {
         // commit has landed. A failed flush still ends the thread.
         let _ = self.queue(|reply| Job::Flush { reply }).await;
         let _ = self.queue(|reply| Job::Stop { reply }).await;
+    }
+
+    /// Hold the next keep of forward-secrecy records on the store's thread.
+    /// Returns where it is told when the keep is held, and what releases
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn hold_next_keep(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (held, is_held) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self
+            .files
+            .held_keep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, released));
+        (is_held, release)
+    }
+
+    /// Stall the next keep of forward-secrecy records before it reaches the
+    /// store's thread, which goes on serving everything else. The keep
+    /// goes on once the returned sender is told, or dropped.
+    #[cfg(test)]
+    pub(crate) fn stall_next_keep(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, stalled) = tokio::sync::oneshot::channel();
+        *self
+            .stalled_keep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stalled);
+        release
     }
 
     /// Queue a job and wait on this thread for its result.
@@ -219,6 +267,11 @@ struct CounterFiles {
     /// Run once, the next time a replace is refused for a moment.
     #[cfg(test)]
     on_replace_refused: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Hold the next keep of forward-secrecy records on the thread: tell
+    /// the first sender when it is held, and go on once the second is
+    /// told, or dropped.
+    #[cfg(test)]
+    held_keep: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl CounterFiles {
@@ -239,7 +292,19 @@ impl CounterFiles {
                     node,
                     records,
                     reply,
-                } => reply.send(self.keep_forward_secrecy_records(&node, &records)),
+                } => {
+                    #[cfg(test)]
+                    if let Some((held, release)) = self
+                        .held_keep
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = held.send(());
+                        let _ = release.recv();
+                    }
+                    reply.send(self.keep_forward_secrecy_records(&node, &records));
+                }
                 Job::Stop { reply } => {
                     reply.send(());
                     return;

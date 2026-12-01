@@ -4375,6 +4375,7 @@ async fn run_worker(
     // hints the radio passes up, so no such frame goes unrecognized.
     let kept_records = records_store
         .load_forward_secrecy_records(&local_key)
+        .await
         .unwrap_or_default();
     node.restore_pfs_session_records(
         &PfsSessionRecord::decode_all(&kept_records),
@@ -4633,24 +4634,39 @@ async fn run_worker(
         }
     };
 
-    // Kept whenever they change; a write that fails is tried again on the
-    // next pass.
+    // Kept whenever they change, by a loop of their own: a write waits on
+    // the counter store's thread, behind its fsyncs and the commits queued
+    // ahead, and neither the pump nor the commands wait with it. One that
+    // fails is tried again after the next pump cycle.
     let keep_pfs_records = || async {
-        if !pfs_records_changed.replace(false) {
-            return;
-        }
         let records = node.pfs_session_records(Some(unix_seconds())).await;
-        if records_store
+        records_store
             .keep_forward_secrecy_records(&local_key, &PfsSessionRecord::encode_all(&records))
-            .is_err()
-        {
-            pfs_records_changed.set(true);
+            .await
+            .is_ok()
+    };
+    let keep_wanted = Notify::new();
+    let pfs_keeper = async {
+        loop {
+            keep_wanted.notified().await;
+            if !pfs_records_changed.replace(false) {
+                continue;
+            }
+            if !keep_pfs_records().await {
+                pfs_records_changed.set(true);
+            }
         }
     };
     report_local_hints().await;
 
+    let want_pfs_records_kept = || {
+        if pfs_records_changed.get() {
+            keep_wanted.notify_one();
+        }
+    };
+
     let pump_loop = host.run_with(async || {
-        keep_pfs_records().await;
+        want_pfs_records_kept();
         report_local_hints().await;
         if !inbound_text.borrow().is_empty() {
             inbound_ready.notify_one();
@@ -5594,6 +5610,16 @@ async fn run_worker(
                                     "the frame counters were not all written at shutdown"
                                 );
                             }
+                            // The keeper ends with this loop, and a change
+                            // it has not queued yet ends with it: the next
+                            // start would neither recognize a session's
+                            // traffic nor end it. Jobs run in order, so the
+                            // records as they stand land last.
+                            if !keep_pfs_records().await {
+                                log::warn!(
+                                    "the forward-secrecy records were not kept at shutdown"
+                                );
+                            }
                             return;
                         }
                     }
@@ -5653,7 +5679,7 @@ async fn run_worker(
                     }
                 }
                 _ = service_tick.tick() => {
-                    keep_pfs_records().await;
+                    want_pfs_records_kept();
                     report_local_hints().await;
                     refresh_secrecy(
                         &node,
@@ -5720,9 +5746,11 @@ async fn run_worker(
     };
 
     // Either loop ending (pump error, shutdown command) ends the session.
+    // The keeper never ends; a keep it leaves queued still lands, in turn.
     tokio::select! {
         _ = pump_loop => {}
         _ = command_loop => {}
+        () = pfs_keeper => {}
     }
 }
 
@@ -8436,6 +8464,146 @@ mod tests {
         );
     }
 
+    /// Keeping the forward-secrecy records waits on the counter store's
+    /// thread, behind its fsyncs and every commit queued ahead. The worker
+    /// carries on meanwhile with whatever does not need the store.
+    #[tokio::test]
+    async fn keeping_forward_secrecy_records_holds_up_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("slow").display().to_string()).unwrap();
+        let (held, release) = store.hold_next_keep();
+        let session = MobileMeshSession::new_with_virtual_time(identity(71), store)
+            .await
+            .unwrap();
+        // The first pump cycle keeps what the session started with.
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the records were never kept");
+
+        let peer = address(&identity(72));
+        let exported = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.host_peer_key_entries(vec![peer]),
+        )
+        .await
+        .expect("a keep held up the worker");
+        assert_eq!(exported.unwrap().len(), 1);
+        drop(release);
+    }
+
+    /// A stop keeps the forward-secrecy records as they stand, whatever
+    /// keep was still to come: a session the phone answered just before
+    /// is recognized, and ended, after the next start.
+    #[tokio::test]
+    async fn a_shutdown_keeps_the_forward_secrecy_records_as_they_stand() {
+        use umsh_core::{MicSize, PacketBuilder, PacketHeader, PayloadType};
+        use umsh_crypto::{
+            CryptoEngine, PairwiseKeys,
+            software::{SoftwareAes, SoftwareSha256},
+        };
+        use umsh_node::{MacCommand, mac_command};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("stop").display().to_string()).unwrap();
+        // The keep after the first pump cycle never reaches the store, so
+        // no later keep runs either.
+        let stalled = store.stall_next_keep();
+        let alice_identity = identity(85);
+        let alice = MobileMeshSession::start(alice_identity.clone(), store.clone())
+            .await
+            .unwrap();
+        let alice_key = decode_peer(&address(&alice_identity)).unwrap();
+        let carol_key = *SoftwareIdentity::from_secret_bytes(&[86; 32]).public_key();
+        let carol_ephemeral = *SoftwareIdentity::from_secret_bytes(&[87; 32]).public_key();
+        let entry = alice
+            .host_peer_key_entries(vec![encode_peer_address(&carol_key)])
+            .await
+            .unwrap()
+            .remove(0);
+        let pairwise = PairwiseKeys {
+            k_enc: entry.k_enc.try_into().unwrap(),
+            k_mic: entry.k_mic.try_into().unwrap(),
+        };
+        let engine = CryptoEngine::new(SoftwareAes, SoftwareSha256);
+        alice
+            .register_peers(vec![stationary(encode_peer_address(&carol_key))])
+            .await
+            .unwrap();
+
+        let mut body = [0u8; 80];
+        let length = mac_command::encode(
+            &MacCommand::PfsSessionRequest {
+                ephemeral_key: carol_ephemeral,
+                duration_minutes: 60,
+            },
+            &mut body,
+        )
+        .unwrap();
+        let mut payload = vec![PayloadType::MacCommand as u8];
+        payload.extend_from_slice(&body[..length]);
+        let mut buf = [0u8; 256];
+        let mut frame = PacketBuilder::new(&mut buf)
+            .unicast(alice_key.hint())
+            .source_full(&carol_key)
+            .frame_counter(1)
+            .encrypted()
+            .mic_size(MicSize::Mic16)
+            .payload(&payload)
+            .build()
+            .unwrap();
+        engine.seal_packet(&mut frame, &pairwise).unwrap();
+        alice
+            .receive(MobileMeshRxRecord {
+                data: frame.as_bytes().to_vec(),
+                rssi_dbm: Some(-70),
+                lqi: None,
+                snr_cb: Some(60),
+                was_buffered: false,
+                was_acknowledged: false,
+                age_seconds: 0,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        'answered: loop {
+            for outbound in alice.poll_update().outbound_frames {
+                alice.complete_outbound_frame(outbound.id, true).unwrap();
+                let mut data = outbound.data;
+                let Ok(header) = PacketHeader::parse(&data) else {
+                    continue;
+                };
+                let Ok(range) = engine.open_packet(&mut data, &header, &pairwise, None) else {
+                    continue;
+                };
+                let body = &data[range];
+                if body.first() == Some(&(PayloadType::MacCommand as u8))
+                    && matches!(
+                        mac_command::parse(&body[1..]),
+                        Ok(MacCommand::PfsSessionResponse { .. })
+                    )
+                {
+                    break 'answered;
+                }
+            }
+            assert!(Instant::now() < deadline, "the session was not answered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        alice.shutdown().await;
+        let kept = PfsSessionRecord::decode_all(
+            &store
+                .load_forward_secrecy_records(&alice_key)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(kept.len(), 1, "the stop lost the answered session");
+        assert_eq!(kept[0].peer, carol_key);
+        assert_eq!(kept[0].peer_ephemeral, carol_ephemeral);
+        drop(stalled);
+        store.shutdown().await;
+    }
+
     /// A frame the platform never reports on fails at the completion
     /// timeout instead of holding the MAC: the operation that sent it ends,
     /// its ticket is retired, and the next send reaches the platform.
@@ -10135,6 +10303,7 @@ mod tests {
         let store = MobileCounterStore::new(root.clone()).unwrap();
         store
             .keep_forward_secrecy_records(&alice_key, &PfsSessionRecord::encode_all(&[record]))
+            .await
             .unwrap();
 
         let alice = MobileMeshSession::start(alice_identity.clone(), store.clone())
@@ -10212,8 +10381,13 @@ mod tests {
         }
         // Until Carol acknowledges, the record stays.
         assert_eq!(
-            PfsSessionRecord::decode_all(&store.load_forward_secrecy_records(&alice_key).unwrap())
-                .len(),
+            PfsSessionRecord::decode_all(
+                &store
+                    .load_forward_secrecy_records(&alice_key)
+                    .await
+                    .unwrap()
+            )
+            .len(),
             1
         );
     }
