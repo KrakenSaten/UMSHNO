@@ -57,6 +57,10 @@ pub struct MobileCounterStore {
     jobs: mpsc::Sender<Job>,
     #[cfg(test)]
     files: Arc<CounterFiles>,
+    /// Stall the next keep of forward-secrecy records before it is queued,
+    /// until the sender is told or dropped.
+    #[cfg(test)]
+    stalled_keep: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 /// One operation for the commit thread, and where its result goes.
@@ -132,6 +136,8 @@ impl MobileCounterStore {
             jobs,
             #[cfg(test)]
             files,
+            #[cfg(test)]
+            stalled_keep: std::sync::Mutex::new(None),
         }))
     }
 
@@ -174,6 +180,17 @@ impl MobileCounterStore {
     ) -> Result<(), CounterStoreError> {
         let node = *node;
         let records = records.to_vec();
+        #[cfg(test)]
+        {
+            let stalled = self
+                .stalled_keep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(stalled) = stalled {
+                let _ = stalled.await;
+            }
+        }
         self.queue(|reply| Job::KeepRecords {
             node,
             records,
@@ -205,6 +222,19 @@ impl MobileCounterStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, released));
         (is_held, release)
+    }
+
+    /// Stall the next keep of forward-secrecy records before it reaches the
+    /// store's thread, which goes on serving everything else. The keep
+    /// goes on once the returned sender is told, or dropped.
+    #[cfg(test)]
+    pub(crate) fn stall_next_keep(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, stalled) = tokio::sync::oneshot::channel();
+        *self
+            .stalled_keep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stalled);
+        release
     }
 
     /// Queue a job and wait on this thread for its result.
