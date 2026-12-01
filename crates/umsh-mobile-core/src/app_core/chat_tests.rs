@@ -373,7 +373,11 @@ async fn a_send_whose_caller_stopped_waiting_still_lands() {
 
 #[tokio::test]
 async fn a_send_whose_counters_were_not_saved_counts_as_sent() {
-    let (core, owner, peer) = running().await;
+    // The radio airs what it is given: a frame it refused would be
+    // undelivered whatever the counters did.
+    let (options, hooks) = hooked();
+    hooks.air_without_driver.store(true, Ordering::Relaxed);
+    let (core, owner, peer) = running_with(options).await;
     attached(&core).await;
     faults(&core)
         .await

@@ -128,8 +128,15 @@ impl Worker {
         let update = session.take_update();
         // With no radio there is nowhere for a frame to go: fail it now,
         // or the session's pump would wait out its completion timeout.
+        #[cfg(test)]
+        let aired = self
+            .hooks
+            .air_without_driver
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let aired = false;
         for frame in update.outbound_frames {
-            let _ = session.complete_outbound_frame(frame.id, false);
+            let _ = session.complete_outbound_frame(frame.id, aired);
         }
         if let Some(changes) = update.chat_changes {
             self.chat_changed(changes);
