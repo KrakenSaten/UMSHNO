@@ -191,6 +191,38 @@ message, and each is to be offered upstream.
 C3 changes only how a device keeps its receive baselines (`umsh_hal::CounterStore::retain`);
 no peer can observe it.
 
+### M2.5: Core stability and engineering quality (merged in #10–#19)
+
+- **Objective:** find and fix races, deadlocks, cancellation and shutdown faults, persistence
+  bugs, and panics in the existing implementation, with no new features and no protocol
+  change.
+- **Delivered:** one pull request per defect, each with a regression test that fails
+  without its fix:
+  1. Frame counters: a failed retain leaves the pass's new baselines due (#10); a released
+     peer's unwritten receive frames are still written (#15); an unreadable newest counter
+     journal record falls back to the one before it instead of resetting the counters (#14).
+  2. Mobile core shutdown and persistence: a session's stop writes its frame counters (#13)
+     and its forward-secrecy records as they stand (#17); keeping those records no longer
+     blocks the worker (#17); a counter commit retries a replace Windows refuses for a moment
+     (#18).
+  3. Mobile core concurrency: a failure declared while another is handled keeps the bridge
+     poisoned (#12); a chat archive answer waits for room in a full command queue instead of
+     being lost (#16); a frame the platform rejects is never counted as sent (#19).
+  4. Test harness races behind intermittent CI failures, each synchronized on the event its
+     assertion means rather than given a longer timeout (#11).
+- **Acceptance:** met. CI green on `main` after the last merge.
+- **Compatibility:** no wire, storage layout, or identifier change. A message whose frames
+  never went on the air is now stored as undelivered rather than sent or failed.
+- **Dependencies:** M2.
+
+#### M2.5 follow-ups
+
+1. **Counter store load contract.** `CounterStore` cannot report a record it could not read,
+   so a caller cannot tell "unreadable" from "never written".
+2. **Flash wear.** Counter flushes have no minimum interval.
+3. **Stop latency.** A session stop is suspected to take longer than it should; not yet
+   measured.
+
 ### M3: Hardware verification loop
 
 - **Objective:** know that each supported board works, and keep knowing it.
@@ -275,7 +307,7 @@ These are not scheduled. Each needs a written design and, where it touches the w
   `firmware/nrf52-tracker/src/main.rs` along existing seams, coordinated with upstream so the
   merge cost stays bounded.
 
-## Recommended next milestone (after M2)
+## Recommended next milestone (after M2.5)
 
 **M3: Hardware verification loop**, starting with the bench rig and the ThinkNode M6
 checklist. C1 and C2 change what firmware does on the air, and the open S4 residual can only
