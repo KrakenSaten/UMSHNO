@@ -3346,19 +3346,24 @@ impl MobileMeshSession {
     }
 
     /// Answer a repair request with what the store holds.
-    fn apply_chat_archive_result(
+    ///
+    /// Waits for room in the command queue rather than give up: the engine
+    /// holds the lookup until it is answered, and coalesces later requests
+    /// for the same material into it.
+    async fn apply_chat_archive_result(
         &self,
         request_id: u32,
         kind: MobileChatArchiveResultKind,
         payload: Vec<u8>,
     ) -> Result<(), MobileMeshError> {
         self.commands
-            .try_send(WorkerCommand::ChatArchiveResult {
+            .send(WorkerCommand::ChatArchiveResult {
                 request_id,
                 kind,
                 payload,
             })
-            .map_err(command_refused)
+            .await
+            .map_err(|_| MobileMeshError::SessionUnavailable)
     }
 
     async fn compose_chat(
@@ -8604,6 +8609,67 @@ mod tests {
         store.shutdown().await;
     }
 
+    /// An archive answer waits for room in a full command queue instead of
+    /// being lost. Lost, the engine's lookup would stay pending, and every
+    /// later request for the same material would be coalesced into it and
+    /// go unanswered.
+    #[tokio::test]
+    async fn an_archive_answer_waits_out_a_full_command_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("busy").display().to_string()).unwrap();
+        let session = MobileMeshSession::new_with_virtual_time(identity(69), store)
+            .await
+            .unwrap();
+        session.ping(address(&identity(70)), None).unwrap();
+
+        // Held in flight, the frame holds the MAC, and a received frame
+        // waiting for it holds the command loop: received frames now fill
+        // the queue until one is dropped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let held = loop {
+            if let Some(frame) = session.poll_update().outbound_frames.first() {
+                break frame.id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the ping never reached the platform"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        let full = || session.dropped.counts[Dropped::INBOUND].load(Ordering::Relaxed) > 0;
+        while !full() {
+            session
+                .receive(MobileMeshRxRecord {
+                    data: vec![0; 24],
+                    rssi_dbm: None,
+                    lqi: None,
+                    snr_cb: None,
+                    was_buffered: false,
+                    was_acknowledged: false,
+                    age_seconds: 0,
+                })
+                .unwrap();
+            assert!(Instant::now() < deadline, "the command queue never filled");
+        }
+
+        let answering = session.clone();
+        let answer = tokio::spawn(async move {
+            answering
+                .apply_chat_archive_result(7, MobileChatArchiveResultKind::Unknown, Vec::new())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!answer.is_finished(), "the answer did not wait for room");
+
+        session.complete_outbound_frame(held, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer never found room")
+            .unwrap()
+            .expect("the answer was refused");
+    }
+
     /// A frame the platform never reports on fails at the completion
     /// timeout instead of holding the MAC: the operation that sent it ends,
     /// its ticket is retired, and the next send reaches the platform.
@@ -10656,6 +10722,7 @@ mod tests {
                             MobileChatArchiveResultKind::Found,
                             payload.clone(),
                         )
+                        .await
                         .unwrap(),
                     None => alice
                         .apply_chat_archive_result(
@@ -10663,6 +10730,7 @@ mod tests {
                             MobileChatArchiveResultKind::Unknown,
                             Vec::new(),
                         )
+                        .await
                         .unwrap(),
                 }
             }
