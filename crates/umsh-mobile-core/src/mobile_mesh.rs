@@ -1355,6 +1355,9 @@ enum MobileChatWorkerEvent {
 enum BridgeRadioError {
     Closed,
     FrameTooLarge,
+    /// The frame never aired: the platform rejected it or never reported
+    /// on it, or it was held back while a rejection was handled.
+    Rejected,
 }
 
 struct BridgeTransmitCompletions {
@@ -1543,8 +1546,8 @@ impl Radio for BridgeRadio {
             .map_err(TxError::Io)?
         else {
             // A link-wide failure raced this send before it reached the
-            // platform. Its queued cancellation owns the ticket outcome.
-            return Ok(());
+            // platform: held back, it never aired.
+            return Err(TxError::Io(BridgeRadioError::Rejected));
         };
         match self.outbound.send(MobileMeshOutboundFrameRecord {
             id,
@@ -1558,7 +1561,7 @@ impl Radio for BridgeRadio {
             Err(std_mpsc::TrySendError::Full(_)) => {
                 self.completions.poison();
                 let _ = self.completions.complete(id, false);
-                return Ok(());
+                return Err(TxError::Io(BridgeRadioError::Rejected));
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
                 let _ = self.completions.complete(id, false);
@@ -1579,12 +1582,12 @@ impl Radio for BridgeRadio {
         };
         match completion {
             Ok(Ok(true)) => Ok(()),
-            // The public completion API poisons the bridge and queues
-            // FailOutboundTransmissions before releasing this wait. Return
-            // success here solely to keep an ordinary rejected frame from
-            // terminating the long-lived MAC driver; the queued command
-            // cancels its ACK ticket immediately.
-            Ok(Ok(false)) => Ok(()),
+            // The public completion API poisons the bridge before releasing
+            // this wait. The MAC drops a frame that fails this way and
+            // carries on, and it must not count it aired: a multicast it
+            // counted aired is finished, and stays sent whatever the worker
+            // later fails.
+            Ok(Ok(false)) => Err(TxError::Io(BridgeRadioError::Rejected)),
             Ok(Err(_)) => Err(TxError::Io(BridgeRadioError::Closed)),
             // No report: treat it exactly as a rejected frame, the way
             // complete_outbound_frame does—poison, which suppresses the
@@ -1594,7 +1597,7 @@ impl Radio for BridgeRadio {
             Err(_elapsed) => {
                 self.completions.poison();
                 let _ = self.completions.complete(id, false);
-                Ok(())
+                Err(TxError::Io(BridgeRadioError::Rejected))
             }
         }
     }
@@ -8670,6 +8673,51 @@ mod tests {
             .expect("the answer was refused");
     }
 
+    /// A frame the platform rejects, and one held back while the rejection
+    /// is handled, reach the MAC as failed transmits. Reported as sent, the
+    /// MAC would count them aired, and a multicast is finished once aired:
+    /// the message would be stored as sent if its send settled before the
+    /// worker failed the batch.
+    #[tokio::test]
+    async fn a_frame_the_platform_rejects_is_never_reported_as_sent() {
+        let wake = Arc::new(WakeSignal::new());
+        let dropped = Arc::new(Dropped::new());
+        let (outbound, frames) = notifying_channel(4, &wake, &dropped, Dropped::OUTBOUND);
+        let (_inbound, inbound) = mpsc::channel(1);
+        let completions = Arc::new(BridgeTransmitCompletions::new(None));
+        let mut radio = BridgeRadio {
+            inbound,
+            outbound,
+            completions: completions.clone(),
+            frame_ms: Arc::new(AtomicU32::new(0)),
+        };
+
+        let platform = async {
+            let id = loop {
+                let frame = frames.lock().unwrap().try_recv();
+                if let Ok(frame) = frame {
+                    break frame.id;
+                }
+                tokio::task::yield_now().await;
+            };
+            // What complete_outbound_frame does with a rejection.
+            assert!(completions.report(id, false));
+        };
+        let (sent, ()) = tokio::join!(radio.transmit(&[1, 2, 3], TxOptions::default()), platform);
+        assert!(
+            matches!(sent, Err(TxError::Io(_))),
+            "a rejected frame was sent"
+        );
+
+        // Until the worker handles the rejection, the next frame is held back.
+        let held = radio.transmit(&[4, 5, 6], TxOptions::default()).await;
+        assert!(
+            matches!(held, Err(TxError::Io(_))),
+            "a held-back frame was sent"
+        );
+        assert!(frames.lock().unwrap().try_recv().is_err());
+    }
+
     /// A frame the platform never reports on fails at the completion
     /// timeout instead of holding the MAC: the operation that sent it ends,
     /// its ticket is retired, and the next send reaches the platform.
@@ -9442,7 +9490,8 @@ mod tests {
         // The queued fragments behind the blocked one must not surface as
         // new platform transmissions, and every fragment must fail promptly
         // (the failure report must not wait out MAC listen/ack windows).
-        let mut saw_failed = false;
+        // None of the batch went on the air, so it is reported undelivered.
+        let mut saw_undelivered = false;
         let quiet_deadline = fail_at + Duration::from_millis(1_000);
         while Instant::now() < quiet_deadline {
             let update = alice.poll_update();
@@ -9451,13 +9500,16 @@ mod tests {
                 update.outbound_frames.is_empty(),
                 "fragments queued behind a failed batch were still dispatched"
             );
-            saw_failed |= chat
+            saw_undelivered |= chat
                 .deliveries
                 .iter()
-                .any(|delivery| delivery.state == MobileChatDeliveryState::Failed);
+                .any(|delivery| delivery.state == MobileChatDeliveryState::Undelivered);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_failed, "batch failure never reported to the transcript");
+        assert!(
+            saw_undelivered,
+            "batch failure never reported to the transcript"
+        );
 
         // Recovery: once the cancellation is processed, new sends flow again.
         let retry = alice

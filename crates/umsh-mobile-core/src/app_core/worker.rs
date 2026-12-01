@@ -138,6 +138,9 @@ pub(crate) struct TestHooks {
     /// When set before the core is made, the `EMERGENCY` certification
     /// lapses only when something checks it, never on its timer.
     pub(crate) emergency_timer_off: std::sync::atomic::AtomicBool,
+    /// When set, a frame handed over with no radio driver attached counts
+    /// as aired, as a radio's would, instead of failing.
+    pub(crate) air_without_driver: std::sync::atomic::AtomicBool,
 }
 
 /// A command counted as running until it drops.
