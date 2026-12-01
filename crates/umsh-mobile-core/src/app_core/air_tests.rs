@@ -80,6 +80,12 @@ impl Staged {
                     .is_some_and(|radio| radio.phase == MobileRadioPhase::Attached)
             })
             .await;
+        // The channels reach the radio after it attaches, and until they do
+        // it drops what is said on them.
+        if !locked {
+            // Public, EMERGENCY, and the two staged channels.
+            until_filters(&staged, 4, "the staged radio's channels").await;
+        }
         staged.knows_the_phone().await;
         staged
     }
