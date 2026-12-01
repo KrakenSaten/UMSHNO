@@ -2405,6 +2405,48 @@ fn a_new_peers_first_baseline_survives_a_power_loss() {
     assert!(receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, 4).is_some());
 }
 
+/// A peer let go keeps its stored baseline for when it is added again, so
+/// the frames accepted since the last write are written at the next pass,
+/// its window a stranger's by then. Left unwritten, a restart and the peer's
+/// return would take a replay of them as new.
+#[test]
+fn a_released_peers_unwritten_frames_survive_its_return() {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let remote = DummyIdentity::new([0xAB; 32]);
+    let keys = rx_test_peer(&mut mac, local_id, &remote);
+    establish_rx_baseline(&mut mac, local_id, &remote, &keys);
+    for counter in 2..=4 {
+        assert!(receive_rx_test_unicast(&mut mac, local_id, &remote, &keys, counter).is_some());
+    }
+
+    assert!(mac.remove_peer(remote.public_key()));
+    assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 1);
+    assert!(
+        !mac.rx_windows()
+            .get(remote.public_key())
+            .unwrap()
+            .owes_write()
+    );
+    let stored = mac.counter_store().loaded.borrow().clone();
+
+    // Power lost, and the peer added again.
+    let mut rebooted = make_mac();
+    let local_id = rebooted
+        .add_identity(DummyIdentity::new([0x10; 32]))
+        .unwrap();
+    *rebooted.counter_store().loaded.borrow_mut() = stored;
+    let keys = rx_test_peer(&mut rebooted, local_id, &remote);
+    block_on(rebooted.load_all_persisted_rx_counters()).unwrap();
+    for counter in 2..=4 {
+        assert!(
+            receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, counter).is_none(),
+            "a replay of counter {counter} was accepted"
+        );
+    }
+    assert!(receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, 5).is_some());
+}
+
 /// A store with room for a bounded number of baselines, as the device's
 /// counter map is, makes room for a new one by dropping the least recently
 /// used. Newcomers that each send a frame and are then let go must not push
@@ -2457,6 +2499,32 @@ fn newcomers_do_not_push_a_held_peers_baseline_out_of_a_bounded_store() {
         );
     }
     assert!(receive_rx_test_unicast(&mut rebooted, local_id, &quiet, &keys, 4).is_some());
+}
+
+/// A pass whose retain fails stores no baseline the store does not hold
+/// yet: storing one unretained lets a bounded store drop a held peer's
+/// baseline to make room. They stay due, and the next pass writes them.
+#[test]
+fn a_failed_retain_stores_no_new_baseline_in_that_pass() {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let first = DummyIdentity::new([0xAB; 32]);
+    let second = DummyIdentity::new([0xAC; 32]);
+    let first_keys = rx_test_peer(&mut mac, local_id, &first);
+    let second_keys = rx_test_peer(&mut mac, local_id, &second);
+    assert!(receive_rx_test_unicast(&mut mac, local_id, &first, &first_keys, 1).is_some());
+    assert!(receive_rx_test_unicast(&mut mac, local_id, &second, &second_keys, 1).is_some());
+
+    mac.counter_store().failing_retains.set(1);
+    assert!(block_on(mac.service_rx_counter_persistence()).is_err());
+    assert_eq!(
+        *mac.counter_store().stored.borrow(),
+        [],
+        "a new baseline was stored without the held ones retained"
+    );
+    assert_eq!(mac.counters().rx_counter_persist_failures, 1);
+
+    assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 2);
 }
 
 /// A boundary restored from storage is a baseline: nothing behind it is
@@ -16493,6 +16561,8 @@ struct DummyCounterStore {
     failing_loads: Cell<u32>,
     /// How many of the next stores fail.
     failing_stores: Cell<u32>,
+    /// How many of the next retains fail.
+    failing_retains: Cell<u32>,
     /// When set, the store holds at most this many RX boundaries and makes
     /// room as the device's counter map does: by dropping the least
     /// recently loaded, stored, or retained one, without a word.
@@ -16553,6 +16623,9 @@ impl CounterStore for DummyCounterStore {
         Ok(())
     }
     async fn retain(&self, context: &[u8]) -> Result<(), Self::Error> {
+        if Self::take_failure(&self.failing_retains) {
+            return Err(());
+        }
         self.touch(context);
         Ok(())
     }

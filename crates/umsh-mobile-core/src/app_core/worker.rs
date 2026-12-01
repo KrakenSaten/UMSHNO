@@ -125,6 +125,9 @@ pub(crate) struct TestHooks {
     /// When set, `start` takes a permit once it is starting, before it
     /// opens anything.
     pub(crate) start_gate: Option<tokio::sync::Semaphore>,
+    /// Raised by `start` as it reaches `start_gate`, once the lifecycle,
+    /// the session state, and the owner are all set.
+    pub(crate) start_gate_reached: tokio::sync::Notify,
     /// Each name pushed to a session for its group messages, oldest first.
     pub(crate) pushed_names: std::sync::Mutex<Vec<String>>,
     /// When set, a sent message's draft is not cleared, as when the store

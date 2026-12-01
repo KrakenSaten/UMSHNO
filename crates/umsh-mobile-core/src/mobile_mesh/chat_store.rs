@@ -301,7 +301,7 @@ impl Storer {
         loop {
             if retry_at.is_none() {
                 let session = self.session.upgrade()?;
-                if !self.store_waiting(&session) {
+                if !self.store_waiting(&session).await {
                     retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
                 }
             }
@@ -318,7 +318,7 @@ impl Storer {
                                 if let Some(held) = self.held.as_mut() {
                                     held.attempts = held.attempts.max(ATTEMPT_LIMIT - 1);
                                 }
-                                if self.store_waiting(&session) {
+                                if self.store_waiting(&session).await {
                                     break;
                                 }
                             }
@@ -329,7 +329,7 @@ impl Storer {
                         let session = self.session.upgrade()?;
                         // A batch waiting out its retry delay holds every
                         // one behind it, and keeps its delay.
-                        if retry_at.is_none() && !self.store_waiting(&session) {
+                        if retry_at.is_none() && !self.store_waiting(&session).await {
                             retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
                         }
                         let _ = done.send(());
@@ -353,7 +353,7 @@ impl Storer {
     /// Store everything the worker has reported, batch by batch. Returns
     /// `false` when a batch could not be stored and is to be tried again
     /// later.
-    fn store_waiting(&mut self, session: &MobileMeshSession) -> bool {
+    async fn store_waiting(&mut self, session: &MobileMeshSession) -> bool {
         loop {
             if self.held.is_none() {
                 let events = session
@@ -390,7 +390,7 @@ impl Storer {
                 Ok(applied) => {
                     self.held = None;
                     for (request_id, payload) in applied.archive_answers {
-                        answer_lookup(session, request_id, payload);
+                        answer_lookup(session, request_id, payload).await;
                     }
                     session.publish_chat_changes(applied.changes);
                 }
@@ -411,7 +411,7 @@ impl Storer {
                     };
                     // The lookups it carried still want an answer.
                     for lookup in &held.effects.archive_lookups {
-                        answer_lookup(session, lookup.request_id, None);
+                        answer_lookup(session, lookup.request_id, None).await;
                     }
                     log::error!(
                         "gave up storing a chat batch after {} attempts ({error}): \
@@ -570,14 +570,16 @@ pub(super) fn effects(events: Vec<MobileChatWorkerEvent>) -> ChatBatchEffects {
     effects
 }
 
-/// Answer a repair request with what the store holds. Best effort: the
-/// answer travels over the radio, which can be gone.
-fn answer_lookup(session: &MobileMeshSession, request_id: u32, payload: Option<Vec<u8>>) {
+/// Answer a repair request with what the store holds. Only a session that
+/// has ended refuses it.
+async fn answer_lookup(session: &MobileMeshSession, request_id: u32, payload: Option<Vec<u8>>) {
     let (kind, payload) = match payload {
         Some(payload) => (MobileChatArchiveResultKind::Found, payload),
         None => (MobileChatArchiveResultKind::Unknown, Vec::new()),
     };
-    let _ = session.apply_chat_archive_result(request_id, kind, payload);
+    let _ = session
+        .apply_chat_archive_result(request_id, kind, payload)
+        .await;
 }
 
 /// A client token for a compose: never zero.
