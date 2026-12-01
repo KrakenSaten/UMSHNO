@@ -2405,6 +2405,48 @@ fn a_new_peers_first_baseline_survives_a_power_loss() {
     assert!(receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, 4).is_some());
 }
 
+/// A peer let go keeps its stored baseline for when it is added again, so
+/// the frames accepted since the last write are written at the next pass,
+/// its window a stranger's by then. Left unwritten, a restart and the peer's
+/// return would take a replay of them as new.
+#[test]
+fn a_released_peers_unwritten_frames_survive_its_return() {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let remote = DummyIdentity::new([0xAB; 32]);
+    let keys = rx_test_peer(&mut mac, local_id, &remote);
+    establish_rx_baseline(&mut mac, local_id, &remote, &keys);
+    for counter in 2..=4 {
+        assert!(receive_rx_test_unicast(&mut mac, local_id, &remote, &keys, counter).is_some());
+    }
+
+    assert!(mac.remove_peer(remote.public_key()));
+    assert_eq!(block_on(mac.service_rx_counter_persistence()).unwrap(), 1);
+    assert!(
+        !mac.rx_windows()
+            .get(remote.public_key())
+            .unwrap()
+            .owes_write()
+    );
+    let stored = mac.counter_store().loaded.borrow().clone();
+
+    // Power lost, and the peer added again.
+    let mut rebooted = make_mac();
+    let local_id = rebooted
+        .add_identity(DummyIdentity::new([0x10; 32]))
+        .unwrap();
+    *rebooted.counter_store().loaded.borrow_mut() = stored;
+    let keys = rx_test_peer(&mut rebooted, local_id, &remote);
+    block_on(rebooted.load_all_persisted_rx_counters()).unwrap();
+    for counter in 2..=4 {
+        assert!(
+            receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, counter).is_none(),
+            "a replay of counter {counter} was accepted"
+        );
+    }
+    assert!(receive_rx_test_unicast(&mut rebooted, local_id, &remote, &keys, 5).is_some());
+}
+
 /// A store with room for a bounded number of baselines, as the device's
 /// counter map is, makes room for a new one by dropping the least recently
 /// used. Newcomers that each send a frame and are then let go must not push
