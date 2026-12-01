@@ -136,8 +136,8 @@ pub struct ProtoStore<M: RawMutex + 'static, F: JournalFlash + 'static> {
     generation: u32,
     slot: Option<u32>,
     /// Oldest generation already handed to the boot restore. Only the
-    /// snapshot-journal handle uses it, and only while the boot path is
-    /// walking back past a rejected payload.
+    /// snapshot and counter journal handles use it, and only while the
+    /// boot path is walking back past a rejected payload.
     walked_back_to: Option<u32>,
 }
 

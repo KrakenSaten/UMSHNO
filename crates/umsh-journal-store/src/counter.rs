@@ -204,9 +204,11 @@ impl CounterMap {
     }
 
     /// Parse a persisted payload. Anything malformed—truncated
-    /// entries, oversized keys, more entries than capacity—yields
-    /// `None`, and the mount treats the journal as empty (counters
-    /// reseed, which is the safe direction for TX boundaries).
+    /// entries, oversized keys, an unknown kind—yields `None`.
+    ///
+    /// A record of more entries than this build holds, written by one
+    /// that holds more peers, keeps what filling the map here would have
+    /// kept: every TX boundary and the most recently used RX boundaries.
     pub fn decode(payload: &[u8]) -> Option<Self> {
         match payload.split_first() {
             Some((&FORMAT, entries)) => Self::decode_entries(entries),
@@ -217,10 +219,20 @@ impl CounterMap {
     fn decode_entries(entries: &[u8]) -> Option<Self> {
         let mut map = Self::new();
         let (records, remainder) = entries.as_chunks::<ENTRY_LEN>();
+        if records
+            .iter()
+            .any(|record| record[0] != KIND_TX && record[0] != KIND_RX)
+        {
+            return None;
+        }
+        // Least recently used first, so the RX boundaries to leave out are
+        // the first ones.
+        let mut excess = records.len().saturating_sub(MAX_ENTRIES);
         for record in records {
             let kind = record[0];
-            if kind != KIND_TX && kind != KIND_RX {
-                return None;
+            if kind == KIND_RX && excess > 0 {
+                excess -= 1;
+                continue;
             }
             let entry = Entry {
                 tag: Tag {
@@ -411,6 +423,43 @@ mod tests {
         let mut restored = CounterMap::decode(&buf[..len]).unwrap();
         assert_eq!(restored.set(&rx_context(0xF1), 10), Ok(true));
         assert_eq!(restored.get(&rx_context(4)), None);
+    }
+
+    /// A record from a build that holds more peers than this one keeps what
+    /// filling the map here would have kept: the TX boundary and the most
+    /// recently used RX boundaries.
+    #[test]
+    fn a_record_with_more_entries_than_this_build_holds_keeps_the_newest() {
+        const EXTRA: usize = 5;
+        let tx_key = [0xEE; 32];
+        let mut record = [0u8; 1 + (MAX_ENTRIES + EXTRA) * ENTRY_LEN];
+        record[0] = FORMAT;
+        let mut at = 1;
+        let mut put = |kind: u8, key: u8, value: u32| {
+            record[at] = kind;
+            record[at + 1..at + 1 + TAG_LEN].fill(key);
+            record[at + 1 + TAG_LEN..at + ENTRY_LEN].copy_from_slice(&value.to_le_bytes());
+            at += ENTRY_LEN;
+        };
+        // Least recently used first: three peers, the TX boundary, then
+        // the rest of the peers.
+        let last_peer = (MAX_ENTRIES + EXTRA - 1) as u8;
+        for peer in 1..=last_peer {
+            if peer == 4 {
+                put(KIND_TX, 0xEE, 128);
+            }
+            put(KIND_RX, peer, u32::from(peer));
+        }
+
+        let map = CounterMap::decode(&record).expect("a record of more entries decodes");
+        assert_eq!(map.len(), MAX_ENTRIES);
+        assert_eq!(map.get(&tx_key), Some(128));
+        for peer in 1..=EXTRA as u8 {
+            assert_eq!(map.get(&rx_context(peer)), None);
+        }
+        for peer in EXTRA as u8 + 1..=last_peer {
+            assert_eq!(map.get(&rx_context(peer)), Some(u32::from(peer)));
+        }
     }
 
     #[test]
