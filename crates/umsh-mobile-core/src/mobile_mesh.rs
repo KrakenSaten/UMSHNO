@@ -4338,6 +4338,7 @@ async fn run_worker(
     // hints the radio passes up, so no such frame goes unrecognized.
     let kept_records = records_store
         .load_forward_secrecy_records(&local_key)
+        .await
         .unwrap_or_default();
     node.restore_pfs_session_records(
         &PfsSessionRecord::decode_all(&kept_records),
@@ -4596,24 +4597,37 @@ async fn run_worker(
         }
     };
 
-    // Kept whenever they change; a write that fails is tried again on the
-    // next pass.
-    let keep_pfs_records = || async {
-        if !pfs_records_changed.replace(false) {
-            return;
-        }
-        let records = node.pfs_session_records(Some(unix_seconds())).await;
-        if records_store
-            .keep_forward_secrecy_records(&local_key, &PfsSessionRecord::encode_all(&records))
-            .is_err()
-        {
-            pfs_records_changed.set(true);
+    // Kept whenever they change, by a loop of their own: a write waits on
+    // the counter store's thread, behind its fsyncs and the commits queued
+    // ahead, and neither the pump nor the commands wait with it. One that
+    // fails is tried again after the next pump cycle.
+    let keep_wanted = Notify::new();
+    let pfs_keeper = async {
+        loop {
+            keep_wanted.notified().await;
+            if !pfs_records_changed.replace(false) {
+                continue;
+            }
+            let records = node.pfs_session_records(Some(unix_seconds())).await;
+            if records_store
+                .keep_forward_secrecy_records(&local_key, &PfsSessionRecord::encode_all(&records))
+                .await
+                .is_err()
+            {
+                pfs_records_changed.set(true);
+            }
         }
     };
     report_local_hints().await;
 
+    let want_pfs_records_kept = || {
+        if pfs_records_changed.get() {
+            keep_wanted.notify_one();
+        }
+    };
+
     let pump_loop = host.run_with(async || {
-        keep_pfs_records().await;
+        want_pfs_records_kept();
         report_local_hints().await;
         if !inbound_text.borrow().is_empty() {
             inbound_ready.notify_one();
@@ -5603,7 +5617,7 @@ async fn run_worker(
                     }
                 }
                 _ = service_tick.tick() => {
-                    keep_pfs_records().await;
+                    want_pfs_records_kept();
                     report_local_hints().await;
                     refresh_secrecy(
                         &node,
@@ -5670,9 +5684,11 @@ async fn run_worker(
     };
 
     // Either loop ending (pump error, shutdown command) ends the session.
+    // The keeper never ends; a keep it leaves queued still lands, in turn.
     tokio::select! {
         _ = pump_loop => {}
         _ = command_loop => {}
+        () = pfs_keeper => {}
     }
 }
 
@@ -8386,6 +8402,33 @@ mod tests {
         );
     }
 
+    /// Keeping the forward-secrecy records waits on the counter store's
+    /// thread, behind its fsyncs and every commit queued ahead. The worker
+    /// carries on meanwhile with whatever does not need the store.
+    #[tokio::test]
+    async fn keeping_forward_secrecy_records_holds_up_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("slow").display().to_string()).unwrap();
+        let (held, release) = store.hold_next_keep();
+        let session = MobileMeshSession::new_with_virtual_time(identity(71), store)
+            .await
+            .unwrap();
+        // The first pump cycle keeps what the session started with.
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the records were never kept");
+
+        let peer = address(&identity(72));
+        let exported = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.host_peer_key_entries(vec![peer]),
+        )
+        .await
+        .expect("a keep held up the worker");
+        assert_eq!(exported.unwrap().len(), 1);
+        drop(release);
+    }
+
     /// A frame the platform never reports on fails at the completion
     /// timeout instead of holding the MAC: the operation that sent it ends,
     /// its ticket is retired, and the next send reaches the platform.
@@ -9980,6 +10023,7 @@ mod tests {
         let store = MobileCounterStore::new(root.clone()).unwrap();
         store
             .keep_forward_secrecy_records(&alice_key, &PfsSessionRecord::encode_all(&[record]))
+            .await
             .unwrap();
 
         let alice = MobileMeshSession::start(alice_identity.clone(), store.clone())
@@ -10057,8 +10101,13 @@ mod tests {
         }
         // Until Carol acknowledges, the record stays.
         assert_eq!(
-            PfsSessionRecord::decode_all(&store.load_forward_secrecy_records(&alice_key).unwrap())
-                .len(),
+            PfsSessionRecord::decode_all(
+                &store
+                    .load_forward_secrecy_records(&alice_key)
+                    .await
+                    .unwrap()
+            )
+            .len(),
             1
         );
     }
