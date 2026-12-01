@@ -5582,7 +5582,20 @@ async fn run_worker(
                             report_local_hints().await;
                             let _ = response.send(taken);
                         }
-                        Some(WorkerCommand::Shutdown) | None => return,
+                        Some(WorkerCommand::Shutdown) | None => {
+                            // A deliberate stop: write every frame-counter
+                            // boundary the cadence left in RAM, or the next
+                            // start takes a replay of what peers sent since
+                            // as new. The bridge is closed, so the pump
+                            // lets go of the MAC; the counter store outlives
+                            // this worker.
+                            if handle.flush_frame_counters().await.is_err() {
+                                log::warn!(
+                                    "the frame counters were not all written at shutdown"
+                                );
+                            }
+                            return;
+                        }
                     }
                 }
                 _ = meet_ready.notified() => {
@@ -10749,6 +10762,121 @@ mod tests {
                 "{address} should not resolve to a conversation"
             );
         }
+    }
+
+    /// Carry frames both ways between `alice` and `bob` until `bob`'s
+    /// transcript holds `body`.
+    async fn deliver_until_received(
+        alice: &MobileMeshSession,
+        bob: &MobileMeshSession,
+        body: &str,
+    ) {
+        let rx = |data: Vec<u8>| MobileMeshRxRecord {
+            data,
+            rssi_dbm: Some(-55),
+            lqi: None,
+            snr_cb: Some(75),
+            was_buffered: false,
+            was_acknowledged: false,
+            age_seconds: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for frame in alice.poll_update().outbound_frames {
+                alice.complete_outbound_frame(frame.id, true).unwrap();
+                bob.receive(rx(frame.data)).unwrap();
+            }
+            let bob_update = bob.poll_update();
+            let bob_chat = chat_effects(bob);
+            for frame in bob_update.outbound_frames {
+                bob.complete_outbound_frame(frame.id, true).unwrap();
+                alice.receive(rx(frame.data)).unwrap();
+            }
+            if bob_chat
+                .mutations
+                .iter()
+                .any(|mutation| mutation.body.as_deref() == Some(body))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never received: {body}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A deliberate stop writes every receive baseline the cadence left in
+    /// RAM: after it, a replay of what the peer sent since the last write
+    /// is not taken as new.
+    #[tokio::test]
+    async fn a_shutdown_writes_the_receive_baselines_the_cadence_held_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let bob_directory = directory.path().join("bob").display().to_string();
+        let alice_identity = identity(67);
+        let bob_identity = identity(68);
+        let alice = MobileMeshSession::start(
+            alice_identity.clone(),
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let bob_store = MobileCounterStore::new(bob_directory.clone()).unwrap();
+        let bob = MobileMeshSession::start(bob_identity.clone(), bob_store.clone())
+            .await
+            .unwrap();
+        let bob_address = address(&bob_identity);
+        alice
+            .register_peers(vec![stationary(bob_address.clone())])
+            .await
+            .unwrap();
+        bob.register_peers(vec![stationary(address(&alice_identity))])
+            .await
+            .unwrap();
+        let alice_baseline = [
+            b"mac.rx:".as_slice(),
+            &decode_peer(&address(&alice_identity)).unwrap().0,
+        ]
+        .concat();
+
+        let say = |body: &'static str| {
+            let alice = &alice;
+            let bob_address = bob_address.clone();
+            async move {
+                let batch = alice
+                    .compose_text(bob_address, 1, body.to_owned())
+                    .await
+                    .unwrap();
+                alice.commit_chat_batch(batch.batch_id).await.unwrap();
+            }
+        };
+        // First contact is written at once.
+        say("first").await;
+        deliver_until_received(&alice, &bob, "first").await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            let stored = bob_store.load_boundary(alice_baseline.clone()).unwrap();
+            if stored != 0 {
+                break stored;
+            }
+            assert!(Instant::now() < deadline, "first contact was never written");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        // Fewer frames than the cadence writes after.
+        say("second").await;
+        deliver_until_received(&alice, &bob, "second").await;
+        assert_eq!(
+            bob_store.load_boundary(alice_baseline.clone()).unwrap(),
+            first
+        );
+
+        bob.shutdown().await;
+        bob_store.shutdown().await;
+        let reopened = MobileCounterStore::new(bob_directory).unwrap();
+        assert!(
+            reopened.load_boundary(alice_baseline).unwrap() > first,
+            "the stop left the baseline where first contact wrote it"
+        );
+        reopened.shutdown().await;
+        alice.shutdown().await;
     }
 
     /// Direct chat keeps working, and now reports the radio metadata of the
