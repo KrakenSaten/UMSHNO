@@ -141,6 +141,11 @@ jobs:
       - name: cargo test (umsh-ulcp-runtime device-link)
         run: cargo test --locked -p umsh-ulcp-runtime --features gnss,device-node,device-link
 
+      # The BLE host stack the firmware links, as the firmware builds it:
+      # no other run turns `ble-host` on.
+      - name: cargo test (umsh-ulcp-runtime ble-host)
+        run: cargo test --locked -p umsh-ulcp-runtime --features ble-host --test ble_att_requests
+
       # The board features. The workspace build has the device session
       # serve all of them (the simulated device does), so the session is
       # also tested without them; and the communicator reads the trackball
