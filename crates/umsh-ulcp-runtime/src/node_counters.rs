@@ -14,7 +14,7 @@ use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::mutex::Mutex;
 
 use crate::counter_map::{CounterMap, ENCODED_MAX};
-use crate::journal::{JournalFlash, ProtoStore, SharedFlash};
+use crate::journal::{BootPayload, JournalFlash, ProtoStore, SharedFlash};
 use crate::log::debug_log;
 
 /// RAM image + journal handle behind [`NodeCounterStore`].
@@ -64,15 +64,48 @@ pub async fn mount<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFla
     flash: &'static SharedFlash<MF, F>,
     page0: u32,
 ) {
-    let (journal, payload) = ProtoStore::mount(flash, page0).await;
-    let map = payload
-        .as_deref()
-        .and_then(CounterMap::decode)
-        .unwrap_or_default();
+    let (mut journal, payload) = ProtoStore::mount(flash, page0).await;
+    let map = match payload {
+        Some(payload) => newest_readable(&mut journal, payload).await,
+        None => CounterMap::new(),
+    };
     debug_log(format_args!("counter journal: {} entries", map.len()));
     let mut counters = counters.lock().await;
     counters.map = map;
     counters.journal = Some(journal);
+}
+
+/// The map in the newest record this build can read, starting from the
+/// mounted `payload`.
+///
+/// The next flush supersedes whatever the mount found, so a record left
+/// unread here is lost for good. An older record holds boundaries that
+/// are behind but real; an empty map holds none, and every peer's
+/// replays would pass as first contact. The walk is bounded by the
+/// journal's few slots, and a clear ends it.
+async fn newest_readable<MF: RawMutex + 'static, F: JournalFlash + 'static>(
+    journal: &mut ProtoStore<MF, F>,
+    mut payload: BootPayload,
+) -> CounterMap {
+    loop {
+        // An empty payload is a record that could not be read back: a
+        // map's encoding always has its format octet.
+        if !payload.is_empty()
+            && let Some(map) = CounterMap::decode(&payload)
+        {
+            return map;
+        }
+        debug_log(format_args!(
+            "counter journal: record of {} octets REJECTED, walking back",
+            payload.len()
+        ));
+        let _ = payload.resize(ProtoStore::<MF, F>::MAX_PAYLOAD, 0);
+        let Some(len) = journal.older_snapshot(&mut payload).await else {
+            debug_log(format_args!("counter journal: no older record"));
+            return CounterMap::new();
+        };
+        payload.truncate(len);
+    }
 }
 
 /// Drop a previous identity's persisted TX boundary (its context is the
@@ -169,5 +202,122 @@ impl<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFlash + 'static>
         }
         counters.dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+    use std::{boxed::Box, vec, vec::Vec};
+    use umsh_hal::CounterStore;
+    use umsh_journal_store::record::{PAGE_SIZE, PageEraser, RecordReader, RecordWriter};
+
+    struct Flash {
+        bytes: Vec<u8>,
+        /// A read of this address fails once, after this many succeed.
+        failing_read: Option<(u32, usize)>,
+    }
+    impl RecordReader for Flash {
+        type Error = ();
+        fn read_record(&mut self, address: u32, out: &mut [u8]) -> Result<(), ()> {
+            if let Some((at, reads)) = self.failing_read.as_mut()
+                && *at == address
+            {
+                if *reads == 0 {
+                    self.failing_read = None;
+                    return Err(());
+                }
+                *reads -= 1;
+            }
+            out.copy_from_slice(&self.bytes[address as usize..address as usize + out.len()]);
+            Ok(())
+        }
+    }
+    impl RecordWriter for Flash {
+        type Error = ();
+        async fn write_record(&mut self, address: u32, bytes: &[u8]) -> Result<(), ()> {
+            for (i, byte) in bytes.iter().enumerate() {
+                self.bytes[address as usize + i] &= byte;
+            }
+            Ok(())
+        }
+    }
+    impl PageEraser for Flash {
+        type Error = ();
+        async fn erase_page(&mut self, start: u32, end: u32) -> Result<(), ()> {
+            self.bytes[start as usize..end as usize].fill(255);
+            Ok(())
+        }
+    }
+    fn run<T>(future: impl core::future::Future<Output = T>) -> T {
+        let mut future = core::pin::pin!(future);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(value) => value,
+            _ => panic!("mock flash must not suspend"),
+        }
+    }
+
+    type Shared = SharedFlash<NoopRawMutex, Flash>;
+    type Store = NodeCounterStore<NoopRawMutex, NoopRawMutex, Flash>;
+
+    const IDENTITY: [u8; 32] = [0xAA; 32];
+
+    fn erased() -> &'static Shared {
+        Box::leak(Box::new(Mutex::new(Flash {
+            bytes: vec![255; 2 * PAGE_SIZE as usize],
+            failing_read: None,
+        })))
+    }
+
+    fn mounted(flash: &'static Shared) -> Store {
+        let counters = Box::leak(Box::new(Mutex::new(NodeCounters::new())));
+        run(mount(counters, flash, 0));
+        NodeCounterStore::new(counters)
+    }
+
+    /// A journal whose newest record holds the identity's TX boundary at 256.
+    fn with_a_boundary() -> &'static Shared {
+        let flash = erased();
+        let store = mounted(flash);
+        run(store.store(&IDENTITY, 256)).unwrap();
+        run(store.flush()).unwrap();
+        flash
+    }
+
+    /// Commit `payload` as the journal's newest record.
+    fn persist(flash: &'static Shared, payload: &[u8]) {
+        let (mut journal, _) = run(ProtoStore::mount(flash, 0));
+        run(journal.persist(payload)).unwrap();
+    }
+
+    #[test]
+    fn a_record_this_build_cannot_read_falls_back_to_the_one_before_it() {
+        let flash = with_a_boundary();
+        persist(flash, b"\xFFa record of no format this build reads");
+        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(256));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_back_falls_back_to_the_one_before_it() {
+        let flash = with_a_boundary();
+        persist(flash, &[0]);
+        // The mount's scan finds the newest record; reading it back fails.
+        flash.try_lock().unwrap().failing_read = Some((proto_slot(1), 1));
+        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(256));
+    }
+
+    #[test]
+    fn a_fallback_stops_at_a_clear() {
+        let flash = with_a_boundary();
+        let (mut journal, _) = run(ProtoStore::mount(flash, 0));
+        run(journal.clear()).unwrap();
+        persist(flash, b"\xFFa record of no format this build reads");
+        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(0));
+    }
+
+    fn proto_slot(index: u32) -> u32 {
+        index * umsh_journal_store::proto::SLOT_SIZE as u32
     }
 }

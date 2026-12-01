@@ -1360,13 +1360,18 @@ enum BridgeRadioError {
 struct BridgeTransmitCompletions {
     next_id: AtomicU64,
     failure_generation: AtomicU64,
-    /// A link-wide failure was declared and the worker has not yet handled
-    /// it. While set, no new transmission may reach the platform: the MAC's
-    /// in-progress drain loop would otherwise keep dispatching the frames
-    /// queued behind the one the failure caught mid-flight, because each
-    /// later `transmit` call samples the generation only after the bump.
-    /// The worker clears the flag when it cancels the affected tickets.
-    poisoned: AtomicBool,
+    /// Link-wide failures declared, and those the worker has handled. While
+    /// any declared one is unhandled, the bridge is poisoned and no new
+    /// transmission may reach the platform: the MAC's in-progress drain loop
+    /// would otherwise keep dispatching the frames queued behind the one the
+    /// failure caught mid-flight, because each later `transmit` call samples
+    /// the generation only after the bump. Counts rather than a flag, so the
+    /// worker finishing one failure cannot clear another declared meanwhile.
+    failures_declared: AtomicU64,
+    failures_handled: AtomicU64,
+    /// The session is ending: nothing reaches the platform again, whatever
+    /// the worker handles before it ends.
+    closed: AtomicBool,
     /// A failure waits for the worker to cancel its tickets. A flag and a
     /// wakeup rather than a queued command, so a full command queue can
     /// never lose one and leave the bridge poisoned for good.
@@ -1383,7 +1388,9 @@ impl BridgeTransmitCompletions {
         Self {
             next_id: AtomicU64::new(1),
             failure_generation: AtomicU64::new(0),
-            poisoned: AtomicBool::new(false),
+            failures_declared: AtomicU64::new(0),
+            failures_handled: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             failure_requested: AtomicBool::new(false),
             failure: tokio::sync::Notify::new(),
             pending: Mutex::new(BTreeMap::new()),
@@ -1402,7 +1409,8 @@ impl BridgeTransmitCompletions {
     ) -> Result<Option<u64>, BridgeRadioError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
         let mut pending = self.pending.lock().map_err(|_| BridgeRadioError::Closed)?;
-        if self.poisoned.load(Ordering::SeqCst)
+        if self.is_poisoned()
+            || self.closed.load(Ordering::SeqCst)
             || generation != self.failure_generation.load(Ordering::SeqCst)
         {
             return Ok(None);
@@ -1411,20 +1419,33 @@ impl BridgeTransmitCompletions {
         Ok(Some(id))
     }
 
+    fn is_poisoned(&self) -> bool {
+        self.failures_declared.load(Ordering::SeqCst)
+            != self.failures_handled.load(Ordering::SeqCst)
+    }
+
     /// Declare a link-wide failure: refuse new platform dispatches until the
     /// worker has cancelled what the failure covers.
     fn poison(&self) {
-        self.poisoned.store(true, Ordering::SeqCst);
+        self.failures_declared.fetch_add(1, Ordering::SeqCst);
         self.failure_generation.fetch_add(1, Ordering::SeqCst);
         self.failure_requested.store(true, Ordering::SeqCst);
         self.failure.notify_one();
     }
 
-    /// Wait until a failure has been declared, and take it.
-    async fn failure_declared(&self) {
+    /// Refuse every platform dispatch from now on: the session is ending.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until a failure has been declared, and take it. Answers what
+    /// the worker covers by handling it, for
+    /// [`clear_poison`](Self::clear_poison): every failure declared before
+    /// it looked, since one declared after takes another turn.
+    async fn failure_declared(&self) -> u64 {
         loop {
             if self.failure_requested.swap(false, Ordering::SeqCst) {
-                return;
+                return self.failures_declared.load(Ordering::SeqCst);
             }
             self.failure.notified().await;
         }
@@ -1445,8 +1466,22 @@ impl BridgeTransmitCompletions {
         true
     }
 
-    fn clear_poison(&self) {
-        self.poisoned.store(false, Ordering::SeqCst);
+    /// The worker has cancelled what the failures up to `taken` (from
+    /// [`failure_declared`](Self::failure_declared)) cover. One declared
+    /// since keeps the bridge poisoned until it is handled too.
+    fn clear_poison(&self, taken: u64) {
+        self.failures_handled.fetch_max(taken, Ordering::SeqCst);
+    }
+
+    /// The platform's radio result for frame `id`: whether it found the
+    /// frame still waiting. A rejected frame fails the whole outbound batch,
+    /// so a failure poisons before it releases the wait, keeping the MAC
+    /// drain from dispatching the frames queued behind it.
+    fn report(&self, id: u64, transmitted: bool) -> bool {
+        if !transmitted && !self.poison_if_pending(id) {
+            return false;
+        }
+        self.complete(id, transmitted)
     }
 
     fn complete(&self, id: u64, transmitted: bool) -> bool {
@@ -2820,16 +2855,13 @@ impl MobileMeshSession {
         frame_id: u64,
         transmitted: bool,
     ) -> Result<(), MobileMeshError> {
-        if !transmitted {
-            // A rejected frame fails the whole outbound batch. Poison before
-            // releasing this frame's wait so the MAC drain cannot dispatch
-            // the frames queued behind it (see fail_outbound_transmissions).
-            if self.commands.is_closed() || !self.transmit_completions.poison_if_pending(frame_id) {
-                return Err(MobileMeshError::SessionUnavailable);
-            }
+        // A failure needs the worker to cancel the batch it poisons (see
+        // fail_outbound_transmissions).
+        if !transmitted && self.commands.is_closed() {
+            return Err(MobileMeshError::SessionUnavailable);
         }
         self.transmit_completions
-            .complete(frame_id, transmitted)
+            .report(frame_id, transmitted)
             .then_some(())
             .ok_or(MobileMeshError::SessionUnavailable)
     }
@@ -3062,6 +3094,10 @@ impl MobileMeshSession {
     /// on the app core's worker, never as a blocking join. Every call on
     /// the session fails with `SessionUnavailable` afterward.
     pub(crate) async fn shutdown(&self) {
+        // Closed before the poison, which the worker clears once it has
+        // cancelled the batch in flight: the commands queued ahead of
+        // `Shutdown` must not put new frames on the platform after that.
+        self.transmit_completions.close();
         self.transmit_completions.poison();
         self.transmit_completions.fail_all();
         let _ = self.commands.send(WorkerCommand::Shutdown).await;
@@ -3574,6 +3610,7 @@ impl MobileMeshSession {
 
 impl Drop for MobileMeshSession {
     fn drop(&mut self) {
+        self.transmit_completions.close();
         self.transmit_completions.fail_all();
         // Best effort: a full queue still ends the worker, once it has
         // taken what is queued and finds the channel closed.
@@ -4343,6 +4380,7 @@ async fn run_worker(
     // hints the radio passes up, so no such frame goes unrecognized.
     let kept_records = records_store
         .load_forward_secrecy_records(&local_key)
+        .await
         .unwrap_or_default();
     node.restore_pfs_session_records(
         &PfsSessionRecord::decode_all(&kept_records),
@@ -4601,24 +4639,39 @@ async fn run_worker(
         }
     };
 
-    // Kept whenever they change; a write that fails is tried again on the
-    // next pass.
+    // Kept whenever they change, by a loop of their own: a write waits on
+    // the counter store's thread, behind its fsyncs and the commits queued
+    // ahead, and neither the pump nor the commands wait with it. One that
+    // fails is tried again after the next pump cycle.
     let keep_pfs_records = || async {
-        if !pfs_records_changed.replace(false) {
-            return;
-        }
         let records = node.pfs_session_records(Some(unix_seconds())).await;
-        if records_store
+        records_store
             .keep_forward_secrecy_records(&local_key, &PfsSessionRecord::encode_all(&records))
-            .is_err()
-        {
-            pfs_records_changed.set(true);
+            .await
+            .is_ok()
+    };
+    let keep_wanted = Notify::new();
+    let pfs_keeper = async {
+        loop {
+            keep_wanted.notified().await;
+            if !pfs_records_changed.replace(false) {
+                continue;
+            }
+            if !keep_pfs_records().await {
+                pfs_records_changed.set(true);
+            }
         }
     };
     report_local_hints().await;
 
+    let want_pfs_records_kept = || {
+        if pfs_records_changed.get() {
+            keep_wanted.notify_one();
+        }
+    };
+
     let pump_loop = host.run_with(async || {
-        keep_pfs_records().await;
+        want_pfs_records_kept();
         report_local_hints().await;
         if !inbound_text.borrow().is_empty() {
             inbound_ready.notify_one();
@@ -4632,7 +4685,7 @@ async fn run_worker(
         loop {
             tokio::select! {
                 biased;
-                () = worker_completions.failure_declared() => {
+                taken = worker_completions.failure_declared() => {
                     let now_ms = handle.now_ms().await;
                     for receipt in chat_queue.fail_all(&mut chat.facade, now_ms) {
                         let _ = handle.cancel_pending_ack(identity_id, receipt).await;
@@ -4640,7 +4693,7 @@ async fn run_worker(
                     publish_chat_drain(chat.drain(), &mut chat_queue, &chat_events);
                     // Every frame the failure covered is now cancelled; new
                     // transmissions may reach the platform again.
-                    worker_completions.clear_poison();
+                    worker_completions.clear_poison(taken);
                 }
                 command = commands.recv() => {
                     match command {
@@ -5550,7 +5603,30 @@ async fn run_worker(
                             report_local_hints().await;
                             let _ = response.send(taken);
                         }
-                        Some(WorkerCommand::Shutdown) | None => return,
+                        Some(WorkerCommand::Shutdown) | None => {
+                            // A deliberate stop: write every frame-counter
+                            // boundary the cadence left in RAM, or the next
+                            // start takes a replay of what peers sent since
+                            // as new. The bridge is closed, so the pump
+                            // lets go of the MAC; the counter store outlives
+                            // this worker.
+                            if handle.flush_frame_counters().await.is_err() {
+                                log::warn!(
+                                    "the frame counters were not all written at shutdown"
+                                );
+                            }
+                            // The keeper ends with this loop, and a change
+                            // it has not queued yet ends with it: the next
+                            // start would neither recognize a session's
+                            // traffic nor end it. Jobs run in order, so the
+                            // records as they stand land last.
+                            if !keep_pfs_records().await {
+                                log::warn!(
+                                    "the forward-secrecy records were not kept at shutdown"
+                                );
+                            }
+                            return;
+                        }
                     }
                 }
                 _ = meet_ready.notified() => {
@@ -5608,7 +5684,7 @@ async fn run_worker(
                     }
                 }
                 _ = service_tick.tick() => {
-                    keep_pfs_records().await;
+                    want_pfs_records_kept();
                     report_local_hints().await;
                     refresh_secrecy(
                         &node,
@@ -5675,9 +5751,11 @@ async fn run_worker(
     };
 
     // Either loop ending (pump error, shutdown command) ends the session.
+    // The keeper never ends; a keep it leaves queued still lands, in turn.
     tokio::select! {
         _ = pump_loop => {}
         _ = command_loop => {}
+        () = pfs_keeper => {}
     }
 }
 
@@ -8391,6 +8469,146 @@ mod tests {
         );
     }
 
+    /// Keeping the forward-secrecy records waits on the counter store's
+    /// thread, behind its fsyncs and every commit queued ahead. The worker
+    /// carries on meanwhile with whatever does not need the store.
+    #[tokio::test]
+    async fn keeping_forward_secrecy_records_holds_up_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("slow").display().to_string()).unwrap();
+        let (held, release) = store.hold_next_keep();
+        let session = MobileMeshSession::new_with_virtual_time(identity(71), store)
+            .await
+            .unwrap();
+        // The first pump cycle keeps what the session started with.
+        held.recv_timeout(Duration::from_secs(5))
+            .expect("the records were never kept");
+
+        let peer = address(&identity(72));
+        let exported = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.host_peer_key_entries(vec![peer]),
+        )
+        .await
+        .expect("a keep held up the worker");
+        assert_eq!(exported.unwrap().len(), 1);
+        drop(release);
+    }
+
+    /// A stop keeps the forward-secrecy records as they stand, whatever
+    /// keep was still to come: a session the phone answered just before
+    /// is recognized, and ended, after the next start.
+    #[tokio::test]
+    async fn a_shutdown_keeps_the_forward_secrecy_records_as_they_stand() {
+        use umsh_core::{MicSize, PacketBuilder, PacketHeader, PayloadType};
+        use umsh_crypto::{
+            CryptoEngine, PairwiseKeys,
+            software::{SoftwareAes, SoftwareSha256},
+        };
+        use umsh_node::{MacCommand, mac_command};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("stop").display().to_string()).unwrap();
+        // The keep after the first pump cycle never reaches the store, so
+        // no later keep runs either.
+        let stalled = store.stall_next_keep();
+        let alice_identity = identity(85);
+        let alice = MobileMeshSession::start(alice_identity.clone(), store.clone())
+            .await
+            .unwrap();
+        let alice_key = decode_peer(&address(&alice_identity)).unwrap();
+        let carol_key = *SoftwareIdentity::from_secret_bytes(&[86; 32]).public_key();
+        let carol_ephemeral = *SoftwareIdentity::from_secret_bytes(&[87; 32]).public_key();
+        let entry = alice
+            .host_peer_key_entries(vec![encode_peer_address(&carol_key)])
+            .await
+            .unwrap()
+            .remove(0);
+        let pairwise = PairwiseKeys {
+            k_enc: entry.k_enc.try_into().unwrap(),
+            k_mic: entry.k_mic.try_into().unwrap(),
+        };
+        let engine = CryptoEngine::new(SoftwareAes, SoftwareSha256);
+        alice
+            .register_peers(vec![stationary(encode_peer_address(&carol_key))])
+            .await
+            .unwrap();
+
+        let mut body = [0u8; 80];
+        let length = mac_command::encode(
+            &MacCommand::PfsSessionRequest {
+                ephemeral_key: carol_ephemeral,
+                duration_minutes: 60,
+            },
+            &mut body,
+        )
+        .unwrap();
+        let mut payload = vec![PayloadType::MacCommand as u8];
+        payload.extend_from_slice(&body[..length]);
+        let mut buf = [0u8; 256];
+        let mut frame = PacketBuilder::new(&mut buf)
+            .unicast(alice_key.hint())
+            .source_full(&carol_key)
+            .frame_counter(1)
+            .encrypted()
+            .mic_size(MicSize::Mic16)
+            .payload(&payload)
+            .build()
+            .unwrap();
+        engine.seal_packet(&mut frame, &pairwise).unwrap();
+        alice
+            .receive(MobileMeshRxRecord {
+                data: frame.as_bytes().to_vec(),
+                rssi_dbm: Some(-70),
+                lqi: None,
+                snr_cb: Some(60),
+                was_buffered: false,
+                was_acknowledged: false,
+                age_seconds: 0,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        'answered: loop {
+            for outbound in alice.poll_update().outbound_frames {
+                alice.complete_outbound_frame(outbound.id, true).unwrap();
+                let mut data = outbound.data;
+                let Ok(header) = PacketHeader::parse(&data) else {
+                    continue;
+                };
+                let Ok(range) = engine.open_packet(&mut data, &header, &pairwise, None) else {
+                    continue;
+                };
+                let body = &data[range];
+                if body.first() == Some(&(PayloadType::MacCommand as u8))
+                    && matches!(
+                        mac_command::parse(&body[1..]),
+                        Ok(MacCommand::PfsSessionResponse { .. })
+                    )
+                {
+                    break 'answered;
+                }
+            }
+            assert!(Instant::now() < deadline, "the session was not answered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        alice.shutdown().await;
+        let kept = PfsSessionRecord::decode_all(
+            &store
+                .load_forward_secrecy_records(&alice_key)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(kept.len(), 1, "the stop lost the answered session");
+        assert_eq!(kept[0].peer, carol_key);
+        assert_eq!(kept[0].peer_ephemeral, carol_ephemeral);
+        drop(stalled);
+        store.shutdown().await;
+    }
+
     /// An archive answer waits for room in a full command queue instead of
     /// being lost. Lost, the engine's lookup would stay pending, and every
     /// later request for the same material would be coalesced into it and
@@ -8513,15 +8731,63 @@ mod tests {
         }
 
         // The platform's own watchdog now reports the long-gone frame as
-        // failed. It belongs to no frame in flight, so it fails nothing.
+        // failed: it finds no ticket. That it fails nothing in flight is
+        // `a_late_failure_report_fails_nothing_in_flight`; here, the frame
+        // in flight can reach its own virtual-time deadline, which poisons
+        // the bridge too, at any moment this real-time thread looks.
         assert!(session.complete_outbound_frame(stuck, false).is_err());
-        assert!(
-            !session
-                .transmit_completions
-                .poisoned
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "a late failure report failed the frame now in flight"
-        );
+    }
+
+    /// A transmit whose wait timed out is retired; the platform's report for
+    /// it, arriving later, must not fail the batch now in flight.
+    #[tokio::test]
+    async fn a_late_failure_report_fails_nothing_in_flight() {
+        let completions = BridgeTransmitCompletions::new(None);
+        let (stuck_completion, _stuck_wait) = oneshot::channel();
+        let stuck = completions
+            .allocate(completions.generation(), stuck_completion)
+            .unwrap()
+            .unwrap();
+        // What `BridgeRadio::transmit` does when the wait times out, and
+        // then the worker once it has cancelled the batch.
+        completions.poison();
+        assert!(completions.complete(stuck, false));
+        completions.clear_poison(completions.failure_declared().await);
+
+        let (completion, mut in_flight_wait) = oneshot::channel();
+        let in_flight = completions
+            .allocate(completions.generation(), completion)
+            .unwrap()
+            .unwrap();
+        let generation = completions.generation();
+
+        assert!(!completions.report(stuck, false), "it finds no ticket");
+        assert!(!completions.is_poisoned());
+        assert_eq!(completions.generation(), generation);
+        assert!(in_flight_wait.try_recv().is_err(), "still in flight");
+
+        // The frame in flight is still the platform's to report.
+        assert!(completions.report(in_flight, true));
+        assert_eq!(in_flight_wait.try_recv(), Ok(true));
+    }
+
+    /// A failure reported for a frame still waiting poisons the bridge
+    /// before it releases that wait.
+    #[test]
+    fn a_failure_report_poisons_before_it_releases_the_wait() {
+        let completions = BridgeTransmitCompletions::new(None);
+        let (completion, mut wait) = oneshot::channel();
+        let id = completions
+            .allocate(completions.generation(), completion)
+            .unwrap()
+            .unwrap();
+        let generation = completions.generation();
+
+        assert!(completions.report(id, false));
+        assert!(completions.is_poisoned());
+        assert_eq!(completions.generation(), generation + 1);
+        assert_eq!(wait.try_recv(), Ok(false));
+        assert!(!completions.report(id, false), "reported once");
     }
 
     /// The virtual-time seam: with the worker runtime's clock paused, the
@@ -8659,6 +8925,61 @@ mod tests {
                 .await
                 .is_err(),
             "two declarations before the worker looked are one failure"
+        );
+    }
+
+    /// A failure declared while the worker is still cancelling an earlier
+    /// one keeps the bridge poisoned until the worker has handled it too:
+    /// the first one's handling must not let the frames queued behind the
+    /// second reach the platform.
+    #[tokio::test]
+    async fn a_failure_declared_while_one_is_handled_stays_poisoned() {
+        let completions = BridgeTransmitCompletions::new(None);
+        completions.poison();
+        let first = completions.failure_declared().await;
+        // The link fails again while the worker cancels the first batch.
+        completions.poison();
+        completions.clear_poison(first);
+        let (completion, _wait) = oneshot::channel();
+        assert_eq!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap(),
+            None,
+            "the second failure's batch reached the platform"
+        );
+
+        // Once the worker has handled the second too, frames flow again.
+        let second = tokio::time::timeout(Duration::from_secs(1), completions.failure_declared())
+            .await
+            .expect("the second failure takes a turn of its own");
+        completions.clear_poison(second);
+        let (completion, _wait) = oneshot::channel();
+        assert!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A session shutting down poisons the bridge to release the frame in
+    /// flight; the worker clears that poison as it cancels the batch, before
+    /// it reaches `Shutdown`. The commands queued ahead of it must still put
+    /// nothing on the platform.
+    #[tokio::test]
+    async fn a_closed_bridge_dispatches_nothing_once_its_failure_is_handled() {
+        let completions = BridgeTransmitCompletions::new(None);
+        completions.close();
+        completions.poison();
+        completions.clear_poison(completions.failure_declared().await);
+        assert!(!completions.is_poisoned());
+        let (completion, _wait) = oneshot::channel();
+        assert_eq!(
+            completions
+                .allocate(completions.generation(), completion)
+                .unwrap(),
+            None
         );
     }
 
@@ -9421,6 +9742,9 @@ mod tests {
                 },
             )
             .unwrap();
+        // Before the frame: until a capture is installed, nothing is
+        // logged, and the worker may judge it at once.
+        crate::logging::capture::install();
         bob.receive(MobileMeshRxRecord {
             data: forged.as_bytes().to_vec(),
             rssi_dbm: Some(-70),
@@ -9432,7 +9756,6 @@ mod tests {
         })
         .unwrap();
 
-        crate::logging::capture::install();
         let mut refusal = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while refusal.is_none() {
@@ -10046,6 +10369,7 @@ mod tests {
         let store = MobileCounterStore::new(root.clone()).unwrap();
         store
             .keep_forward_secrecy_records(&alice_key, &PfsSessionRecord::encode_all(&[record]))
+            .await
             .unwrap();
 
         let alice = MobileMeshSession::start(alice_identity.clone(), store.clone())
@@ -10123,8 +10447,13 @@ mod tests {
         }
         // Until Carol acknowledges, the record stays.
         assert_eq!(
-            PfsSessionRecord::decode_all(&store.load_forward_secrecy_records(&alice_key).unwrap())
-                .len(),
+            PfsSessionRecord::decode_all(
+                &store
+                    .load_forward_secrecy_records(&alice_key)
+                    .await
+                    .unwrap()
+            )
+            .len(),
             1
         );
     }
@@ -10240,9 +10569,11 @@ mod tests {
             was_acknowledged: false,
             age_seconds: 0,
         };
+        // Before the frame: until a capture is installed, nothing is
+        // logged, and the worker may judge it at once.
+        crate::logging::capture::install();
         bob.receive(rx(forged.as_bytes().to_vec())).unwrap();
 
-        crate::logging::capture::install();
         let mut refusal = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while refusal.is_none() {
@@ -10673,6 +11004,121 @@ mod tests {
                 "{address} should not resolve to a conversation"
             );
         }
+    }
+
+    /// Carry frames both ways between `alice` and `bob` until `bob`'s
+    /// transcript holds `body`.
+    async fn deliver_until_received(
+        alice: &MobileMeshSession,
+        bob: &MobileMeshSession,
+        body: &str,
+    ) {
+        let rx = |data: Vec<u8>| MobileMeshRxRecord {
+            data,
+            rssi_dbm: Some(-55),
+            lqi: None,
+            snr_cb: Some(75),
+            was_buffered: false,
+            was_acknowledged: false,
+            age_seconds: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for frame in alice.poll_update().outbound_frames {
+                alice.complete_outbound_frame(frame.id, true).unwrap();
+                bob.receive(rx(frame.data)).unwrap();
+            }
+            let bob_update = bob.poll_update();
+            let bob_chat = chat_effects(bob);
+            for frame in bob_update.outbound_frames {
+                bob.complete_outbound_frame(frame.id, true).unwrap();
+                alice.receive(rx(frame.data)).unwrap();
+            }
+            if bob_chat
+                .mutations
+                .iter()
+                .any(|mutation| mutation.body.as_deref() == Some(body))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never received: {body}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A deliberate stop writes every receive baseline the cadence left in
+    /// RAM: after it, a replay of what the peer sent since the last write
+    /// is not taken as new.
+    #[tokio::test]
+    async fn a_shutdown_writes_the_receive_baselines_the_cadence_held_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let bob_directory = directory.path().join("bob").display().to_string();
+        let alice_identity = identity(67);
+        let bob_identity = identity(68);
+        let alice = MobileMeshSession::start(
+            alice_identity.clone(),
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let bob_store = MobileCounterStore::new(bob_directory.clone()).unwrap();
+        let bob = MobileMeshSession::start(bob_identity.clone(), bob_store.clone())
+            .await
+            .unwrap();
+        let bob_address = address(&bob_identity);
+        alice
+            .register_peers(vec![stationary(bob_address.clone())])
+            .await
+            .unwrap();
+        bob.register_peers(vec![stationary(address(&alice_identity))])
+            .await
+            .unwrap();
+        let alice_baseline = [
+            b"mac.rx:".as_slice(),
+            &decode_peer(&address(&alice_identity)).unwrap().0,
+        ]
+        .concat();
+
+        let say = |body: &'static str| {
+            let alice = &alice;
+            let bob_address = bob_address.clone();
+            async move {
+                let batch = alice
+                    .compose_text(bob_address, 1, body.to_owned())
+                    .await
+                    .unwrap();
+                alice.commit_chat_batch(batch.batch_id).await.unwrap();
+            }
+        };
+        // First contact is written at once.
+        say("first").await;
+        deliver_until_received(&alice, &bob, "first").await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            let stored = bob_store.load_boundary(alice_baseline.clone()).unwrap();
+            if stored != 0 {
+                break stored;
+            }
+            assert!(Instant::now() < deadline, "first contact was never written");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        // Fewer frames than the cadence writes after.
+        say("second").await;
+        deliver_until_received(&alice, &bob, "second").await;
+        assert_eq!(
+            bob_store.load_boundary(alice_baseline.clone()).unwrap(),
+            first
+        );
+
+        bob.shutdown().await;
+        bob_store.shutdown().await;
+        let reopened = MobileCounterStore::new(bob_directory).unwrap();
+        assert!(
+            reopened.load_boundary(alice_baseline).unwrap() > first,
+            "the stop left the baseline where first contact wrote it"
+        );
+        reopened.shutdown().await;
+        alice.shutdown().await;
     }
 
     /// Direct chat keeps working, and now reports the radio metadata of the
