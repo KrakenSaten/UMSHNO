@@ -1904,12 +1904,15 @@ impl<
         // with nothing kept beside it per peer: this future sits in every
         // task that services the MAC, and a list of `PEERS` there is paid
         // for once per task.
+        //
+        // Strangers are visited too, for the writes demoted peers still owe
+        // ([`RxWindows::unregister`]).
         let mut failure = None;
         let mut retained = false;
         let mut index = 0;
-        while let Some(entry) = self.rx_windows.registered_at(index) {
+        while let Some((entry, due)) = self.rx_windows.persistence_at(index) {
             index += 1;
-            if !entry.needs_persist() {
+            if !due {
                 continue;
             }
             let (key, restored) = (*entry.key(), entry.is_restored());
@@ -1960,7 +1963,7 @@ impl<
 
         let written = self
             .rx_windows
-            .registered()
+            .all()
             .filter(|entry| entry.is_stored())
             .count();
         if written != 0 {
@@ -1970,7 +1973,7 @@ impl<
                 }
                 return Err(error);
             }
-            for entry in self.rx_windows.registered_mut() {
+            for entry in self.rx_windows.all_mut() {
                 entry.settle_stored();
             }
         }

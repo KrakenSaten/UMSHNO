@@ -23,7 +23,8 @@
 //! Registering a key moves its entry to the registered class with its window
 //! intact; unregistering moves it back. Nothing about the window is
 //! discarded either way, so a promotion can never reopen counters the
-//! stranger window had already spent.
+//! stranger window had already spent. A demoted entry still writes what it
+//! accepted while registered ([`RxWindows::unregister`]).
 //!
 //! [`CounterStore`]: umsh_hal::CounterStore
 
@@ -68,6 +69,9 @@ pub struct RxWindow {
     /// The stored baseline has been merged in. Meaningful only for a
     /// registered entry.
     restored: bool,
+    /// Demoted to a stranger with frames accepted while registered that the
+    /// store does not hold yet. Meaningful only for a stranger.
+    owed: bool,
     last_used_ms: u64,
 }
 
@@ -81,6 +85,7 @@ impl RxWindow {
             write_now: false,
             stored: None,
             restored: false,
+            owed: false,
             last_used_ms: now_ms,
         }
     }
@@ -103,6 +108,12 @@ impl RxWindow {
     /// Frames accepted since the last successful write.
     pub fn unpersisted_frames(&self) -> u16 {
         self.unpersisted_frames
+    }
+
+    /// Whether this entry, demoted to a stranger, still owes the store what
+    /// it accepted while registered.
+    pub fn owes_write(&self) -> bool {
+        self.owed
     }
 
     /// Accept `counter`, which the caller has checked, and count it toward
@@ -179,6 +190,7 @@ impl RxWindow {
         self.persisted_rx_counter = value;
         self.unpersisted_frames = 0;
         self.write_now = false;
+        self.owed = false;
     }
 
     /// Record that the store took `value`, which is not persisted until it
@@ -298,17 +310,26 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
             None => RxWindow::new(key, now_ms),
         };
         entry.restored = false;
+        entry.owed = false;
         let _ = self.registered.push(entry);
         Ok(())
     }
 
     /// Return `key`'s registered entry to the stranger class, window intact.
-    /// What it never wrote stays unwritten: strangers are kept only in RAM.
+    ///
+    /// A peer let go keeps its stored baseline for when it is added again,
+    /// so what it accepted while registered and has not written, it still
+    /// owes ([`RxWindow::owes_write`]): the next persistence pass writes it.
+    /// Until then the entry outlasts idle expiry and is the last stranger
+    /// evicted. A table that keeps no strangers drops it unwritten.
     pub fn unregister(&mut self, key: &PublicKey, now_ms: u64) {
         let Some(index) = self.registered.iter().position(|entry| entry.key == *key) else {
             return;
         };
         let mut entry = self.registered.swap_remove(index);
+        entry.owed = entry.write_now
+            || entry.unpersisted_frames > 0
+            || entry.replay_window.last_accepted != entry.persisted_rx_counter;
         entry.write_now = false;
         self.insert_stranger(entry, now_ms);
     }
@@ -351,10 +372,12 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
         Some(entry)
     }
 
-    /// Drop every stranger idle for [`STRANGER_IDLE_MS`] or longer.
+    /// Drop every stranger idle for [`STRANGER_IDLE_MS`] or longer, except
+    /// one that still owes the store a write.
     pub fn expire_strangers(&mut self, now_ms: u64) {
-        self.strangers
-            .retain(|entry| now_ms.saturating_sub(entry.last_used_ms) < STRANGER_IDLE_MS);
+        self.strangers.retain(|entry| {
+            entry.owed || now_ms.saturating_sub(entry.last_used_ms) < STRANGER_IDLE_MS
+        });
     }
 
     /// Registered entries.
@@ -367,9 +390,31 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
         self.registered.iter_mut()
     }
 
+    /// Entries of both classes, mutably.
+    pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut RxWindow> {
+        self.registered.iter_mut().chain(self.strangers.iter_mut())
+    }
+
+    /// Entries of both classes.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &RxWindow> {
+        self.registered.iter().chain(self.strangers.iter())
+    }
+
     /// The registered entry at `index`.
     pub(crate) fn registered_at(&self, index: usize) -> Option<&RxWindow> {
         self.registered.get(index)
+    }
+
+    /// The entry at `index` of those a persistence pass visits, registered
+    /// entries first and then strangers, and whether it is due a write.
+    pub(crate) fn persistence_at(&self, index: usize) -> Option<(&RxWindow, bool)> {
+        match self.registered.get(index) {
+            Some(entry) => Some((entry, entry.needs_persist())),
+            None => {
+                let entry = self.strangers.get(index - self.registered.len())?;
+                Some((entry, entry.owed))
+            }
+        }
     }
 
     /// Stranger entries.
@@ -387,7 +432,7 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
                 .strangers
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, entry)| entry.last_used_ms)
+                .min_by_key(|(_, entry)| (entry.owed, entry.last_used_ms))
                 .map(|(index, _)| index)
         {
             self.strangers.swap_remove(index);
@@ -498,6 +543,43 @@ mod tests {
             entry.replay_window.check(100, &[1; 16], 3),
             ReplayVerdict::Replay
         );
+    }
+
+    /// A demoted entry that owes the store a write outlasts idle expiry and
+    /// is the last stranger evicted, until the write settles it.
+    #[test]
+    fn a_demoted_entry_owing_a_write_is_kept_until_it_is_written() {
+        let mut windows = RxWindows::<2, 2>::new();
+        windows.register(key(1), 0).unwrap();
+        let entry = windows.get_mut(&key(1)).unwrap();
+        entry.merge_stored(0, 0);
+        entry.accept(5, &[1; 16], 0);
+        windows.unregister(&key(1), 0);
+        assert!(windows.get(&key(1)).unwrap().owes_write());
+
+        windows.expire_strangers(STRANGER_IDLE_MS);
+        windows.get_or_insert_stranger(key(2), STRANGER_IDLE_MS);
+        windows.get_or_insert_stranger(key(3), STRANGER_IDLE_MS + 1);
+        assert!(windows.get(&key(1)).is_some());
+        assert!(windows.get(&key(2)).is_none());
+
+        windows.get_mut(&key(1)).unwrap().mark_persisted(5);
+        assert!(!windows.get(&key(1)).unwrap().owes_write());
+        windows.expire_strangers(STRANGER_IDLE_MS + 2);
+        assert!(windows.get(&key(1)).is_none());
+    }
+
+    /// A demoted entry with nothing unwritten owes nothing.
+    #[test]
+    fn a_demoted_entry_with_everything_written_owes_nothing() {
+        let mut windows = RxWindows::<2, 2>::new();
+        windows.register(key(1), 0).unwrap();
+        let entry = windows.get_mut(&key(1)).unwrap();
+        entry.merge_stored(0, 0);
+        entry.accept(5, &[1; 16], 0);
+        entry.mark_persisted(5);
+        windows.unregister(&key(1), 0);
+        assert!(!windows.get(&key(1)).unwrap().owes_write());
     }
 
     #[test]
