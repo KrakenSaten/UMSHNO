@@ -302,6 +302,42 @@ mod tests {
         assert_eq!(CounterMap::decode(&[]), Some(CounterMap::new()));
     }
 
+    /// The bytes a record of entries is kept as. A device reads what an
+    /// earlier build wrote, so the layout must not change under a round
+    /// trip that would still pass.
+    #[test]
+    fn the_record_layout_is_fixed() {
+        let tx_key = [0xAA; 32];
+        let mut rx_key = [0u8; 39];
+        rx_key[..7].copy_from_slice(b"mac.rx:");
+        rx_key[7..].fill(0xBB);
+        let mut map = CounterMap::new();
+        map.set(&tx_key, 0x0102_0304).unwrap();
+        map.set(&rx_key, 5).unwrap();
+
+        // The format, then per entry its kind, the key's first eight bytes,
+        // and the value, little-endian.
+        let mut expected = heapless::Vec::<u8, 32>::new();
+        for part in [
+            &[0x00][..],
+            &[0x01],
+            &[0xAA; 8],
+            &[0x04, 0x03, 0x02, 0x01],
+            &[0x02],
+            &[0xBB; 8],
+            &[0x05, 0x00, 0x00, 0x00],
+        ] {
+            expected.extend_from_slice(part).unwrap();
+        }
+        let mut buf = [0u8; ENCODED_MAX];
+        let len = map.encode(&mut buf).unwrap();
+        assert_eq!(buf[..len], expected[..]);
+
+        let decoded = CounterMap::decode(&expected).unwrap();
+        assert_eq!(decoded.get(&tx_key), Some(0x0102_0304));
+        assert_eq!(decoded.get(&rx_key), Some(5));
+    }
+
     /// A device updated in the field still has what it wrote before.
     #[test]
     fn reads_a_record_of_whole_contexts() {
