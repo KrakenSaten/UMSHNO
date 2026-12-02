@@ -1,14 +1,14 @@
 # External Git dependencies
 
 Reviewed 2026-11-27 for milestone M1, and again on 2026-12-01. Everything else comes from
-crates.io, pinned by `Cargo.lock` with checksums. Upstream UMSH pins the same commits.
+crates.io, pinned by `Cargo.lock` with checksums.
 
 ## What is pinned
 
 | Dependency | Source | Pinned commit | Used by | Fork vs. its upstream (2026-12-01) |
 |---|---|---|---|---|
 | `lora-phy`, `lora-modulation` | `darconeous/lora-rs` | `0a97a66d2c63` | Both workspaces (`[patch.crates-io]`) | 11 ahead, 270 behind `lora-rs/lora-rs` |
-| `trouble-host` (BLE host stack, pairing) | `darconeous/trouble` | `9c4f8c0fbfd1` | Both workspaces | 4 ahead, 156 behind `embassy-rs/trouble` |
+| `trouble-host` (BLE host stack, pairing) | `KrakenSaten/trouble`, a UMSHNO mirror of `darconeous/trouble` | `993cc5132b3a` | Both workspaces | `darconeous/trouble` `9c4f8c0fbfd1` plus one commit from `embassy-rs/trouble`; that base is 4 ahead, 156 behind `embassy-rs/trouble` |
 | `esp-hal` and siblings | `darconeous/esp-hal` | `6477a7b71ef8` | `firmware-esp32` | 7 ahead, 348 behind `esp-rs/esp-hal` |
 | `nrf-sdc`, `nrf-mpsl` | `alexmoon/nrf-sdc` | `abe49d22ebfc` | nRF52840 firmware | Upstream project itself, 19 commits since |
 | `esp32*` PACs | `esp-rs/esp-pacs` | `33d9b665f3f9` | `firmware-esp32` | Upstream project itself, 24 commits since |
@@ -22,13 +22,13 @@ fails the build instead.
 
 ## Risks
 
-1. **Availability.** Three of the five live on one person's GitHub account. If a fork is
+1. **Availability.** Two of the five live on one person's GitHub account. If a fork is
    deleted or its history rewritten and garbage-collected, a clean checkout stops building,
-   firmware included. No UMSHNO-controlled copy exists.
+   firmware included. Only `trouble` builds from a UMSHNO-controlled copy.
 2. **Stale security fixes.** The forks are far behind their upstreams. `trouble` matters
    most: it implements BLE pairing and bonding, the boundary security finding S4 is about.
    Its fork branched on 2026-07-13, and none of its four private commits is a fix.
-   `embassy-rs/trouble` has made security fixes since then that the pinned commit lacks.
+   `embassy-rs/trouble` has made security fixes since then that the fork's base lacks.
    Which of them affect UMSHNO firmware is handled as a security matter and not recorded
    here.
 3. **Review burden.** Moving a pin means reviewing a fork's private changes plus whatever it
@@ -40,14 +40,13 @@ fails the build instead.
 
 In order of value:
 
-1. **Mirror the five pinned repositories under a UMSHNO-controlled account** (each as a fork,
-   so the relationship stays visible), and point `[patch.crates-io]` and the ESP32
-   workspace at the mirrors **at the same commits**. The lockfiles then change only in their
-   source URLs, and the build is unchanged. This needs new GitHub repositories, so it waits
-   for maintainer approval.
+1. **Mirror the other four pinned repositories under a UMSHNO-controlled account**, as
+   `KrakenSaten/trouble` is (each as a fork, so the relationship stays visible), and point
+   `[patch.crates-io]` and the ESP32 workspace at the mirrors **at the same commits**. The
+   lockfiles then change only in their source URLs, and the build is unchanged. This needs
+   new GitHub repositories, so it waits for maintainer approval.
 2. **Carry `trouble`'s upstream security fixes onto the pinned base** in the mirror. Firmware
-   is affected, so each lands with a hardware check (M3), and goes to upstream UMSH, which
-   pins the same commit.
+   is affected, so each lands with a hardware check (M3) and is offered to upstream UMSH.
 3. **Add `cargo-deny` to CI** with an allow-list of Git sources (the mirrors) and the RustSec
    advisory database, failing on a new Git source or an advisory. It runs in seconds.
 4. **Record each fork's private patches** (the "ahead" commits) in this file, so moving a pin
