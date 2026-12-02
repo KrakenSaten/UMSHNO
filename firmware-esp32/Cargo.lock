@@ -3643,7 +3643,7 @@ dependencies = [
 [[package]]
 name = "trouble-host"
 version = "0.7.0"
-source = "git+https://github.com/darconeous/trouble.git?rev=9c4f8c0fbfd14e23101e1ce71b124c9542259ad1#9c4f8c0fbfd14e23101e1ce71b124c9542259ad1"
+source = "git+https://github.com/KrakenSaten/trouble.git?rev=993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f#993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f"
 dependencies = [
  "aes",
  "bt-hci",
@@ -3666,7 +3666,7 @@ dependencies = [
 [[package]]
 name = "trouble-host-macros"
 version = "0.5.0"
-source = "git+https://github.com/darconeous/trouble.git?rev=9c4f8c0fbfd14e23101e1ce71b124c9542259ad1#9c4f8c0fbfd14e23101e1ce71b124c9542259ad1"
+source = "git+https://github.com/KrakenSaten/trouble.git?rev=993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f#993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f"
 dependencies = [
  "convert_case",
  "darling 0.20.11",
