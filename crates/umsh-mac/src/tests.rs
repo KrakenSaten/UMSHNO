@@ -2082,6 +2082,57 @@ fn first_secure_send_schedules_counter_persist() {
     );
 }
 
+/// What a counter store that loses its newest records relies on
+/// (`umsh_hal::TX_COUNTER_BLOCK`): every TX boundary committed lies at most
+/// one block past the one committed before it, from a resumed boundary on.
+#[test]
+fn each_committed_tx_boundary_is_at_most_a_block_past_the_last() {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let context = mac.identity(local_id).unwrap().identity().public_key().0;
+    mac.counter_store()
+        .loaded
+        .borrow_mut()
+        .insert(context.to_vec(), 4096);
+    block_on(mac.load_persisted_counter(local_id)).unwrap();
+    let peer_key = test_pubkey(0xAB);
+    let peer_id = mac.add_peer(peer_key).unwrap();
+    mac.install_pairwise_keys(
+        local_id,
+        peer_id,
+        PairwiseKeys {
+            k_enc: [1; 32],
+            k_mic: [2; 32],
+        },
+    )
+    .unwrap();
+
+    let mut committed = 4096u32;
+    for _ in 0..1_000 {
+        if mac
+            .queue_unicast(
+                local_id,
+                &peer_key,
+                b"hello",
+                &SendOptions::default().no_flood(),
+            )
+            .is_ok()
+        {
+            let _ = mac.tx_queue_mut().pop_next();
+        }
+        let stored = mac.counter_store().stored.borrow().len();
+        let _ = block_on(mac.service_counter_persistence()).unwrap();
+        if let Some((_, boundary)) = mac.counter_store().stored.borrow().get(stored) {
+            assert!(
+                *boundary > committed && boundary - committed <= umsh_hal::TX_COUNTER_BLOCK,
+                "{committed} then {boundary}"
+            );
+            committed = *boundary;
+        }
+    }
+    assert!(committed > 4096 + 1_000);
+}
+
 #[test]
 fn counter_persist_threshold_schedules_next_block() {
     let mut mac = make_mac();

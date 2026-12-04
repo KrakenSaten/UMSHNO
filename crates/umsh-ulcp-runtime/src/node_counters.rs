@@ -9,6 +9,26 @@
 //! RX replay boundary both survive here. The MAC batches its calls (one
 //! flush per persistence pass that has anything due), so each flush
 //! costs one journal record write.
+//!
+//! # Recovery
+//!
+//! A mount that cannot read the newest record falls back to an older one
+//! ([`CounterRecovery`]). Its TX boundaries are behind what the lost
+//! records reserved, and frames went on the air below those, so resuming
+//! from them would reuse frame counters. The lost boundaries are bounded,
+//! though: the loaded record still holds its slot, so at most
+//! `JOURNAL_SLOTS - 1` records were committed after it, and each moved a
+//! TX boundary at most [`umsh_hal::TX_COUNTER_BLOCK`] past the one before.
+//! A recovered mount moves every TX boundary [`RECOVERY_TX_ADVANCE`]
+//! further on, past anything a lost record could have reserved.
+//!
+//! RX boundaries cannot be bounded that way—a peer's counters may jump
+//! by any amount between two records—so they stay as old as the record
+//! loaded, and a frame accepted after it can be accepted once more. When
+//! no record can be read at all, nothing bounds the TX counter either: the
+//! MAC starts from its random initial counter, as on a first boot, and
+//! [`recovery`] reports [`CounterRecovery::Lost`] rather than
+//! [`CounterRecovery::Fresh`].
 
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::mutex::Mutex;
@@ -16,6 +36,39 @@ use embassy_sync::mutex::Mutex;
 use crate::counter_map::{CounterMap, ENCODED_MAX};
 use crate::journal::{BootPayload, JournalFlash, ProtoStore, SharedFlash};
 use crate::log::debug_log;
+use umsh_journal_store::{proto, record::PAGE_SIZE};
+
+/// What the counter journal yielded when it was mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterRecovery {
+    /// Nothing was ever saved, or the journal was cleared.
+    Fresh,
+    /// The newest record, read as written.
+    Loaded,
+    /// An older record, after a newer one was lost. Its TX boundaries were
+    /// moved [`RECOVERY_TX_ADVANCE`] on; its RX boundaries are as it holds
+    /// them.
+    Recovered,
+    /// Records were saved, but none can be read. Every boundary starts as
+    /// if nothing had been saved.
+    Lost,
+}
+
+/// Records the counter journal holds at once: two pages of slots.
+const JOURNAL_SLOTS: u32 = 2 * PAGE_SIZE / proto::SLOT_SIZE as u32;
+
+/// How far a recovered mount moves each TX boundary: past every boundary
+/// the records committed after the loaded one could hold.
+pub const RECOVERY_TX_ADVANCE: u32 = (JOURNAL_SLOTS - 1) * umsh_hal::TX_COUNTER_BLOCK;
+// A restart's first frame must stay inside every peer's forward window:
+// the advance, plus the block the restart reserves, plus the block a
+// restart can already skip. Checked wherever the replay window is in the
+// build, which every device's is.
+#[cfg(feature = "driver")]
+const _: () = assert!(
+    RECOVERY_TX_ADVANCE + 2 * umsh_hal::TX_COUNTER_BLOCK
+        < umsh_crypto::replay::REPLAY_FORWARD_WINDOW
+);
 
 /// RAM image + journal handle behind [`NodeCounterStore`].
 ///
@@ -25,6 +78,7 @@ use crate::log::debug_log;
 pub struct NodeCounters<MF: RawMutex + 'static, F: JournalFlash + 'static> {
     map: CounterMap,
     dirty: bool,
+    recovery: CounterRecovery,
     /// Mounted counter journal; `None` between [`NodeCounters::new`] and
     /// [`mount`], where flushes stay RAM-only.
     journal: Option<ProtoStore<MF, F>>,
@@ -38,6 +92,7 @@ impl<MF: RawMutex + 'static, F: JournalFlash + 'static> NodeCounters<MF, F> {
         Self {
             map: CounterMap::new(),
             dirty: false,
+            recovery: CounterRecovery::Fresh,
             journal: None,
         }
     }
@@ -65,18 +120,41 @@ pub async fn mount<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFla
     page0: u32,
 ) {
     let (mut journal, payload) = ProtoStore::mount(flash, page0).await;
-    let map = match payload {
-        Some(payload) => newest_readable(&mut journal, payload).await,
-        None => CounterMap::new(),
+    // A damaged or unreadable slot may have held a newer record than the
+    // one the mount returned.
+    let damaged = journal.found_damage();
+    let (mut map, recovery) = match payload {
+        Some(payload) => newest_readable(&mut journal, payload, damaged).await,
+        None if damaged => (CounterMap::new(), CounterRecovery::Lost),
+        None => (CounterMap::new(), CounterRecovery::Fresh),
     };
-    debug_log(format_args!("counter journal: {} entries", map.len()));
+    // RAM only, as every load is: the MAC resumes at the moved boundary
+    // and reserves past it before its first frame goes on the air. Until
+    // then the next mount moves the same record by the same amount.
+    if recovery == CounterRecovery::Recovered {
+        map.advance_tx(RECOVERY_TX_ADVANCE);
+    }
+    debug_log(format_args!(
+        "counter journal: {} entries, {:?}",
+        map.len(),
+        recovery
+    ));
     let mut counters = counters.lock().await;
     counters.map = map;
+    counters.recovery = recovery;
     counters.journal = Some(journal);
 }
 
+/// What the counter journal yielded when it was mounted.
+pub async fn recovery<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFlash + 'static>(
+    counters: &'static NodeCountersMutex<MC, MF, F>,
+) -> CounterRecovery {
+    counters.lock().await.recovery
+}
+
 /// The map in the newest record this build can read, starting from the
-/// mounted `payload`.
+/// mounted `payload`, and whether a newer record was lost on the way:
+/// one passed over here, or a damaged slot the mount found.
 ///
 /// The next flush supersedes whatever the mount found, so a record left
 /// unread here is lost for good. An older record holds boundaries that
@@ -86,15 +164,23 @@ pub async fn mount<MC: RawMutex + 'static, MF: RawMutex + 'static, F: JournalFla
 async fn newest_readable<MF: RawMutex + 'static, F: JournalFlash + 'static>(
     journal: &mut ProtoStore<MF, F>,
     mut payload: BootPayload,
-) -> CounterMap {
+    damaged: bool,
+) -> (CounterMap, CounterRecovery) {
+    let mut lost_newer = damaged;
     loop {
         // An empty payload is a record that could not be read back: a
         // map's encoding always has its format octet.
         if !payload.is_empty()
             && let Some(map) = CounterMap::decode(&payload)
         {
-            return map;
+            let recovery = if lost_newer {
+                CounterRecovery::Recovered
+            } else {
+                CounterRecovery::Loaded
+            };
+            return (map, recovery);
         }
+        lost_newer = true;
         debug_log(format_args!(
             "counter journal: record of {} octets REJECTED, walking back",
             payload.len()
@@ -102,7 +188,7 @@ async fn newest_readable<MF: RawMutex + 'static, F: JournalFlash + 'static>(
         let _ = payload.resize(ProtoStore::<MF, F>::MAX_PAYLOAD, 0);
         let Some(len) = journal.older_snapshot(&mut payload).await else {
             debug_log(format_args!("counter journal: no older record"));
-            return CounterMap::new();
+            return (CounterMap::new(), CounterRecovery::Lost);
         };
         payload.truncate(len);
     }
@@ -277,44 +363,194 @@ mod tests {
         NodeCounterStore::new(counters)
     }
 
-    /// A journal whose newest record holds the identity's TX boundary at 256.
-    fn with_a_boundary() -> &'static Shared {
-        let flash = erased();
-        let store = mounted(flash);
-        run(store.store(&IDENTITY, 256)).unwrap();
-        run(store.flush()).unwrap();
-        flash
-    }
-
     /// Commit `payload` as the journal's newest record.
     fn persist(flash: &'static Shared, payload: &[u8]) {
         let (mut journal, _) = run(ProtoStore::mount(flash, 0));
         run(journal.persist(payload)).unwrap();
     }
 
-    #[test]
-    fn a_record_this_build_cannot_read_falls_back_to_the_one_before_it() {
-        let flash = with_a_boundary();
-        persist(flash, b"\xFFa record of no format this build reads");
-        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(256));
+    fn mounted_with(flash: &'static Shared) -> (Store, CounterRecovery) {
+        let counters = Box::leak(Box::new(Mutex::new(NodeCounters::new())));
+        run(mount(counters, flash, 0));
+        (NodeCounterStore::new(counters), run(recovery(counters)))
+    }
+
+    fn peer_rx() -> Vec<u8> {
+        [b"mac.rx:".as_slice(), &[0x55; 32]].concat()
+    }
+
+    /// Commit one record per TX boundary in `boundaries`, oldest first, each
+    /// with the peer's RX boundary at 1000.
+    fn with_boundaries(boundaries: &[u32]) -> &'static Shared {
+        let flash = erased();
+        for &boundary in boundaries {
+            let store = mounted(flash);
+            run(store.store(&IDENTITY, boundary)).unwrap();
+            run(store.store(&peer_rx(), 1000)).unwrap();
+            run(store.flush()).unwrap();
+        }
+        flash
+    }
+
+    /// Damage the record in slot `index` after its commit: one body octet
+    /// flipped, the commit word left as written.
+    fn damage(flash: &'static Shared, index: u32) {
+        let at = (proto_slot(index) + 40) as usize;
+        flash.try_lock().unwrap().bytes[at] ^= 0x5A;
     }
 
     #[test]
-    fn a_record_that_cannot_be_read_back_falls_back_to_the_one_before_it() {
-        let flash = with_a_boundary();
+    fn a_first_boot_is_fresh() {
+        let (store, recovery) = mounted_with(erased());
+        assert_eq!(recovery, CounterRecovery::Fresh);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(0));
+    }
+
+    #[test]
+    fn a_readable_newest_record_loads_as_written() {
+        let (store, recovery) = mounted_with(with_boundaries(&[256, 384]));
+        assert_eq!(recovery, CounterRecovery::Loaded);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(384));
+        assert_eq!(run(store.load(&peer_rx())), Ok(1000));
+    }
+
+    /// A write cut short never set its commit word: the record before it is
+    /// still the newest, and nothing was lost.
+    #[test]
+    fn an_interrupted_write_leaves_the_record_before_it() {
+        let flash = with_boundaries(&[256]);
+        let mut map = CounterMap::new();
+        map.set(&IDENTITY, 384).unwrap();
+        let mut payload = [0u8; ENCODED_MAX];
+        let len = map.encode(&mut payload).unwrap();
+        let record = proto::encode_record(2, proto::RecordRef::Snapshot(&payload[..len]));
+        run(flash
+            .try_lock()
+            .unwrap()
+            .write_record(proto_slot(1), &record[..proto::COMMIT_OFFSET]))
+        .unwrap();
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Loaded);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(256));
+    }
+
+    /// The newest record was damaged after its commit: the one before it
+    /// loads, its TX boundary moved past whatever the lost one reserved,
+    /// its RX boundary as it was.
+    #[test]
+    fn a_damaged_newest_record_resumes_past_what_it_reserved() {
+        let flash = with_boundaries(&[256, 384]);
+        damage(flash, 1);
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        let resumed = run(store.load(&IDENTITY)).unwrap();
+        assert_eq!(resumed, 256 + RECOVERY_TX_ADVANCE);
+        assert!(resumed >= 384);
+        assert_eq!(run(store.load(&peer_rx())), Ok(1000));
+    }
+
+    /// Records past the loaded one fill every other slot, each a block
+    /// ahead of the one before, as far as the MAC reserves: the advance
+    /// still reaches the newest of them.
+    #[test]
+    fn the_advance_covers_every_record_the_journal_can_hold() {
+        let block = umsh_hal::TX_COUNTER_BLOCK;
+        let boundaries: Vec<u32> = (0..JOURNAL_SLOTS).map(|n| 256 + n * block).collect();
+        let flash = with_boundaries(&boundaries);
+        for index in 1..JOURNAL_SLOTS {
+            damage(flash, index);
+        }
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        assert!(run(store.load(&IDENTITY)).unwrap() >= *boundaries.last().unwrap());
+    }
+
+    #[test]
+    fn a_record_this_build_cannot_read_falls_back_past_it() {
+        let flash = with_boundaries(&[256]);
+        persist(flash, b"\xFFa record of no format this build reads");
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(256 + RECOVERY_TX_ADVANCE));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_back_falls_back_past_it() {
+        let flash = with_boundaries(&[256]);
         persist(flash, &[0]);
         // The mount's scan finds the newest record; reading it back fails.
         flash.try_lock().unwrap().failing_read = Some((proto_slot(1), 1));
-        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(256));
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(256 + RECOVERY_TX_ADVANCE));
+    }
+
+    /// A slot the scan cannot read at all may have been the newest.
+    #[test]
+    fn a_slot_the_scan_cannot_read_counts_as_lost() {
+        let flash = with_boundaries(&[256, 384]);
+        flash.try_lock().unwrap().failing_read = Some((proto_slot(1), 0));
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(256 + RECOVERY_TX_ADVANCE));
+    }
+
+    /// Saved state with no record left to read is not a first boot.
+    #[test]
+    fn no_readable_record_is_lost_not_fresh() {
+        let flash = with_boundaries(&[256]);
+        damage(flash, 0);
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Lost);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(0));
     }
 
     #[test]
     fn a_fallback_stops_at_a_clear() {
-        let flash = with_a_boundary();
+        let flash = with_boundaries(&[256]);
         let (mut journal, _) = run(ProtoStore::mount(flash, 0));
         run(journal.clear()).unwrap();
         persist(flash, b"\xFFa record of no format this build reads");
-        assert_eq!(run(mounted(flash).load(&IDENTITY)), Ok(0));
+        let (store, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Lost);
+        assert_eq!(run(store.load(&IDENTITY)), Ok(0));
+    }
+
+    /// A recovered mount writes nothing until something is stored, and
+    /// mounting again moves the same record by the same amount.
+    #[test]
+    fn a_recovered_mount_is_read_only_and_repeatable() {
+        let flash = with_boundaries(&[256, 384]);
+        damage(flash, 1);
+        let before = flash.try_lock().unwrap().bytes.clone();
+        let (first, _) = mounted_with(flash);
+        run(first.flush()).unwrap();
+        assert_eq!(flash.try_lock().unwrap().bytes, before);
+        let (second, recovery) = mounted_with(flash);
+        assert_eq!(recovery, CounterRecovery::Recovered);
+        assert_eq!(run(first.load(&IDENTITY)), run(second.load(&IDENTITY)));
+    }
+
+    /// Across restarts, recovered or not, the boundary a node resumes from
+    /// never goes back, and the one it commits next is what the following
+    /// restart resumes from.
+    #[test]
+    fn the_tx_boundary_never_goes_back_across_restarts() {
+        let flash = with_boundaries(&[256, 384]);
+        damage(flash, 1);
+        let mut last = 384;
+        for _ in 0..6 {
+            let (store, _) = mounted_with(flash);
+            let resumed = run(store.load(&IDENTITY)).unwrap();
+            assert!(resumed >= last, "resumed at {resumed}, below {last}");
+            let next = resumed + umsh_hal::TX_COUNTER_BLOCK;
+            run(store.store(&IDENTITY, next)).unwrap();
+            run(store.flush()).unwrap();
+            last = next;
+        }
+        let (store, recovery) = mounted_with(flash);
+        assert!(run(store.load(&IDENTITY)).unwrap() >= last);
+        assert_ne!(recovery, CounterRecovery::Lost);
     }
 
     fn proto_slot(index: u32) -> u32 {

@@ -81,7 +81,7 @@ pub enum WakeReason {
 }
 
 /// Transmit counter values reserved by each write of the boundary.
-pub(crate) const TX_COUNTER_PERSIST_BLOCK_SIZE: u32 = 128;
+pub(crate) const TX_COUNTER_PERSIST_BLOCK_SIZE: u32 = umsh_hal::TX_COUNTER_BLOCK;
 // A restart resumes at the committed boundary, at most two blocks past the
 // last counter used. That jump must stay inside every peer's forward
 // window, or a node's first frame after a restart is refused everywhere.

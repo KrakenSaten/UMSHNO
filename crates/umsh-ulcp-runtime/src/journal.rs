@@ -139,6 +139,10 @@ pub struct ProtoStore<M: RawMutex + 'static, F: JournalFlash + 'static> {
     /// snapshot and counter journal handles use it, and only while the
     /// boot path is walking back past a rejected payload.
     walked_back_to: Option<u32>,
+    /// The mount scan met a slot it could not read, or one committed and
+    /// then damaged: a record whose generation is unknown, so the newest
+    /// record the scan did find may not be the newest one written.
+    damaged: bool,
 }
 
 impl<M: RawMutex + 'static, F: JournalFlash + 'static> ProtoStore<M, F> {
@@ -151,12 +155,16 @@ impl<M: RawMutex + 'static, F: JournalFlash + 'static> ProtoStore<M, F> {
     ) -> (Self, Option<BootPayload>) {
         let mut flash = shared.lock().await;
         let mut newest: Option<(u32, u32)> = None;
+        let mut damaged = false;
         let mut bytes = [0u8; proto::SLOT_SIZE];
         for page in [page0, page0 + PAGE_SIZE] {
             let mut address = page;
             while address < page + PAGE_SIZE {
                 if flash.read_record(address, &mut bytes).is_ok() {
                     proto::consider_slot(&mut newest, address, &bytes);
+                    damaged |= proto::is_damaged_commit(&bytes);
+                } else {
+                    damaged = true;
                 }
                 address += proto::SLOT_SIZE as u32;
             }
@@ -190,10 +198,11 @@ impl<M: RawMutex + 'static, F: JournalFlash + 'static> ProtoStore<M, F> {
         }
         drop(flash);
         debug_log(format_args!(
-            "proto-store mount page0=0x{page0:06x} slot={:?} generation={} payload={}",
+            "proto-store mount page0=0x{page0:06x} slot={:?} generation={} payload={} damaged={}",
             slot,
             generation,
             payload.as_ref().map_or(0, |payload| payload.len()),
+            damaged,
         ));
         (
             Self {
@@ -202,9 +211,17 @@ impl<M: RawMutex + 'static, F: JournalFlash + 'static> ProtoStore<M, F> {
                 generation,
                 slot,
                 walked_back_to: Some(generation),
+                damaged,
             },
             payload,
         )
+    }
+
+    /// Whether the mount met a slot it could not read, or one damaged
+    /// after it was committed. Either may have held a record newer than
+    /// the one the mount returned.
+    pub fn found_damage(&self) -> bool {
+        self.damaged
     }
 
     /// The shared flash this journal writes through.

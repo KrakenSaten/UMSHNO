@@ -218,6 +218,17 @@ pub fn probe_record(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(bytes[4..8].try_into().ok()?))
 }
 
+/// Whether a slot image was committed but no longer validates.
+///
+/// The commit word is written last, after the body, so a write cut short
+/// leaves it erased and the slot is simply not a record. A slot whose
+/// commit word is set and that still fails [`probe_record`] was damaged
+/// after it was committed: a record whose contents, and generation, are
+/// lost. It may have been the newest.
+pub fn is_damaged_commit(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[bytes.len() - 4..] == [0; 4] && probe_record(bytes).is_none()
+}
+
 /// Borrow a validated slot's committed payload in place: its generation,
 /// and the payload bytes when the record is a snapshot rather than a
 /// tombstone.
@@ -655,5 +666,22 @@ mod tests {
         block_on(write_record(&mut flash, PAGE0, &old)).unwrap();
         block_on(write_record(&mut flash, PAGE0 + SLOT_SIZE as u32, &new)).unwrap();
         assert_eq!(flash.mount().unwrap().1, new);
+    }
+
+    /// A write cut short is not a record; a record damaged after its
+    /// commit is a lost one.
+    #[test]
+    fn a_damaged_commit_is_told_from_a_write_cut_short() {
+        let mut record = encode_record(7, RecordRef::Snapshot(b"counters"));
+        // Committed, as the second stage of a write leaves it.
+        record[COMMIT_OFFSET..].fill(0);
+        assert!(!is_damaged_commit(&record));
+        assert!(!is_damaged_commit(&[0xFF; SLOT_SIZE]));
+        let mut torn = record;
+        torn[COMMIT_OFFSET..].fill(0xFF);
+        assert!(!is_damaged_commit(&torn));
+        let mut damaged = record;
+        damaged[HEADER_LEN] ^= 0x01;
+        assert!(is_damaged_commit(&damaged));
     }
 }
