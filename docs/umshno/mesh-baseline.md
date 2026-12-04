@@ -98,7 +98,8 @@ What held in every scenario, now checked by the regression tests:
 - No message reached an application twice.
 - Nothing was acknowledged that did not arrive.
 - Every send ended exactly once: acknowledged, timed out, or abandoned.
-- The mesh drained, with no table at its limit.
+- The mesh drained, with no transmit queue, acknowledgment table, or peer registry at its
+  limit. Repeaters' duplicate caches did reach theirs (limitation 3).
 - Without loss, every message arrived and was acknowledged on its first send.
 - A repeater's power cut cost nothing where there was another path, and nothing once it was
   back where there was not.
@@ -107,9 +108,11 @@ What held in every scenario, now checked by the regression tests:
 
 No defect was found. Measured limitations:
 
-1. **Delivered messages reported as failed.** On lossy links many messages arrived but their
-   sender never heard so: 5 at 5% drop, 14 at 10%, 20 at 20%. The sender's user is told a
-   delivered message failed, and a resend from the application arrives twice. Senders sent
+1. **Delivered messages left unconfirmed.** On lossy links many messages arrived but their
+   sender never heard so: 5 at 5% drop, 14 at 10%, 19 at 20%. In each, every acknowledgment
+   the recipient sent was lost on the way back. The apps show such a message as unconfirmed
+   rather than failed, and a resend under the same message ID is not shown twice; a resend
+   as a new message is. Senders sent
    those messages up to 8 times. That fits the MAC's limits: one Route Retry after the
    original, each with up to `MAX_FORWARD_RETRIES` (3) resends when no forward is overheard,
    and one retry per hop for a routed acknowledgment (`MAX_ACK_FORWARD_RETRIES`). The
@@ -118,9 +121,13 @@ No defect was found. Measured limitations:
    1.8–7.9 s, and the worst cases (8–9 s) wait out a whole timeout before the Route Retry.
 3. **Duplicate cache capacity.** A repeater's 32-entry duplicate cache filled within 98–227 s,
    at one message every 7.5–15 s. Its entries are meant to live 10 minutes
-   (`DUP_CACHE_TTL_MS`); from then on each new entry evicts one before its time. How short the
-   window gets at city traffic levels, and whether that lets late copies be forwarded again,
-   needs a higher-load scenario.
+   (`DUP_CACHE_TTL_MS`); from then on each new entry evicts the oldest. The 10 minutes is a
+   ceiling, not a need: an entry has to outlast the copies of one flood and its forwarding
+   retries, which here all arrived within a few seconds. Roughly half of a full ring is MAC
+   ack entries, whose lifetime is under a second but which wait behind longer-lived entries
+   until they reach the front (`DuplicateCache::expire`). Whether the remaining window stays
+   longer than a flood's copies at city traffic levels needs a higher-load scenario that
+   measures the age of evicted entries, which this survey does not.
 4. **Abandoned frames** in the small mesh (8, and 5 with the repeater out) are forwards on the
    weaker path whose acknowledgment was overheard. Those get one channel check by design
    (`ACK_HINTED_CAD_ATTEMPTS`), so they are not a fault.
@@ -132,7 +139,12 @@ No defect was found. Measured limitations:
 - **Links** lose frames independently, with no fading over time and no bursts, and each link
   is the same in both directions. The capture effect is off.
 - **Channel checks** are perfect except for the blind spell set in the lossy scenarios.
-- **Scope:** the MAC only, with stub crypto. The node layer, the apps' retries, BLE, and flash
+- **Stub crypto:** data frames' MICs are distinct, but MAC ack tags repeat across messages
+  (40 acknowledgments carry 8 distinct tags in the one-repeater run). Repeats fall about
+  30 s apart, well past an ack's duplicate-cache lifetime and its sender's wait, so they do
+  not change these runs, but the "nothing acknowledged that did not arrive" check cannot
+  catch an acknowledgment credited to the wrong delivered message.
+- **Scope:** the MAC only. The node layer, the apps' retries, BLE, and flash
   persistence (frame counters across a power cut) are not modeled.
 - **Polling:** nodes run every 10 ms, which can add up to 10 ms per hop to latency.
 - **Size:** at most six nodes, two conversations, and light traffic. Nothing here says how a
