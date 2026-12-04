@@ -485,6 +485,16 @@ struct ModeledNetworkState {
     rng: ModeledRng,
     carrier_sense: ModeledCarrierSense,
     capture: Option<ModeledCapture>,
+    losses: ModeledLosses,
+}
+
+/// Receptions a [`ModeledNetwork`] has lost, counted per receiver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModeledLosses {
+    /// Lost to a link's `drop_per_thousand`.
+    pub dropped: u32,
+    /// Lost to another frame overlapping it, or to the receiver sending.
+    pub collided: u32,
 }
 
 struct InFlightTransmission {
@@ -522,6 +532,7 @@ impl ModeledNetwork {
                 rng: ModeledRng::new(0x554d_5348),
                 carrier_sense: ModeledCarrierSense::default(),
                 capture: None,
+                losses: ModeledLosses::default(),
             })),
             clock,
         }
@@ -647,6 +658,12 @@ impl ModeledNetwork {
         !self.inner.borrow().scheduled.is_empty()
     }
 
+    /// Return the receptions lost so far. A collided frame counts once it
+    /// falls due.
+    pub fn losses(&self) -> ModeledLosses {
+        self.inner.borrow().losses
+    }
+
     fn promote_due_frames(&self) {
         let now_ms = self.clock.now_ms();
         let mut state = self.inner.borrow_mut();
@@ -660,6 +677,7 @@ impl ModeledNetwork {
             }
             let delivery = state.scheduled.swap_remove(index);
             if delivery.collided {
+                state.losses.collided += 1;
                 continue;
             }
             state.inboxes[delivery.to].push_back(QueuedFrame {
@@ -745,6 +763,7 @@ impl ModeledNetwork {
             if profile.drop_per_thousand > 0
                 && state.rng.random_u16(1000) < profile.drop_per_thousand
             {
+                state.losses.dropped += 1;
                 continue;
             }
 

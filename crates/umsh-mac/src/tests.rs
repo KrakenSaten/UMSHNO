@@ -8,6 +8,7 @@ mod colliding_channels;
 #[cfg(feature = "software-crypto")]
 mod emergency_priority;
 mod forward_confirmation;
+mod mesh_baseline;
 #[cfg(feature = "payload-admission")]
 mod payload_admission;
 mod provisional_routes;
