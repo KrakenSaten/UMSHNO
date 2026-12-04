@@ -175,6 +175,12 @@ impl<
             .await
     }
 
+    /// Distrust every registered peer's stored receive baseline for the
+    /// rest of this boot ([`Mac::doubt_stored_rx_counters`]).
+    pub async fn doubt_stored_rx_counters(&self) {
+        self.mac.borrow_mut().await.doubt_stored_rx_counters();
+    }
+
     /// Let a counter resynchronization move `key`'s receive baseline forward
     /// only, or anywhere again ([`Mac::set_forward_resync_only`]). Returns
     /// whether `key` is a registered peer.

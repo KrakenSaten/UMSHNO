@@ -24,8 +24,13 @@
 //!
 //! RX boundaries cannot be bounded that way—a peer's counters may jump
 //! by any amount between two records—so they stay as old as the record
-//! loaded, and a frame accepted after it can be accepted once more. When
-//! no record can be read at all, nothing bounds the TX counter either: the
+//! loaded, and a frame accepted after it would be accepted once more.
+//! Instead the boot hands [`CounterRecovery::rx_in_doubt`] to the MAC,
+//! which then takes nothing from a peer until a counter
+//! resynchronization has set its baseline. That lasts for the boot only:
+//! a record written since carries the old boundaries as its own, and a
+//! restart before a peer resynchronizes trusts them again. When no
+//! record can be read at all, nothing bounds the TX counter either: the
 //! MAC starts from its random initial counter, as on a first boot, and
 //! [`recovery`] reports [`CounterRecovery::Lost`] rather than
 //! [`CounterRecovery::Fresh`].
@@ -47,11 +52,23 @@ pub enum CounterRecovery {
     Loaded,
     /// An older record, after a newer one was lost. Its TX boundaries were
     /// moved [`RECOVERY_TX_ADVANCE`] on; its RX boundaries are as it holds
-    /// them.
+    /// them, and may be behind frames already taken
+    /// ([`CounterRecovery::rx_in_doubt`]).
     Recovered,
     /// Records were saved, but none can be read. Every boundary starts as
     /// if nothing had been saved.
     Lost,
+}
+
+impl CounterRecovery {
+    /// Whether the RX boundaries this mount restored may be behind frames
+    /// accepted before the restart: a newer record, or every record, was
+    /// lost. The MAC then distrusts each peer's baseline until a counter
+    /// resynchronization sets it (`Mac::doubt_stored_rx_counters`), so a
+    /// replay of one of those frames is not taken again.
+    pub fn rx_in_doubt(self) -> bool {
+        matches!(self, Self::Recovered | Self::Lost)
+    }
 }
 
 /// Records the counter journal holds at once: two pages of slots.
@@ -397,6 +414,14 @@ mod tests {
     fn damage(flash: &'static Shared, index: u32) {
         let at = (proto_slot(index) + 40) as usize;
         flash.try_lock().unwrap().bytes[at] ^= 0x5A;
+    }
+
+    #[test]
+    fn only_a_lost_record_puts_rx_in_doubt() {
+        assert!(!CounterRecovery::Fresh.rx_in_doubt());
+        assert!(!CounterRecovery::Loaded.rx_in_doubt());
+        assert!(CounterRecovery::Recovered.rx_in_doubt());
+        assert!(CounterRecovery::Lost.rx_in_doubt());
     }
 
     #[test]
