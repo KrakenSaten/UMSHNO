@@ -217,8 +217,14 @@ no peer can observe it.
 
 #### M2.5 follow-ups
 
-1. **Counter store load contract.** `CounterStore` cannot report a record it could not read,
-   so a caller cannot tell "unreadable" from "never written".
+1. **Counter store load contract.** On devices, a counter journal that falls back past a lost
+   record now resumes TX past anything the lost records could have reserved, and reports
+   whether it loaded, recovered, or lost its state (`node_counters::recovery`). Still open:
+   `CounterStore::load` itself cannot report an unreadable record, so with no record left
+   to read the MAC starts from its random counter as on a first boot, and peers may refuse
+   it as a replay; RX baselines after a fallback are as old as the record loaded, so a
+   frame accepted after it can be accepted once more; and nothing yet shows `Lost` to an
+   operator.
 2. **Flash wear.** Counter flushes have no minimum interval.
 3. **Stop latency.** A session stop is suspected to take longer than it should; not yet
    measured.

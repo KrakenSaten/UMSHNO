@@ -311,6 +311,15 @@ pub trait Clock {
     }
 }
 
+/// How far past the TX boundary committed before it the next one can lie.
+///
+/// The MAC reserves frame counters in blocks of this size and puts a frame
+/// on the air only below a boundary already committed, so each TX boundary
+/// it stores is at most one block past the last one a
+/// [`flush`](CounterStore::flush) made durable. A store that loses its
+/// newest records can rely on this to bound the counters they covered.
+pub const TX_COUNTER_BLOCK: u32 = 128;
+
 /// Persistent frame-counter storage.
 pub trait CounterStore {
     type Error;

@@ -179,6 +179,22 @@ impl CounterMap {
         before != self.entries.len()
     }
 
+    /// Move every TX boundary `by` counters further on, wrapping as the
+    /// counters do. RX boundaries are left alone. Returns whether the map
+    /// held a TX boundary.
+    pub fn advance_tx(&mut self, by: u32) -> bool {
+        let mut any = false;
+        for entry in self
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.tag.kind == KIND_TX)
+        {
+            entry.value = entry.value.wrapping_add(by);
+            any = true;
+        }
+        any
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
