@@ -6575,7 +6575,7 @@ impl<
         let (counter, mic) = Self::replay_metadata(header, frame)?;
         let now_ms = self.clock.now_ms();
         let entry = self.judging_rx_window(peer_id, now_ms)?;
-        if entry.replay_window.check(counter, mic, now_ms) != ReplayVerdict::Accept {
+        if entry.verdict(counter, mic, now_ms) != ReplayVerdict::Accept {
             return None;
         }
         Some(entry.accept(counter, mic, now_ms))
@@ -6590,7 +6590,7 @@ impl<
         let (counter, mic) = Self::replay_metadata(header, frame)?;
         let now_ms = self.clock.now_ms();
         self.judging_rx_window(peer_id, now_ms)
-            .map(|entry| entry.replay_window.check(counter, mic, now_ms))
+            .map(|entry| entry.verdict(counter, mic, now_ms))
     }
 
     /// Whether an exact duplicate is eligible for its first ACK or a paced re-ACK.
@@ -6826,6 +6826,21 @@ impl<
         }
         entry.adopt_baseline(counter, mic, now_ms);
         true
+    }
+
+    /// Distrust every registered peer's stored receive baseline for the
+    /// rest of this boot ([`RxWindows::doubt_registered`]): a peer's frames
+    /// are taken again only once a counter resynchronization has set its
+    /// baseline. Peers registered later are distrusted as well.
+    ///
+    /// Call this before the first frame is received when the counter store
+    /// may have lost the newest baselines written to it: it fell back to
+    /// an older record, or found saved state it could not read. Restored
+    /// from such a store, a baseline can be behind frames already
+    /// accepted, and each of those would be taken again if replayed. The
+    /// price is one resynchronization exchange per peer.
+    pub fn doubt_stored_rx_counters(&mut self) {
+        self.rx_windows.doubt_registered();
     }
 
     /// Let a counter resynchronization move `key`'s receive baseline
@@ -8346,7 +8361,7 @@ impl<
                 }
             },
         };
-        match entry.replay_window.check(counter, tag, now_ms) {
+        match entry.verdict(counter, tag, now_ms) {
             ReplayVerdict::Accept => Some((
                 SignatureStatus::Verified,
                 Some(entry.accept(counter, tag, now_ms)),

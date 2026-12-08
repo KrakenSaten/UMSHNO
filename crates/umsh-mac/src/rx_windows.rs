@@ -30,7 +30,7 @@
 
 use heapless::Vec;
 use umsh_core::PublicKey;
-use umsh_crypto::replay::{ReplayWindow, RxAcceptance};
+use umsh_crypto::replay::{ReplayVerdict, ReplayWindow, RxAcceptance};
 
 use crate::{CapacityError, admission::Quota};
 
@@ -72,6 +72,11 @@ pub struct RxWindow {
     /// Demoted to a stranger with frames accepted while registered that the
     /// store does not hold yet. Meaningful only for a stranger.
     owed: bool,
+    /// The stored baseline may be behind what was accepted before the
+    /// restart ([`RxWindows::doubt_registered`]): nothing ahead of it is
+    /// taken until a counter resynchronization sets a baseline.
+    /// Meaningful only for a registered entry.
+    doubted: bool,
     last_used_ms: u64,
 }
 
@@ -86,6 +91,7 @@ impl RxWindow {
             stored: None,
             restored: false,
             owed: false,
+            doubted: false,
             last_used_ms: now_ms,
         }
     }
@@ -116,6 +122,24 @@ impl RxWindow {
         self.owed
     }
 
+    /// Whether this entry's stored baseline is in doubt
+    /// ([`RxWindows::doubt_registered`]).
+    pub fn is_doubted(&self) -> bool {
+        self.doubted
+    }
+
+    /// Judge `counter` against this entry: its window's verdict, except
+    /// that a doubted entry takes nothing. A counter the window would
+    /// accept is [`ReplayVerdict::Stale`] instead, so the sender is asked
+    /// to vouch for it through a counter resynchronization, as for any
+    /// counter the two ends disagree about.
+    pub fn verdict(&self, counter: u32, mic: &[u8], now_ms: u64) -> ReplayVerdict {
+        match self.replay_window.check(counter, mic, now_ms) {
+            ReplayVerdict::Accept if self.doubted => ReplayVerdict::Stale,
+            verdict => verdict,
+        }
+    }
+
     /// Accept `counter`, which the caller has checked, and count it toward
     /// the next write.
     pub fn accept(&mut self, counter: u32, mic: &[u8], now_ms: u64) -> RxAcceptance {
@@ -140,6 +164,7 @@ impl RxWindow {
     /// carried it is accepted too, so its later copies are duplicates.
     pub fn adopt_baseline(&mut self, counter: u32, mic: Option<&[u8]>, now_ms: u64) {
         self.last_used_ms = now_ms;
+        self.doubted = false;
         self.replay_window.reset(counter, now_ms);
         if let Some(mic) = mic {
             self.replay_window.accept(counter, mic, now_ms);
@@ -230,6 +255,9 @@ pub struct RxWindows<const PEERS: usize, const STRANGERS: usize> {
     strangers: Vec<RxWindow, STRANGERS>,
     /// New signers' windows that displaced another stranger's.
     displacements: Quota<STRANGER_DISPLACEMENT_QUOTA>,
+    /// Registered entries are doubted as they register
+    /// ([`doubt_registered`](Self::doubt_registered)).
+    doubting: bool,
 }
 
 impl<const PEERS: usize, const STRANGERS: usize> Default for RxWindows<PEERS, STRANGERS> {
@@ -245,6 +273,7 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
             registered: Vec::new(),
             strangers: Vec::new(),
             displacements: Quota::new(),
+            doubting: false,
         }
     }
 
@@ -311,6 +340,7 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
         };
         entry.restored = false;
         entry.owed = false;
+        entry.doubted = self.doubting;
         let _ = self.registered.push(entry);
         Ok(())
     }
@@ -331,6 +361,9 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
             || entry.unpersisted_frames > 0
             || entry.replay_window.last_accepted != entry.persisted_rx_counter;
         entry.write_now = false;
+        // A stranger is never resynchronized, so a doubt it kept would
+        // refuse its sender for good.
+        entry.doubted = false;
         self.insert_stranger(entry, now_ms);
     }
 
@@ -340,6 +373,22 @@ impl<const PEERS: usize, const STRANGERS: usize> RxWindows<PEERS, STRANGERS> {
         while let Some(index) = self.registered.iter().position(|entry| !keep(&entry.key)) {
             let key = self.registered[index].key;
             self.unregister(&key, now_ms);
+        }
+    }
+
+    /// Doubt every registered entry's stored baseline, now and as further
+    /// keys register, for as long as this table lasts.
+    ///
+    /// For a store that may have lost the newest baselines it was given:
+    /// one that fell back to an older record, or found none. Its baselines
+    /// are then behind what was accepted before the restart, and every
+    /// counter in between would be taken again, captured frames included.
+    /// A doubted entry takes nothing until a counter resynchronization
+    /// sets a baseline the sender vouched for ([`RxWindow::verdict`]).
+    pub fn doubt_registered(&mut self) {
+        self.doubting = true;
+        for entry in self.registered.iter_mut() {
+            entry.doubted = true;
         }
     }
 
@@ -486,6 +535,48 @@ mod tests {
                 .get_or_insert_stranger(key(99), STRANGER_DISPLACEMENT_WINDOW_MS + 1)
                 .is_some()
         );
+    }
+
+    /// A doubted entry takes no counter its window would, until a
+    /// resynchronization sets its baseline; refusals stay refusals.
+    #[test]
+    fn a_doubted_entry_takes_nothing_until_a_baseline_is_adopted() {
+        let mut windows = RxWindows::<2, 2>::new();
+        windows.register(key(1), 0).unwrap();
+        let entry = windows.window_for_judging(&key(1), 0).err();
+        assert_eq!(entry, Some(NeedsRestore(key(1))));
+        windows.get_mut(&key(1)).unwrap().merge_stored(1_000, 0);
+        windows.doubt_registered();
+
+        let entry = windows.get_mut(&key(1)).unwrap();
+        assert!(entry.is_doubted());
+        assert_eq!(entry.verdict(1_001, &[1; 16], 1), ReplayVerdict::Stale);
+        assert_eq!(entry.verdict(1_000, &[1; 16], 1), ReplayVerdict::Replay);
+        assert_eq!(entry.verdict(1, &[1; 16], 1), ReplayVerdict::OutOfWindow);
+
+        entry.adopt_baseline(1_050, Some(&[2; 16]), 2);
+        assert!(!entry.is_doubted());
+        assert_eq!(entry.verdict(1_051, &[1; 16], 3), ReplayVerdict::Accept);
+        assert_eq!(entry.verdict(1_049, &[1; 16], 3), ReplayVerdict::Replay);
+    }
+
+    /// Keys registered after the doubt are doubted too, with no stored
+    /// baseline as with one. A key let go is not: it is never
+    /// resynchronized as a stranger.
+    #[test]
+    fn the_doubt_covers_later_registrations_and_ends_at_demotion() {
+        let mut windows = RxWindows::<2, 2>::new();
+        windows.doubt_registered();
+        windows.register(key(1), 0).unwrap();
+        let entry = windows.get_mut(&key(1)).unwrap();
+        entry.merge_stored(0, 0);
+        assert!(entry.is_doubted());
+        assert_eq!(entry.verdict(7, &[1; 16], 0), ReplayVerdict::Stale);
+
+        windows.unregister(&key(1), 1);
+        let entry = windows.get_mut(&key(1)).unwrap();
+        assert!(!entry.is_doubted());
+        assert_eq!(entry.verdict(7, &[1; 16], 1), ReplayVerdict::Accept);
     }
 
     #[test]

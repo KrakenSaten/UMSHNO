@@ -169,6 +169,15 @@ pub async fn bring_up(
         hooks,
     )
     .await;
+    // Before the pump takes its first frame: a counter journal that lost
+    // its newest record restored RX baselines that may be behind frames
+    // already accepted, and each peer must resynchronize first.
+    if umsh_ulcp_runtime::node_counters::recovery(counters)
+        .await
+        .rx_in_doubt()
+    {
+        parts.mac.doubt_stored_rx_counters().await;
+    }
     spawner.spawn(node_pump_task(parts.host, parts.mac).unwrap());
     spawner.spawn(
         node_identity_blob_task(

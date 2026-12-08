@@ -5105,6 +5105,128 @@ fn receive_and_collect(
     (delivered, queued)
 }
 
+/// A MAC whose store restored `remote`'s receive baseline at 1,000 and
+/// was then doubted, as after a counter-journal fallback: frames up to
+/// some counter past 1,000 were taken before the restart, and the
+/// baseline that recorded them was lost.
+fn doubted_peer() -> (TestMac, DummyIdentity, PairwiseKeys, umsh_core::NodeHint) {
+    let mut mac = make_mac();
+    let local_id = mac.add_identity(DummyIdentity::new([0x10; 32])).unwrap();
+    let remote = DummyIdentity::new([0xAB; 32]);
+    let dst_hint = mac
+        .identity(local_id)
+        .unwrap()
+        .identity()
+        .public_key()
+        .hint();
+    mac.counter_store()
+        .loaded
+        .borrow_mut()
+        .insert(rx_store_key(remote.public_key()), 1_000);
+    mac.doubt_stored_rx_counters();
+    let keys = rx_test_peer(&mut mac, local_id, &remote);
+    assert_eq!(block_on(mac.load_all_persisted_rx_counters()).unwrap(), 1);
+    (mac, remote, keys, dst_hint)
+}
+
+/// A frame past a doubted baseline that asks for an ack is held while its
+/// sender vouches for it. The baseline its Frame Verified sets refuses
+/// every frame taken before the restart.
+#[test]
+fn a_doubted_baseline_takes_a_frame_once_its_sender_vouches_for_it() {
+    let (mut mac, remote, keys, dst_hint) = doubted_peer();
+    // Taken before the restart; the baseline that recorded it was lost.
+    mac.radio_mut().queue_received_unicast_with_counter(
+        &remote,
+        &keys,
+        &dst_hint,
+        b"captured",
+        true,
+        1_005,
+    );
+    let captured = mac.radio_mut().received.pop_back().unwrap().to_vec();
+
+    mac.radio_mut().queue_received_unicast_with_counter(
+        &remote,
+        &keys,
+        &dst_hint,
+        b"after the restart",
+        true,
+        1_200,
+    );
+    let mut delivered = false;
+    assert!(
+        block_on(mac.receive_one(|_, event| {
+            delivered |= matches!(event, MacEventRef::Received(_));
+        }))
+        .unwrap()
+    );
+    assert!(!delivered, "a frame past a doubted baseline waits");
+    let (nonce, _) = pop_verify_frame(&mut mac, &keys);
+    mac.radio_mut().queue_received_unicast_with_counter(
+        &remote,
+        &keys,
+        &dst_hint,
+        &frame_verified_payload(nonce),
+        true,
+        1_201,
+    );
+    let (delivered, _) = receive_and_collect(&mut mac);
+    assert_eq!(delivered, [b"after the restart".to_vec()]);
+
+    // Behind the new baseline, a replay asking for an ack is only asked
+    // about, as any frame outside the window is; its sender does not
+    // vouch for a frame it no longer has outstanding.
+    mac.radio_mut().queue_received_frame(&captured);
+    let (delivered, _) = receive_and_collect(&mut mac);
+    assert!(delivered.is_empty(), "replayed");
+    mac.radio_mut()
+        .queue_received_unicast_with_counter(&remote, &keys, &dst_hint, b"in step", false, 1_202);
+    let (delivered, _) = receive_and_collect(&mut mac);
+    assert_eq!(delivered, [b"in step".to_vec()]);
+}
+
+/// A frame past a doubted baseline that asks for no ack is dropped behind
+/// an Echo Request; the answer sets the baseline.
+#[test]
+fn a_doubted_baseline_resynchronizes_on_a_frame_without_an_ack() {
+    let (mut mac, remote, keys, dst_hint) = doubted_peer();
+    mac.radio_mut().queue_received_unicast_with_counter(
+        &remote,
+        &keys,
+        &dst_hint,
+        b"captured",
+        false,
+        1_005,
+    );
+    let captured = last_queued_received(&mac);
+    assert!(!block_on(mac.receive_one(|_, _| {})).unwrap());
+    let queued = mac
+        .tx_queue_mut()
+        .pop_next()
+        .expect("a doubted baseline should prompt an echo request");
+    let request = decrypt_unicast_payload(queued.frame.as_slice(), &keys);
+    let nonce = match request.as_slice() {
+        [payload_type, 4, a, b, c, d] if *payload_type == PayloadType::MacCommand as u8 => {
+            [*a, *b, *c, *d]
+        }
+        other => panic!("unexpected echo request payload: {other:?}"),
+    };
+
+    let response = encode_echo_command_payload(5, &nonce);
+    mac.radio_mut()
+        .queue_received_unicast_with_counter(&remote, &keys, &dst_hint, &response, false, 1_300);
+    let _ = receive_and_collect(&mut mac);
+
+    mac.radio_mut().queue_received_frame(&captured);
+    let (delivered, _) = receive_and_collect(&mut mac);
+    assert!(delivered.is_empty(), "replayed");
+    mac.radio_mut()
+        .queue_received_unicast_with_counter(&remote, &keys, &dst_hint, b"in step", false, 1_301);
+    let (delivered, _) = receive_and_collect(&mut mac);
+    assert_eq!(delivered, [b"in step".to_vec()]);
+}
+
 #[test]
 fn far_behind_ack_frame_is_held_and_verified() {
     let (mut mac, _, remote, _, keys, dst_hint) = desynchronized_peer();
