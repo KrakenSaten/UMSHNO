@@ -18,7 +18,7 @@
 	build-tbeam-supreme flash-tbeam-supreme \
 	build-tlora-pager flash-tlora-pager \
 	build-xiao-esp32s3 flash-xiao-esp32s3 \
-	build-tdeck flash-tdeck crate-notices crate-notices-check \
+	build-tdeck flash-tdeck build-tdeck-rift crate-notices crate-notices-check \
 	android-crate-notices android-crate-notices-check \
 	build-tdeck-keyboard flash-tdeck-keyboard backup-tdeck-keyboard test-tdeck-keyboard \
 	esp-toolchain-check espflash-check build-all-firmware \
@@ -484,6 +484,26 @@ flash-xiao-esp32s3: espflash-check build-xiao-esp32s3
 build-tdeck: esp-toolchain-check
 	$(ESP_ENV) cd firmware-esp32/firmware/tdeck && cargo build --release $(ESP32_CARGO_FLAGS)
 	$(ESP_ENV) python3 scripts/check_xtensa_stack.py $(ESP32S3_TARGET_DIR)/firmware-tdeck --reserve 32768 --communicator
+
+# The UMSHNO engine of RIFT's dual-mesh T-Deck, for the `app1` slot of
+# firmware-esp32/partitions-rift-dual.csv, with RIFT 2's interface built
+# from the pinned RIFT sources (`git submodule update --init
+# firmware-esp32/vendor/rift`). `RIFT_FEATURES=rift-dual` builds the boot
+# contract alone, over the communicator's own interface. It is RIFT's dual
+# build that writes the table and both engines, so there is no flash
+# target here. The app image is written beside the ELF and held to the
+# slot's size.
+RIFT_APP1_BYTES = 4456448
+RIFT_FEATURES ?= rift-dual,rift-ui
+TDECK_RIFT_BIN = $(ESP32S3_TARGET_DIR)/firmware-tdeck-rift.bin
+build-tdeck-rift: esp-toolchain-check espflash-check
+	$(ESP_ENV) cd firmware-esp32/firmware/tdeck && cargo build --release --features $(RIFT_FEATURES) $(ESP32_CARGO_FLAGS)
+	$(ESP_ENV) python3 scripts/check_xtensa_stack.py $(ESP32S3_TARGET_DIR)/firmware-tdeck --reserve 32768 \
+		$(if $(findstring rift-ui,$(RIFT_FEATURES)),--rift,--communicator)
+	espflash save-image --chip esp32s3 -s 16mb $(ESP32S3_TARGET_DIR)/firmware-tdeck $(TDECK_RIFT_BIN)
+	@size=$$(stat -c %s $(TDECK_RIFT_BIN) 2>/dev/null || stat -f %z $(TDECK_RIFT_BIN)); \
+	echo "rift: app image $$size of $(RIFT_APP1_BYTES) bytes in app1"; \
+	[ $$size -lt $(RIFT_APP1_BYTES) ] || { echo "rift: the image does not fit app1" >&2; exit 1; }
 
 # An image that does not answer the reset request needs download mode by
 # hand: hold the trackball down while pressing reset.

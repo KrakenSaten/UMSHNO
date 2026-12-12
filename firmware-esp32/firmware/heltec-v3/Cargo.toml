@@ -277,6 +277,15 @@ map-autopilot = ["gui-autopilot", "map-tiles"]
 # The autopilot's frames sampled by the second core, and logged by
 # program counter.
 gui-profile = ["gui-autopilot", "debug-log"]
+# The UMSHNO engine of RIFT's dual-mesh T-Deck: built for the `app1`
+# slot of partitions-rift-dual.csv, beside RIFT's MeshCore engine in
+# `app0`, and able to hand the board back to it through `otadata`.
+# T-Deck only.
+rift-dual = []
+# RIFT 2's interface, linked in from the pinned RIFT sources, in place of
+# the communicator's own; the communicator's node and chats stay. An
+# image with it confirms itself to the bootloader once it is up.
+rift-ui = ["rift-dual", "communicator"]
 
 [[bin]]
 name = "firmware-heltec-v3"
