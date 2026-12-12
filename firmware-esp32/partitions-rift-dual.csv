@@ -1,0 +1,30 @@
+# RIFT's dual-mesh partition table for the T-Deck (16 MB flash), copied
+# from KrakenSaten/RIFT `variants/lilygo_tdeck/partitions_rift_dual.csv`.
+# Every row here must stay identical to that file (names, types, subtypes,
+# offsets, sizes): the table is written by RIFT's dual build, and this
+# copy only describes it to UMSHNO's own tools.
+#
+# Two engines share the flash, and the bootloader's `otadata` record
+# chooses which one boots:
+#
+#   app0 (ota_0)  RIFT's MeshCore engine, with nvs and spiffs
+#   app1 (ota_1)  UMSHNO's engine (`make build-tdeck-rift`), with chat and umsh
+#
+# `umsh_bsp_esp32::flash_store` finds `chat` and `umsh` by label, so no
+# UMSHNO storage code depends on where they sit. Here `umsh` is at
+# 0xC80000, not at the end of flash as in partitions-umsh-communicator.csv:
+# 0xFF0000 is the MeshCore engine's coredump row.
+#
+# A device moving from partitions-umsh-communicator.csv to this table
+# keeps its identity and chats only if they are copied to their new
+# offsets first; no tool here does that.
+#
+# Name,   Type, SubType,   Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x640000,
+app1,     app,  ota_1,    0x650000, 0x440000,
+chat,     data, undefined,   0xA90000, 0x1F0000,
+umsh,     data, undefined,   0xC80000, 0x10000,
+spiffs,   data, spiffs,   0xc90000, 0x360000,
+coredump, data, coredump, 0xFF0000, 0x10000,

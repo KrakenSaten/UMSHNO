@@ -70,6 +70,20 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     unsafe { GlobalAlloc::dealloc(&EXTERNAL, ptr, layout) }
 }
 
+/// Zeroed PSRAM for RIFT 2, never freed: its canvas and its large state.
+/// Null when there is not enough.
+#[cfg(feature = "rift-ui")]
+pub(crate) fn rift_alloc(bytes: usize) -> *mut u8 {
+    let Ok(layout) = Layout::from_size_align(bytes.max(1), 8) else {
+        return core::ptr::null_mut();
+    };
+    let ptr = unsafe { EXTERNAL.alloc_caps(MemoryCapability::External.into(), layout) };
+    if !ptr.is_null() {
+        unsafe { ptr.write_bytes(0, layout.size()) };
+    }
+    ptr
+}
+
 // Private: callers cannot accidentally put synchronization/DMA objects here.
 unsafe fn storage<T>() -> *mut T {
     let ptr = unsafe { EXTERNAL.alloc_caps(MemoryCapability::External.into(), Layout::new::<T>()) }

@@ -36,6 +36,146 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("CARGO_FEATURE_RIFT_UI").is_some() {
+        rift::build();
+    }
+}
+
+/// RIFT 2's presentation layer for a UMSHNO engine, from the pinned RIFT
+/// sources in `firmware-esp32/vendor/rift`, built exactly as RIFT's
+/// `examples/companion_radio/ui-rift2/umsh/README.md` says: every
+/// `ui-rift2/R2*.cpp` but the MeshCore engine's model, the UMSHNO model and
+/// host, and the C library functions they use.
+mod rift {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// What `RIFT_VERSION` says in RIFT 2's About.
+    const VERSION: &str = "2.0.0-umshno";
+
+    pub fn build() {
+        let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        let root = manifest.join("../../vendor/rift");
+        let ui = root.join("examples/companion_radio/ui-rift2");
+        let kit = ui.join("umsh");
+        if !kit.join("r2_umsh_abi.h").exists() {
+            panic!(
+                "RIFT's sources are missing from {}: run `git submodule update --init firmware-esp32/vendor/rift`",
+                root.display()
+            );
+        }
+        println!("cargo:rerun-if-changed={}", ui.display());
+        println!("cargo:rerun-if-changed={}", kit.display());
+        println!("cargo:rerun-if-changed={}", kit.join("shim").display());
+        println!("cargo:rerun-if-env-changed=RIFT_CXX");
+        println!("cargo:rerun-if-env-changed=RIFT_CC");
+        println!("cargo:rerun-if-env-changed=RIFT_AR");
+        let cxx = tool("RIFT_CXX", "xtensa-esp32s3-elf-g++");
+        let cc = tool("RIFT_CC", "xtensa-esp32s3-elf-gcc");
+        let ar = tool("RIFT_AR", "xtensa-esp32s3-elf-ar");
+
+        let mut sources: Vec<PathBuf> = std::fs::read_dir(&ui)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("R2") && name.ends_with(".cpp") && name != "R2ModelDevice.cpp"
+            })
+            .collect();
+        sources.sort();
+        sources.push(kit.join("R2ModelUmsh.cpp"));
+        sources.push(kit.join("R2HostUmsh.cpp"));
+        for source in &sources {
+            println!("cargo:rerun-if-changed={}", source.display());
+        }
+
+        let mut screens = cc::Build::new();
+        screens
+            .cpp(true)
+            .no_default_flags(true)
+            .cargo_warnings(false)
+            .compiler(&cxx)
+            .archiver(&ar)
+            .files(&sources)
+            .include(kit.join("shim"))
+            .include(&ui)
+            // Last, and only for the header-only `helpers/UTF8Helpers.h`.
+            .include(root.join("src"));
+        for flag in [
+            "-std=gnu++17",
+            "-Os",
+            "-mlongcalls",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fno-threadsafe-statics",
+            "-fno-use-cxa-atexit",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-DRIFT_UMSH",
+            "-DMAX_GROUP_CHANNELS=40",
+        ] {
+            screens.flag(flag);
+        }
+        screens.flag(format!("-DRIFT_VERSION=\"{VERSION}\""));
+        screens.compile("r2umsh");
+
+        let libc = kit.join("r2_libc.c");
+        println!("cargo:rerun-if-changed={}", libc.display());
+        let mut c = cc::Build::new();
+        c.no_default_flags(true)
+            .cargo_warnings(false)
+            .compiler(&cc)
+            .archiver(&ar)
+            .file(&libc);
+        for flag in [
+            "-std=c11",
+            "-Os",
+            "-mlongcalls",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fno-builtin",
+            "-fno-tree-loop-distribute-patterns",
+        ] {
+            c.flag(flag);
+        }
+        c.compile("r2libc");
+
+        // Nothing in a Rust image runs static constructors or C++ start-up.
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        forbid_startup(
+            &tool("RIFT_NM", "xtensa-esp32s3-elf-nm"),
+            &out.join("libr2umsh.a"),
+        );
+    }
+
+    fn tool(variable: &str, default: &str) -> String {
+        std::env::var(variable).unwrap_or_else(|_| default.to_string())
+    }
+
+    fn forbid_startup(nm: &str, archive: &Path) {
+        let output = Command::new(nm)
+            .arg(archive)
+            .output()
+            .unwrap_or_else(|e| panic!("running {nm}: {e}"));
+        assert!(
+            output.status.success(),
+            "{nm} failed on {}",
+            archive.display()
+        );
+        let symbols = String::from_utf8_lossy(&output.stdout);
+        let found: Vec<&str> = symbols
+            .lines()
+            .filter(|line| {
+                ["_GLOBAL__sub_I", "__cxa_guard", "__cxa_atexit"]
+                    .iter()
+                    .any(|name| line.contains(name))
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "RIFT 2 needs C++ start-up support this image does not have: {found:?}"
+        );
+    }
 }
 
 fn git_path(name: &str) -> Option<String> {

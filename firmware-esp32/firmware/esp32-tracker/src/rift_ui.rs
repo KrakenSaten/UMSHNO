@@ -1,0 +1,475 @@
+//! RIFT 2's interface on the T-Deck's panel, in place of the communicator's
+//! own, over the same communicator node and chats.
+//!
+//! RIFT 2's presentation layer is C++ from the pinned RIFT sources, linked
+//! in by `firmware/tdeck/build.rs`. It draws into a canvas in PSRAM and
+//! calls back into this image through the `r2u_*` functions of
+//! [`crate::rift_abi`]; this task is the only caller of its `r2h_*` entry
+//! points. Nothing secret crosses: a channel is an index and a
+//! fingerprint, a peer its public key.
+use core::cell::RefCell;
+use core::ffi::c_char;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+
+use critical_section::Mutex;
+use embassy_futures::select::{Either4, select, select4};
+use embassy_time::{Duration, Instant, Timer};
+use heapless::Vec;
+use umsh_ux_communicator::input::{Arrow, Input, TouchPhase};
+use umsh_ux_communicator::model::{
+    ChannelChats, ChatId, ChatKind, Direction, MessageId, Node as _, NodeEvent, brightness_level,
+};
+
+use crate::board::display::{Area, Brightness, Display};
+use crate::communicator::{CHATS_CHANGED, INPUT, Node};
+use crate::heap::InPsram;
+use crate::{
+    BOOT_SPLASH_ACTIVE, DEVICE_LINK, DISPLAY_SHUTDOWN, DISPLAY_SHUTDOWN_DONE, STATS, debug_log,
+    input_gate, rift_dual,
+};
+
+const WIDTH: usize = 320;
+const HEIGHT: usize = 240;
+const _: () = assert!(crate::board::display::FRAME_BYTES == WIDTH * HEIGHT * 2);
+
+/// The most row spans one frame sends apart.
+const SPANS: usize = 8;
+/// How often RIFT 2 is ticked, as its ABI asks.
+const TICK: Duration = Duration::from_secs(1);
+/// The least time between frames.
+const FRAME_MIN_MS: u32 = 16;
+/// A touch that moves less than this is a tap (RIFT's `RIFT_TAP_SLOP_PX`).
+const TAP_SLOP: i32 = 6;
+/// Sent direct messages awaiting their delivery, for the trip time.
+const PENDING: usize = 16;
+
+/// RIFT 2's key codes (`r2_umsh_abi.h`).
+const K_LEFT: u8 = 0xB4;
+const K_UP: u8 = 0xB5;
+const K_DOWN: u8 = 0xB6;
+const K_RIGHT: u8 = 0xB7;
+const K_ENTER: u8 = 0x0D;
+const K_BACK: u8 = 0x08;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Span {
+    y0: i16,
+    y1: i16,
+}
+
+unsafe extern "C" {
+    fn r2h_begin(canvas: *mut u16) -> bool;
+    fn r2h_frame(force: bool, spans: *mut Span, max: i32, next_ms: *mut u32) -> i32;
+    fn r2h_key(key: u8);
+    fn r2h_tap(x: i32, y: i32);
+    fn r2h_drag(dy: i32);
+    fn r2h_tick();
+    fn r2h_incoming_channel(
+        channel_index: i32,
+        sender: *const c_char,
+        text: *const c_char,
+        hops: u8,
+    );
+    fn r2h_incoming_direct(key: *const u8, sender: *const c_char, text: *const c_char);
+    fn r2h_delivered(ticket: u32, trip_ms: u32);
+}
+
+// ─── What the `r2u_*` functions read ─────────────────────────────────────
+
+/// The node, once this task has started.
+static NODE: AtomicPtr<Node> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The channels' chats in the order RIFT 2 numbers them: by chat
+/// identifier, which counts up as chats are made, so a channel keeps its
+/// index while it is joined.
+static CHANNELS: Mutex<RefCell<ChannelChats>> = Mutex::new(RefCell::new(ChannelChats::new()));
+
+/// The installed MeshCore engine's version, as read at start.
+static MESHCORE: Mutex<RefCell<Option<[u8; 32]>>> = Mutex::new(RefCell::new(None));
+
+/// RIFT 2 asked to switch to MeshCore; this task carries it out.
+pub(crate) static SWITCH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// When the last frame was counted as heard, and the count then.
+pub(crate) static LAST_RX_MS: AtomicU32 = AtomicU32::new(0);
+static RX_SEEN: AtomicU32 = AtomicU32::new(0);
+/// The last received message's signal, in tenths, while one is known.
+pub(crate) static LAST_RSSI_X10: AtomicI32 = AtomicI32::new(0);
+pub(crate) static LAST_SNR_X10: AtomicI32 = AtomicI32::new(0);
+
+/// Direct messages sent and not yet settled: the message and when it went.
+static SENT: Mutex<RefCell<Vec<(MessageId, u32), PENDING>>> = Mutex::new(RefCell::new(Vec::new()));
+
+pub(crate) fn node() -> Option<&'static Node> {
+    // SAFETY: set once from a `&'static Node`, never cleared.
+    unsafe { NODE.load(Ordering::Acquire).as_ref() }
+}
+
+pub(crate) fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
+pub(crate) fn channel(index: usize) -> Option<ChatId> {
+    critical_section::with(|cs| CHANNELS.borrow_ref(cs).get(index).copied())
+}
+
+pub(crate) fn channel_count() -> usize {
+    critical_section::with(|cs| CHANNELS.borrow_ref(cs).len())
+}
+
+pub(crate) fn meshcore() -> Option<[u8; 32]> {
+    critical_section::with(|cs| *MESHCORE.borrow_ref(cs))
+}
+
+/// A direct message went: its ticket, by which RIFT 2 hears it arrived.
+pub(crate) fn sent(message: MessageId) -> u32 {
+    critical_section::with(|cs| {
+        let mut sent = SENT.borrow_ref_mut(cs);
+        if sent.is_full() {
+            sent.remove(0);
+        }
+        _ = sent.push((message, now_ms()));
+    });
+    ticket(message)
+}
+
+/// Never zero, which RIFT 2 reads as no ticket.
+fn ticket(message: MessageId) -> u32 {
+    message.wrapping_add(1).max(1)
+}
+
+/// Stable and non-zero for a channel's chat, and drawn from its chat
+/// identifier alone: nothing of the channel's key goes into it.
+pub(crate) fn fingerprint(chat: ChatId) -> u32 {
+    let mut x = chat ^ 0x9E37_79B9;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x.max(1)
+}
+
+fn refresh_channels(node: &Node) {
+    let mut chats = ChannelChats::new();
+    node.channel_chats(&mut chats);
+    chats.sort_unstable();
+    critical_section::with(|cs| *CHANNELS.borrow_ref_mut(cs) = chats);
+}
+
+// ─── The task ────────────────────────────────────────────────────────────
+
+#[embassy_executor::task]
+pub(crate) async fn task(
+    display: Display,
+    splash: umsh_ux_display_tracker::boot::BootSplash,
+    node: &'static Node,
+) {
+    InPsram(interface(display, splash, node)).await
+}
+
+async fn interface(
+    mut display: Display,
+    mut splash: umsh_ux_display_tracker::boot::BootSplash,
+    node: &'static Node,
+) {
+    let epoch = input_gate::interactive().await;
+    if let Some(deadline) = splash.next_deadline() {
+        Timer::at(Instant::from_millis(deadline)).await;
+    }
+    splash.dismiss();
+    BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
+
+    crate::communicator::prime(node).await;
+    NODE.store(core::ptr::from_ref(node).cast_mut(), Ordering::Release);
+    refresh_channels(node);
+    node.sort_peers();
+    let mut version = [0u8; 32];
+    if rift_dual::meshcore_info(&mut version) {
+        critical_section::with(|cs| *MESHCORE.borrow_ref_mut(cs) = Some(version));
+    }
+    RX_SEEN.store(
+        STATS.raw(umsh_ulcp::stats::Counter::RxPackets),
+        Ordering::Relaxed,
+    );
+
+    // Without a canvas there is no interface, and an image that never
+    // confirms itself goes back to MeshCore at the next reset.
+    let canvas = crate::external::rift_alloc(WIDTH * HEIGHT * 2).cast::<u16>();
+    if canvas.is_null() || !unsafe { r2h_begin(canvas) } {
+        debug_log(format_args!("rift: interface did not start"));
+        core::future::pending::<()>().await;
+    }
+    // SAFETY: the canvas is never freed, and RIFT 2 writes it only within
+    // `r2h_*` calls, all made from this task.
+    let pixels = unsafe { core::slice::from_raw_parts(canvas, WIDTH * HEIGHT) };
+
+    let _ = display
+        .set_brightness(Brightness::level(brightness_level(node.brightness())))
+        .await;
+    let mut touch = Touch::default();
+    let mut force = true;
+    let mut shown = false;
+    let mut confirmed = false;
+    let mut next_frame = Instant::now();
+    let mut next_tick = Instant::now() + TICK;
+
+    loop {
+        if Instant::now() >= next_frame || force {
+            let wait = draw(&mut display, pixels, force).await;
+            force = false;
+            next_frame = Instant::now() + Duration::from_millis(u64::from(wait));
+            if !shown {
+                let _ = display.set_display_on(true).await;
+                input_gate::shown(epoch);
+                shown = true;
+            }
+        }
+        if !confirmed && shown && umsh_ulcp_runtime::device_node::radio_enabled().is_some() {
+            rift_dual::confirm_healthy();
+            confirmed = true;
+        }
+
+        let woken = select4(
+            INPUT.receive(),
+            Timer::at(next_frame.min(next_tick)),
+            select(CHATS_CHANGED.wait(), DEVICE_LINK.ready()),
+            DISPLAY_SHUTDOWN.wait(),
+        )
+        .await;
+        match woken {
+            Either4::First(first) => {
+                let mut next = Some(first);
+                while let Some(input) = next {
+                    apply(input, &mut touch);
+                    next = INPUT.try_receive().ok();
+                }
+            }
+            Either4::Second(()) => {}
+            Either4::Third(_) => {}
+            Either4::Fourth(_) => {
+                let _ = display.sleep().await;
+                DISPLAY_SHUTDOWN_DONE.signal(());
+                core::future::pending::<()>().await;
+            }
+        }
+        if Instant::now() >= next_tick {
+            next_tick = Instant::now() + TICK;
+            heard();
+            unsafe { r2h_tick() };
+        }
+        node.pump();
+        while let Some(event) = node.next_event() {
+            take(node, event);
+        }
+        // Before the next frame, which would show the switch as refused.
+        if SWITCH_REQUESTED.swap(false, Ordering::AcqRel) && !rift_dual::switch_to_meshcore().await
+        {
+            debug_log(format_args!("rift: staying on UMSHNO"));
+            force = true;
+        }
+    }
+}
+
+/// Draws a frame if RIFT 2 has one, and sends the rows it changed. Returns
+/// how long until it wants drawing again.
+async fn draw(display: &mut Display, pixels: &[u16], force: bool) -> u32 {
+    let mut spans = [Span::default(); SPANS];
+    let mut wait = 0u32;
+    let count = unsafe { r2h_frame(force, spans.as_mut_ptr(), SPANS as i32, &mut wait) };
+    let count = usize::try_from(count).unwrap_or(0).min(SPANS);
+    if count > 0 {
+        let frame = display.color().bytes_mut();
+        let mut areas = [Area::default(); SPANS];
+        for (area, span) in areas.iter_mut().zip(&spans[..count]) {
+            let y0 = usize::try_from(span.y0).unwrap_or(0).min(HEIGHT);
+            let y1 = usize::try_from(span.y1).unwrap_or(0).clamp(y0, HEIGHT);
+            // The canvas is in native order, the panel's frame big-endian.
+            let rows = y0 * WIDTH..y1 * WIDTH;
+            for (bytes, pixel) in frame[rows.start * 2..rows.end * 2]
+                .chunks_exact_mut(2)
+                .zip(&pixels[rows])
+            {
+                bytes.copy_from_slice(&pixel.to_be_bytes());
+            }
+            *area = Area::new(0, y0 as u16, WIDTH as u16, (y1 - y0) as u16);
+        }
+        // A frame the panel refused is sent again whole with the next.
+        if display.present(&areas[..count]).await.is_err() {
+            let _ = display
+                .present(&[Area::new(0, 0, WIDTH as u16, HEIGHT as u16)])
+                .await;
+        }
+    }
+    wait.max(FRAME_MIN_MS)
+}
+
+/// Where a finger went down, and how far it has moved.
+#[derive(Default)]
+struct Touch {
+    last_y: i32,
+    travel: i32,
+}
+
+/// Hands RIFT 2 one input, as its keys, taps and drags.
+fn apply(input: Input, touch: &mut Touch) {
+    let key = |key: u8| unsafe { r2h_key(key) };
+    match input {
+        Input::Move(arrow) => key(match arrow {
+            Arrow::Up => K_UP,
+            Arrow::Down => K_DOWN,
+            Arrow::Left => K_LEFT,
+            Arrow::Right => K_RIGHT,
+        }),
+        Input::Turn(detents) => {
+            let code = if detents < 0 { K_UP } else { K_DOWN };
+            for _ in 0..detents.unsigned_abs() {
+                key(code);
+            }
+        }
+        Input::Press | Input::Enter => key(K_ENTER),
+        Input::Backspace => key(K_BACK),
+        Input::Space => key(b' '),
+        Input::Key { plain: c, .. } | Input::Character(c) => {
+            if let Ok(byte) = u8::try_from(u32::from(c))
+                && byte >= b' '
+            {
+                key(byte);
+            }
+        }
+        Input::Touch { phase, x, y, .. } => {
+            let (x, y) = (i32::from(x), i32::from(y));
+            match phase {
+                TouchPhase::Started => {
+                    *touch = Touch {
+                        last_y: y,
+                        travel: 0,
+                    }
+                }
+                TouchPhase::Moved => {
+                    let dy = y - touch.last_y;
+                    if dy != 0 {
+                        touch.travel += dy.abs();
+                        touch.last_y = y;
+                        unsafe { r2h_drag(dy) };
+                    }
+                }
+                TouchPhase::Ended if touch.travel <= TAP_SLOP => unsafe { r2h_tap(x, y) },
+                TouchPhase::Ended | TouchPhase::Cancelled => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Notes when the radio last heard a frame.
+fn heard() {
+    let count = STATS.raw(umsh_ulcp::stats::Counter::RxPackets);
+    if RX_SEEN.swap(count, Ordering::Relaxed) != count {
+        LAST_RX_MS.store(now_ms().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Takes one of the node's events to RIFT 2.
+fn take(node: &Node, event: NodeEvent) {
+    match event {
+        NodeEvent::Arrived { chat, message } => arrived(node, chat, message),
+        NodeEvent::Settled { chat, message } => settled(node, chat, message),
+        NodeEvent::ChatChanged(_) | NodeEvent::ChatRemoved(_) => refresh_channels(node),
+        NodeEvent::PeerChanged(_) | NodeEvent::PeerRemoved(_) => node.sort_peers(),
+        NodeEvent::Resync => {
+            refresh_channels(node);
+            node.sort_peers();
+        }
+        _ => {}
+    }
+}
+
+fn arrived(node: &Node, chat: ChatId, message: MessageId) {
+    let Some(received) = node.message(chat, message) else {
+        return;
+    };
+    if received.direction != Direction::Inbound || received.status.is_some() || received.deleted {
+        return;
+    }
+    let Some(summary) = node.chat(chat) else {
+        return;
+    };
+    let details = node.details(chat, message);
+    let hops = details.as_ref().and_then(|details| details.hops);
+    if let Some(details) = &details {
+        if let Some(rssi) = details.rssi {
+            LAST_RSSI_X10.store(i32::from(rssi) * 10, Ordering::Relaxed);
+        }
+        if let Some(snr) = details.snr {
+            LAST_SNR_X10.store(i32::from(snr), Ordering::Relaxed);
+        }
+    }
+    LAST_RX_MS.store(now_ms().max(1), Ordering::Relaxed);
+    let text: CText<512> = CText::new(&received.text);
+    match summary.kind {
+        ChatKind::Channel { .. } => {
+            let Some(index) = critical_section::with(|cs| {
+                CHANNELS.borrow_ref(cs).iter().position(|&c| c == chat)
+            }) else {
+                return;
+            };
+            let sender: CText<32> =
+                CText::new(received.sender.as_ref().map_or("", |sender| &sender.name));
+            // RIFT counts the repeaters between, UMSH the hops: one is
+            // heard directly.
+            let path = hops.map_or(0xFF, |hops| hops.saturating_sub(1).min(0x3F));
+            unsafe {
+                r2h_incoming_channel(index as i32, sender.as_ptr(), text.as_ptr(), path);
+            }
+        }
+        ChatKind::Peer { .. } => {
+            let Some(key) = node
+                .chat_peer(chat)
+                .and_then(|peer| node.peer_detail(peer))
+                .and_then(|detail| umsh_core::base58::decode(detail.address.as_bytes()).ok())
+            else {
+                return;
+            };
+            let key: [u8; 32] = key;
+            let sender: CText<40> = CText::new(&summary.name);
+            unsafe { r2h_incoming_direct(key.as_ptr(), sender.as_ptr(), text.as_ptr()) };
+        }
+    }
+}
+
+fn settled(node: &Node, chat: ChatId, message: MessageId) {
+    let Some(sent_at) = critical_section::with(|cs| {
+        let mut sent = SENT.borrow_ref_mut(cs);
+        let index = sent.iter().position(|&(id, _)| id == message)?;
+        Some(sent.remove(index).1)
+    }) else {
+        return;
+    };
+    if node
+        .message(chat, message)
+        .is_some_and(|sent| sent.delivery.delivered())
+    {
+        unsafe { r2h_delivered(ticket(message), now_ms().wrapping_sub(sent_at)) };
+    }
+}
+
+/// UTF-8 text, cut at a character to fit, and terminated.
+pub(crate) struct CText<const N: usize>([u8; N]);
+
+impl<const N: usize> CText<N> {
+    pub(crate) fn new(text: &str) -> Self {
+        let mut out = [0u8; N];
+        let mut end = text.len().min(N - 1);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        out[..end].copy_from_slice(&text.as_bytes()[..end]);
+        Self(out)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_char {
+        self.0.as_ptr().cast()
+    }
+}

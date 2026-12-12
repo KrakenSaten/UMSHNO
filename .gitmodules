@@ -1,0 +1,4 @@
+[submodule "firmware-esp32/vendor/rift"]
+	path = firmware-esp32/vendor/rift
+	url = https://github.com/KrakenSaten/RIFT.git
+	shallow = true

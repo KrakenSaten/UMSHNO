@@ -245,6 +245,15 @@ mod map_tiles;
 compile_error!("The communicator needs a color panel (`display-dcs`) and the input gate");
 #[cfg(all(feature = "communicator", not(feature = "psram")))]
 compile_error!("The communicator keeps its chats in PSRAM");
+// RIFT's dual-mesh T-Deck: this engine in `app1`, MeshCore in `app0`.
+#[cfg(feature = "rift-ui")]
+mod rift_abi;
+#[cfg(feature = "rift-dual")]
+mod rift_dual;
+#[cfg(feature = "rift-ui")]
+mod rift_ui;
+#[cfg(all(feature = "rift-dual", not(feature = "board-tdeck")))]
+compile_error!("`rift-dual` is RIFT's T-Deck layout: build it for the T-Deck");
 #[cfg(all(feature = "debug-log", any(feature = "wifi", feature = "communicator")))]
 mod memory_probe;
 #[cfg_attr(not(feature = "display"), path = "ui_headless.rs")]
@@ -345,7 +354,21 @@ const _: () = assert!(
 
 use journals::ProtoStore;
 
+#[cfg(not(feature = "rift-ui"))]
 esp_bootloader_esp_idf::esp_app_desc!();
+// RIFT's MeshCore engine recognizes its partner by this project name.
+#[cfg(feature = "rift-ui")]
+esp_bootloader_esp_idf::esp_app_desc!(
+    env!("CARGO_PKG_VERSION"),
+    "umshno-rift",
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
 
 // ─── Configuration ───────────────────────────────────────────────────────
 
@@ -4034,6 +4057,8 @@ async fn main(spawner: Spawner) {
     let flash = flash.multicore_auto_park();
     static FLASH: StaticCell<flash_store::Flash> = StaticCell::new();
     let flash: &'static flash_store::Flash = FLASH.init(flash_store::Flash::new(flash));
+    #[cfg(feature = "rift-dual")]
+    rift_dual::init(flash);
     // The communicator's chats keep a partition of their own, so that
     // their churn never crowds the journals.
     #[cfg(feature = "communicator")]
@@ -4701,7 +4726,10 @@ async fn main(spawner: Spawner) {
         #[cfg(all(feature = "communicator", not(feature = "map-tiles")))]
         let shown_tiles = &umsh_ux_communicator::model::NoTiles;
         if let Some((panel, splash)) = boot_display {
+            #[cfg(not(feature = "rift-ui"))]
             spawner.spawn(communicator::task(panel, splash, chat_node, shown_tiles).unwrap());
+            #[cfg(feature = "rift-ui")]
+            spawner.spawn(rift_ui::task(panel, splash, chat_node).unwrap());
         }
         #[cfg(feature = "map-tiles")]
         spawner.spawn(map_tiles::task(panel_spi, sd_cs, shown_tiles).unwrap());
