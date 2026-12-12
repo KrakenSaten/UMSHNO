@@ -25,7 +25,7 @@ use crate::communicator::{CHATS_CHANGED, INPUT, Node};
 use crate::heap::InPsram;
 use crate::{
     BOOT_SPLASH_ACTIVE, DEVICE_LINK, DISPLAY_SHUTDOWN, DISPLAY_SHUTDOWN_DONE, STATS, debug_log,
-    input_gate, rift_dual,
+    input_gate, rift_dual, rift_settings,
 };
 
 const WIDTH: usize = 320;
@@ -73,7 +73,14 @@ unsafe extern "C" {
     );
     fn r2h_incoming_direct(key: *const u8, sender: *const c_char, text: *const c_char);
     fn r2h_delivered(ticket: u32, trip_ms: u32);
+    fn r2h_notice(text: *const c_char, warn: bool);
 }
+
+/// How long a switch abandoned after the radio stopped stays on the panel
+/// before the reset into this engine.
+const ABANDONED_NOTICE: Duration = Duration::from_millis(2500);
+/// How many times confirming this image to the bootloader is tried.
+const CONFIRM_TRIES: u8 = 3;
 
 // ─── What the `r2u_*` functions read ─────────────────────────────────────
 
@@ -194,6 +201,8 @@ async fn interface(
         Ordering::Relaxed,
     );
 
+    // RIFT 2 reads its settings as it starts, so they are loaded first.
+    rift_settings::load().await;
     // Without a canvas there is no interface, and an image that never
     // confirms itself goes back to MeshCore at the next reset.
     let canvas = crate::external::rift_alloc(WIDTH * HEIGHT * 2).cast::<u16>();
@@ -212,6 +221,7 @@ async fn interface(
     let mut force = true;
     let mut shown = false;
     let mut confirmed = false;
+    let mut confirm_tries = 0u8;
     let mut next_frame = Instant::now();
     let mut next_tick = Instant::now() + TICK;
 
@@ -226,9 +236,17 @@ async fn interface(
                 shown = true;
             }
         }
-        if !confirmed && shown && umsh_ulcp_runtime::device_node::radio_enabled().is_some() {
-            rift_dual::confirm_healthy();
-            confirmed = true;
+        if !confirmed
+            && confirm_tries < CONFIRM_TRIES
+            && shown
+            && umsh_ulcp_runtime::device_node::radio_enabled().is_some()
+        {
+            confirm_tries += 1;
+            confirmed = rift_dual::confirm_healthy();
+            if !confirmed && confirm_tries == CONFIRM_TRIES {
+                notice(c"Not confirmed: next restart returns to MeshCore", true);
+                force = true;
+            }
         }
 
         let woken = select4(
@@ -263,13 +281,129 @@ async fn interface(
         while let Some(event) = node.next_event() {
             take(node, event);
         }
-        // Before the next frame, which would show the switch as refused.
-        if SWITCH_REQUESTED.swap(false, Ordering::AcqRel) && !rift_dual::switch_to_meshcore().await
-        {
-            debug_log(format_args!("rift: staying on UMSHNO"));
+        #[cfg(feature = "rift-qual")]
+        if qual_take(pixels).await {
             force = true;
         }
+        // A failed save stays due, and is tried again next time round.
+        rift_settings::save_if_dirty().await;
+        // Before the next frame, which shows what became of the switch.
+        if SWITCH_REQUESTED.swap(false, Ordering::AcqRel) {
+            // Display settings are not worth refusing a switch over, but
+            // they are worth one more try before it.
+            if !rift_settings::save_if_dirty().await {
+                debug_log(format_args!("rift: settings not saved before the switch"));
+            }
+            match rift_dual::switch_to_meshcore().await {
+                rift_dual::SwitchFailure::Refused(why) => {
+                    debug_log(format_args!("rift: staying on UMSHNO: {why}"));
+                    notice_str(why, true);
+                    force = true;
+                }
+                rift_dual::SwitchFailure::Abandoned(why) => {
+                    // The radio is stopped for good: say why, then start
+                    // this engine afresh, which starts its radio again.
+                    debug_log(format_args!("rift: switch abandoned: {why}"));
+                    notice_str(why, true);
+                    draw(&mut display, pixels, true).await;
+                    Timer::after(ABANDONED_NOTICE).await;
+                    esp_hal::system::software_reset();
+                }
+            }
+        }
     }
+}
+
+// ─── Hardware qualification (`rift-qual`), never in a release image ─────
+
+/// Keys typed from the host, and 0 for a panel dump.
+#[cfg(feature = "rift-qual")]
+static QUAL_IN: embassy_sync::channel::Channel<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    u8,
+    64,
+> = embassy_sync::channel::Channel::new();
+/// Where [`qual_feed`] is in ESC 'R' ('K' key | 'S').
+#[cfg(feature = "rift-qual")]
+static QUAL_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// Reads the wired transport's bytes for the host's keys and dump
+/// requests. ULCP frames are 0x7E-delimited, and these sequences are not
+/// inside one, so its decoder discards them as noise.
+#[cfg(feature = "rift-qual")]
+pub(crate) fn qual_feed(bytes: &[u8]) {
+    for &byte in bytes {
+        let state = QUAL_STATE.load(Ordering::Relaxed);
+        let next = match (state, byte) {
+            (_, 0x1B) => 1,
+            (1, b'R') => 2,
+            (2, b'K') => 3,
+            (2, b'S') => {
+                let _ = QUAL_IN.try_send(0);
+                0
+            }
+            (3, key) => {
+                let _ = QUAL_IN.try_send(key);
+                0
+            }
+            _ => 0,
+        };
+        QUAL_STATE.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Acts on what the host sent: keys pressed as typed, or the panel as
+/// text lines `RS<row>.<part> <hex>`, big-endian RGB565, 40 pixels a line.
+#[cfg(feature = "rift-qual")]
+async fn qual_take(pixels: &[u16]) -> bool {
+    let mut any = false;
+    while let Ok(byte) = QUAL_IN.try_receive() {
+        any = true;
+        if byte != 0 {
+            unsafe { r2h_key(byte) };
+            continue;
+        }
+        crate::debug_text("RIFTSHOT 320 240").await;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (y, row) in pixels.chunks(WIDTH).enumerate() {
+            for (part, run) in row.chunks(40).enumerate() {
+                let mut line = [0u8; 12 + 160];
+                let head = b"RS";
+                line[..2].copy_from_slice(head);
+                line[2] = b'0' + (y / 100) as u8;
+                line[3] = b'0' + (y / 10 % 10) as u8;
+                line[4] = b'0' + (y % 10) as u8;
+                line[5] = b'.';
+                line[6] = b'0' + part as u8;
+                line[7] = b' ';
+                let mut n = 8;
+                for &px in run {
+                    for byte in px.to_be_bytes() {
+                        line[n] = HEX[usize::from(byte >> 4)];
+                        line[n + 1] = HEX[usize::from(byte & 15)];
+                        n += 2;
+                    }
+                }
+                crate::debug_text(core::str::from_utf8(&line[..n]).unwrap_or("")).await;
+            }
+        }
+        crate::debug_text("RIFTSHOT END").await;
+    }
+    any
+}
+
+/// Shows `text` on RIFT 2's status strip; `warn` when something failed.
+fn notice(text: &core::ffi::CStr, warn: bool) {
+    unsafe { r2h_notice(text.as_ptr(), warn) };
+}
+
+/// [`notice`] for a Rust string, cut to what the strip holds.
+fn notice_str(text: &str, warn: bool) {
+    let mut line = [0u8; 72];
+    let n = text.len().min(line.len() - 1);
+    line[..n].copy_from_slice(&text.as_bytes()[..n]);
+    // SAFETY: terminated within `line`; RIFT copies it before returning.
+    unsafe { r2h_notice(line.as_ptr().cast(), warn) };
 }
 
 /// Draws a frame if RIFT 2 has one, and sends the rows it changed. Returns

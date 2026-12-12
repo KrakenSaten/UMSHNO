@@ -18,7 +18,7 @@ use crate::rift_ui::{self, node, now_ms};
 use crate::{BATTERY_CHARGE, BATTERY_LEVEL, BATTERY_MV, STATS};
 
 /// The version of `r2_umsh_abi.h` this implements.
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
 
 const SEND_FAILED: i32 = 0;
 const SEND_QUEUED: i32 = 1;
@@ -28,8 +28,28 @@ const GPS_ON: i32 = 2;
 
 /// RIFT's own display settings, the most it writes (`R2_CFG_MAX`). Kept in
 /// RAM alone for now: they last until the board restarts.
-const SETTINGS_MAX: usize = 1100;
+const SETTINGS_MAX: usize = crate::rift_settings::MAX;
+/// RIFT 2's settings record as it stands; `rift_settings` keeps it on flash.
 static SETTINGS: Mutex<RefCell<Vec<u8, SETTINGS_MAX>>> = Mutex::new(RefCell::new(Vec::new()));
+
+/// Replaces the settings record with what was saved, before RIFT 2 starts.
+pub(crate) fn replace_settings(record: &[u8]) {
+    critical_section::with(|cs| {
+        let mut settings = SETTINGS.borrow_ref_mut(cs);
+        settings.clear();
+        let _ = settings.extend_from_slice(&record[..record.len().min(SETTINGS_MAX)]);
+    });
+}
+
+/// Copies the settings record into `out`; its length.
+pub(crate) fn copy_settings(out: &mut [u8]) -> usize {
+    critical_section::with(|cs| {
+        let settings = SETTINGS.borrow_ref(cs);
+        let n = settings.len().min(out.len());
+        out[..n].copy_from_slice(&settings[..n]);
+        n
+    })
+}
 
 #[repr(C)]
 pub struct R2uRadio {
@@ -39,6 +59,7 @@ pub struct R2uRadio {
     cr: u8,
     tx_dbm: i8,
     region: [u8; 16],
+    enabled: bool,
 }
 
 /// Copies `text` into `out`, cut at a character to fit `cap` with its
@@ -199,6 +220,57 @@ pub unsafe extern "C" fn r2u_radio(out: *mut R2uRadio) -> bool {
     };
     out.region = [0; 16];
     unsafe { put(profile, out.region.as_mut_ptr().cast(), out.region.len()) };
+    out.enabled = radio.enabled;
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_profile_count() -> i32 {
+    node().map_or(0, |node| i32::try_from(node.profile_count()).unwrap_or(0))
+}
+
+/// # Safety
+/// `out` is null or points at `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_profile_name(index: i32, out: *mut c_char, cap: usize) -> bool {
+    let (Some(node), Ok(index)) = (node(), usize::try_from(index)) else {
+        return false;
+    };
+    let Some(name) = node.profile(index) else {
+        return false;
+    };
+    unsafe { put(name, out, cap) };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_profile_current() -> i32 {
+    match node().map(|node| node.radio().profile) {
+        Some(Profile::Vetted(index)) => i32::try_from(index).unwrap_or(-1),
+        _ => -1,
+    }
+}
+
+/// The node writes the profile to the device, which applies and keeps it,
+/// or refuses it; `r2u_radio` then says which.
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_set_profile(index: i32) -> bool {
+    let (Some(node), Ok(index)) = (node(), usize::try_from(index)) else {
+        return false;
+    };
+    if index >= node.profile_count() {
+        return false;
+    }
+    node.set_profile(index);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_set_radio_enabled(on: bool) -> bool {
+    let Some(node) = node() else {
+        return false;
+    };
+    node.set_radio_enabled(on);
     true
 }
 
@@ -474,11 +546,16 @@ pub unsafe extern "C" fn r2u_settings_write(buf: *const u8, len: i32) -> bool {
         return false;
     }
     let record = unsafe { core::slice::from_raw_parts(buf, len) };
-    critical_section::with(|cs| {
+    let kept = critical_section::with(|cs| {
         let mut settings = SETTINGS.borrow_ref_mut(cs);
         settings.clear();
         settings.extend_from_slice(record).is_ok()
-    })
+    });
+    // To flash from the interface task, between frames: not from here.
+    if kept {
+        crate::rift_settings::mark_dirty();
+    }
+    kept
 }
 
 #[unsafe(no_mangle)]
@@ -506,7 +583,8 @@ pub unsafe extern "C" fn r2u_meshcore_info(version: *mut c_char, cap: usize) -> 
 /// Asks the interface task to hand the board to MeshCore, which it does
 /// as soon as this call's frame returns: the frame counters flushed, the
 /// radio asleep, `otadata` changed, a reset. Refuses at once, returning
-/// false, when no MeshCore engine is installed.
+/// false, when no MeshCore engine is installed. A step that fails later
+/// is reported through `r2h_notice`, never passed over.
 #[unsafe(no_mangle)]
 pub extern "C" fn r2u_switch_to_meshcore() -> bool {
     if rift_ui::meshcore().is_none() {

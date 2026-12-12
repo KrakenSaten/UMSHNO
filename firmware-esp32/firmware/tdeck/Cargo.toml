@@ -357,6 +357,9 @@ embedded-io-async = { version = "0.7", default-features = false }
 # and `embedded-storage` impl come from umsh-bsp-esp32's esp-storage
 # dependency via feature unification.
 esp-storage = { version = "0.10", default-features = false, features = ["critical-section", "embedded-storage"] }
+# RIFT 2's settings record (`rift-ui`), written through umsh-bsp-esp32's
+# bounced flash.
+embedded-storage-async = "0.4"
 # umsh-node / umsh-sync use `alloc`. Its heap is not the global allocator:
 # `heap.rs` is, routing the communicator's allocations to PSRAM.
 esp-alloc = { version = "0.11", default-features = false, features = ["compat"] }

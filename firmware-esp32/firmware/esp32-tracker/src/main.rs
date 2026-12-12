@@ -251,6 +251,8 @@ mod rift_abi;
 #[cfg(feature = "rift-dual")]
 mod rift_dual;
 #[cfg(feature = "rift-ui")]
+mod rift_settings;
+#[cfg(feature = "rift-ui")]
 mod rift_ui;
 #[cfg(all(feature = "rift-dual", not(feature = "board-tdeck")))]
 compile_error!("`rift-dual` is RIFT's T-Deck layout: build it for the T-Deck");
@@ -452,6 +454,12 @@ const TX_PREAMBLE_SYMBOLS: u16 = 32;
 
 fn session_config() -> SessionConfig {
     let radio = radio_profile();
+    // What the PHY starts on after a reset. RIFT's dual T-Deck starts on a
+    // European profile rather than UMSH's North American default.
+    #[cfg(feature = "rift-dual")]
+    let start = rift_dual::default_profile();
+    #[cfg(not(feature = "rift-dual"))]
+    let start = umsh_ulcp::profiles::DEFAULT;
     SessionConfig {
         dev_version: DEV_VERSION,
         dev_model: Some(radio.model),
@@ -471,14 +479,16 @@ fn session_config() -> SessionConfig {
         // disabled until the host enables it.
         defaults: RadioSettings {
             enabled: false,
-            freq_khz: umsh_ulcp::profiles::DEFAULT.freq_khz,
-            bw_hz: umsh_ulcp::profiles::DEFAULT.bw_hz,
-            sf: umsh_ulcp::profiles::DEFAULT.sf,
-            cr_denom: umsh_ulcp::profiles::DEFAULT.cr_denom,
-            tx_power_dbm: umsh_ulcp::profiles::DEFAULT_TX_POWER_DBM
+            freq_khz: start.freq_khz,
+            bw_hz: start.bw_hz,
+            sf: start.sf,
+            cr_denom: start.cr_denom,
+            tx_power_dbm: start
+                .tx_power_dbm
+                .unwrap_or(umsh_ulcp::profiles::DEFAULT_TX_POWER_DBM)
                 .clamp(radio.min_tx_power_dbm, radio.max_tx_power_dbm),
         },
-        default_duty_limit: umsh_ulcp::profiles::DEFAULT.duty_limit,
+        default_duty_limit: start.duty_limit,
         duty: &DUTY_LEDGER,
         battery_diagnostics: if cfg!(feature = "board-tlora-pager") {
             umsh_ulcp::battery_diagnostics::Fields::DIAGNOSTICS
@@ -4043,6 +4053,12 @@ async fn main(spawner: Spawner) {
     let sampler = BatterySampler::new(peripherals.ADC1, peripherals.GPIO4);
 
     // ── Flash: discover the `umsh` partition (never hardcoded) ───────────
+    // Started by the MeshCore engine's restart, the second core is left
+    // clocked; esp-storage would refuse every write. See `rift_dual`.
+    #[cfg(feature = "rift-dual")]
+    if rift_dual::hold_app_cpu() {
+        println!("rift: second core left running by the last engine; held in reset");
+    }
     let (flash, partition) = flash_store::open_partition(peripherals.FLASH)
         .unwrap_or_else(|e| panic!("umsh partition not found: {e:?}"));
     println!(

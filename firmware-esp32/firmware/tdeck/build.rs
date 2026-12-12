@@ -36,6 +36,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RIFT_UMSH_PROFILE");
     if std::env::var_os("CARGO_FEATURE_RIFT_UI").is_some() {
         rift::build();
     }
