@@ -63,7 +63,7 @@ COMPONENTS: dict[str, list[str]] = {
     ],
     # ESP32 firmware on a pull request only when its own tree changes; the
     # full matrix runs on dispatch, tags, and the weekly schedule.
-    "esp32": ["firmware-esp32/*", "scripts/check_xtensa_stack.py"],
+    "esp32": ["firmware-esp32/*", "scripts/check_xtensa_stack.py", ".gitmodules"],
     # The Rust mobile core, built for iOS and tested on the host there.
     "ios": [
         "Cargo.toml",
