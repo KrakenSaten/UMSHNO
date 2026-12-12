@@ -286,6 +286,10 @@ rift-dual = []
 # the communicator's own; the communicator's node and chats stay. An
 # image with it confirms itself to the bootloader once it is up.
 rift-ui = ["rift-dual", "communicator"]
+# Hardware qualification of the above, never in a release image: the debug
+# log on USB, RIFT 2 keys typed from the host (ESC 'R' 'K' key) and the
+# panel dumped as text (ESC 'R' 'S'), both outside ULCP's HDLC frames.
+rift-qual = ["rift-ui", "debug-log"]
 
 [[bin]]
 name = "firmware-heltec-v2"
