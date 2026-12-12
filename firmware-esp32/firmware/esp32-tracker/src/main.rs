@@ -881,13 +881,14 @@ static BATTERY_ANNOUNCE: Watch<CriticalSectionRawMutex, board_battery::Reading, 
     feature = "debug-log",
     any(feature = "board-tlora-pager", feature = "board-tdeck")
 ))]
-const DEBUG_LINE_CAPACITY: usize = if cfg!(feature = "motion-qualification") {
-    176
-} else if cfg!(feature = "gui-autopilot") {
-    112
-} else {
-    64
-};
+const DEBUG_LINE_CAPACITY: usize =
+    if cfg!(any(feature = "motion-qualification", feature = "rift-qual")) {
+        176
+    } else if cfg!(feature = "gui-autopilot") {
+        112
+    } else {
+        64
+    };
 #[cfg(all(
     feature = "debug-log",
     not(any(feature = "board-tlora-pager", feature = "board-tdeck"))
@@ -924,6 +925,16 @@ const DEBUG_QUEUE_CAPACITY: usize = 32;
 static DEBUG_CH: Channel<CriticalSectionRawMutex, DebugLine, DEBUG_QUEUE_CAPACITY> = Channel::new();
 #[cfg(feature = "debug-log")]
 static DEBUG_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// One line of `text` on the debug log, waiting for room rather than
+/// dropping it: RIFT 2's panel dump (`rift-qual`) must arrive whole.
+#[cfg(feature = "rift-qual")]
+pub(crate) async fn debug_text(text: &str) {
+    let mut line = DebugLine::new();
+    let _ = line.push_str(&text[..text.len().min(DEBUG_LINE_CAPACITY - 2)]);
+    let _ = line.push_str("\r\n");
+    DEBUG_CH.send(line).await;
+}
 
 /// How many more lines the debug queue takes now.
 #[cfg(all(feature = "gui-profile", feature = "debug-log"))]
@@ -2922,6 +2933,8 @@ async fn input_pump(rx: &mut WiredRx) {
                 }
             }
             Ok(len) => {
+                #[cfg(feature = "rift-qual")]
+                rift_ui::qual_feed(&packet[..len]);
                 for &byte in &packet[..len] {
                     let bytes = match decoder.push(byte) {
                         None => continue,
