@@ -257,7 +257,15 @@ async fn interface(
             && umsh_ulcp_runtime::device_node::radio_enabled().is_some()
         {
             confirm_tries += 1;
-            confirmed = rift_dual::confirm_healthy();
+            match rift_dual::confirm_healthy().await {
+                Some(rift_dual::Confirmed::Yes) => confirmed = true,
+                Some(rift_dual::Confirmed::Repaired) => {
+                    confirmed = true;
+                    notice(c"A damaged boot record was replaced", false);
+                    force = true;
+                }
+                None => {}
+            }
             if !confirmed && confirm_tries == CONFIRM_TRIES {
                 notice(c"Not confirmed: next restart returns to MeshCore", true);
                 force = true;

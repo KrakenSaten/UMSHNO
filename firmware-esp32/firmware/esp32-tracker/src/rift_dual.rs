@@ -11,6 +11,12 @@
 //! - [`confirm_healthy`] tells the bootloader this image works, so that
 //!   it stops considering a rollback to MeshCore.
 //!
+//! Both write `otadata` by `umsh_tdeck_peripherals::otadata`'s rules, not
+//! the pinned `esp-bootloader-esp-idf`'s `Ota`, which gives up once either
+//! sector holds a damaged record and rewrites records in place: a record is
+//! only ever written whole into the sector that does not hold the
+//! bootloader's choice, and read back.
+//!
 //! Only RIFT 2's interface (`rift-ui`) switches or confirms. An image
 //! without it never confirms itself, so the bootloader returns to MeshCore
 //! at the next reset.
@@ -18,13 +24,14 @@
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use embassy_time::{Duration, with_timeout};
-use esp_bootloader_esp_idf::ota::{Ota, OtaImageState};
+use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::partitions::{
     self, AppPartitionSubType, DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionEntry,
     PartitionType,
 };
 use esp_storage::FlashStorage;
-use umsh_bsp_esp32::flash_store::Flash;
+use umsh_bsp_esp32::flash_store::{Bounced, Flash};
+use umsh_tdeck_peripherals::otadata::{self, Confirm, Record};
 
 use crate::debug_log;
 
@@ -128,15 +135,66 @@ fn ota_slots(driver: &mut FlashStorage<'static>) -> usize {
         .count()
 }
 
-/// Runs `operation` on the `otadata` record, or returns `None` when the
-/// table has none or its record cannot be read.
-fn with_ota<R>(operation: impl FnOnce(&mut Ota<'_, 'static>) -> R) -> Option<R> {
+/// `otadata` as it is now: where it starts, its two records, and how many
+/// app slots the table has. `None` when the table has no `otadata` or app
+/// slots, or flash could not be read: nothing is then written.
+struct OtaData {
+    at: u32,
+    records: [Record; 2],
+    slots: u32,
+}
+
+fn read_otadata() -> Option<OtaData> {
     flash()?.with(|driver| {
-        let slots = ota_slots(driver);
+        let slots = ota_slots(driver) as u32;
         let entry = find(driver, PartitionType::Data(DataPartitionSubType::Ota))?;
-        let mut ota = Ota::new(entry.as_flash_region(driver), slots).ok()?;
-        Some(operation(&mut ota))
+        let at = entry.offset();
+        if slots == 0 || entry.len() < 2 * otadata::SECTOR {
+            return None;
+        }
+        let mut region = entry.as_flash_region(driver);
+        let mut raw = [[0u8; otadata::RECORD]; 2];
+        for (sector, raw) in raw.iter_mut().enumerate() {
+            region.read(sector as u32 * otadata::SECTOR, raw).ok()?;
+        }
+        let records = [Record::read(&raw[0]), Record::read(&raw[1])];
+        for (sector, record) in records.iter().enumerate() {
+            if *record == Record::Invalid {
+                debug_log(format_args!(
+                    "rift: otadata sector {sector} is damaged; the loader passes it over"
+                ));
+            }
+        }
+        Some(OtaData { at, records, slots })
     })
+}
+
+/// Writes `write` into its sector - erased, written, read back - and says
+/// whether the sector now holds exactly that record. The other sector, which
+/// holds the choice in force, is not touched either way.
+async fn write_otadata(at: u32, write: &otadata::Write) -> bool {
+    let Some(flash) = flash() else {
+        return false;
+    };
+    let sector = at + write.sector as u32 * otadata::SECTOR;
+    let mut bounced = Bounced::new(flash);
+    let mut back = [0u8; otadata::RECORD];
+    let ok = bounced
+        .erase(sector, sector + otadata::SECTOR)
+        .await
+        .is_ok()
+        && bounced.write(sector, &write.record).await.is_ok()
+        && bounced.read(sector, &mut back).await.is_ok()
+        && back == write.record;
+    debug_log(format_args!(
+        "rift: otadata sector {} {} record {} state {} (was {:?})",
+        write.sector,
+        if ok { "holds" } else { "did NOT take" },
+        write.seq,
+        write.state,
+        write.replaces
+    ));
+    ok
 }
 
 /// The MeshCore engine's slot: true when `ota_0` begins with an ESP
@@ -216,8 +274,13 @@ pub(crate) enum SwitchFailure {
 ///    MeshCore takes the SX1262; otherwise [`SwitchFailure::Abandoned`],
 ///    and `otadata` is left choosing this engine;
 /// 4. `ota_0` is chosen in `otadata` and marked new, so that the
-///    bootloader's rollback applies to it; otherwise
-///    [`SwitchFailure::Abandoned`].
+///    bootloader's rollback applies to it: one record, written into the
+///    sector that does not hold the choice in force; otherwise
+///    [`SwitchFailure::Abandoned`], and this engine's choice still stands.
+///
+/// `otadata` is read, and the record planned, before step 2: one that
+/// cannot be read is [`SwitchFailure::Refused`]. A damaged sector is the one
+/// written.
 ///
 /// Then the board resets, and this never returns.
 pub(crate) async fn switch_to_meshcore() -> SwitchFailure {
@@ -226,6 +289,16 @@ pub(crate) async fn switch_to_meshcore() -> SwitchFailure {
         debug_log(format_args!("rift: no usable MeshCore image; staying"));
         return SwitchFailure::Refused("MeshCore image failed its check");
     }
+    // Planned before anything stops: a record that cannot be read refuses
+    // the switch with the radio still running.
+    let Some(ota) = read_otadata() else {
+        debug_log(format_args!("rift: otadata unreadable; staying"));
+        return SwitchFailure::Refused("Boot record could not be read");
+    };
+    let Ok(write) = otadata::choose(&ota.records, 0, ota.slots, otadata::state::NEW) else {
+        debug_log(format_args!("rift: no record can choose MeshCore; staying"));
+        return SwitchFailure::Refused("Boot record has no room left");
+    };
     debug_log(format_args!("rift: switching to MeshCore"));
     // What the mesh has accepted is kept, as for any restart - and here a
     // flush that fails or never answers stops the switch: the counters
@@ -244,56 +317,62 @@ pub(crate) async fn switch_to_meshcore() -> SwitchFailure {
         ));
         return SwitchFailure::Abandoned("Radio did not stop: restarting UMSHNO");
     }
-    let chosen = with_ota(|ota| {
-        ota.set_current_app_partition(AppPartitionSubType::Ota0)?;
-        ota.set_current_ota_state(OtaImageState::New)
-    });
-    match chosen {
-        Some(Ok(())) => {
-            debug_log(format_args!("rift: MeshCore chosen; restarting"));
-            esp_hal::system::software_reset()
-        }
-        other => {
-            debug_log(format_args!("rift: otadata refused MeshCore ({other:?})"));
-            SwitchFailure::Abandoned("Boot choice not saved: restarting")
-        }
+    if write_otadata(ota.at, &write).await {
+        debug_log(format_args!("rift: MeshCore chosen; restarting"));
+        esp_hal::system::software_reset()
     }
+    // The choice in force is untouched: the restart is into this engine.
+    SwitchFailure::Abandoned("Boot choice not saved: restarting")
 }
 
-/// Tells the bootloader this image works: when `otadata` selects the slot
-/// running now and holds it as new or pending verification, it becomes
-/// valid. Does nothing otherwise, and nothing the second time.
+/// What [`confirm_healthy`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Confirmed {
+    /// Confirmed now, or nothing to confirm.
+    Yes,
+    /// Confirmed now, and the record written replaced a damaged one.
+    Repaired,
+}
+
+/// Tells the bootloader this image works: when `otadata` chooses the slot
+/// running now and holds it as new or pending verification, a new record
+/// choosing it, marked valid, goes into the other sector. Does nothing
+/// otherwise, and nothing the second time.
 ///
-/// False when the record could not be read or written, so that the caller
+/// `None` when the record could not be read or written, so that the caller
 /// can try again: an image left pending is rolled back at the next reset.
-pub(crate) fn confirm_healthy() -> bool {
+pub(crate) async fn confirm_healthy() -> Option<Confirmed> {
     let Some(running) = running_slot() else {
         debug_log(format_args!(
             "rift: could not confirm (booted slot unknown)"
         ));
-        return false;
+        return None;
     };
-    let outcome = with_ota(|ota| -> Result<bool, partitions::Error> {
-        if ota.current_app_partition()? != running {
-            return Ok(false);
-        }
-        match ota.current_ota_state()? {
-            OtaImageState::New | OtaImageState::PendingVerify => {
-                ota.set_current_ota_state(OtaImageState::Valid)?;
-                Ok(true)
+    let running = match running {
+        AppPartitionSubType::Ota0 => 0,
+        AppPartitionSubType::Ota1 => 1,
+        _ => return Some(Confirmed::Yes),
+    };
+    let Some(ota) = read_otadata() else {
+        debug_log(format_args!("rift: could not confirm (otadata unreadable)"));
+        return None;
+    };
+    match otadata::confirm(&ota.records, running, ota.slots) {
+        Ok(Confirm::NotChosen | Confirm::Done) => Some(Confirmed::Yes),
+        Ok(Confirm::Write(write)) => {
+            if !write_otadata(ota.at, &write).await {
+                return None;
             }
-            _ => Ok(false),
-        }
-    });
-    match outcome {
-        Some(Ok(true)) => {
             debug_log(format_args!("rift: image confirmed"));
-            true
+            Some(if write.replaces == Record::Invalid {
+                Confirmed::Repaired
+            } else {
+                Confirmed::Yes
+            })
         }
-        Some(Ok(false)) => true,
-        other => {
-            debug_log(format_args!("rift: could not confirm ({other:?})"));
-            false
+        Err(error) => {
+            debug_log(format_args!("rift: could not confirm ({error:?})"));
+            None
         }
     }
 }
