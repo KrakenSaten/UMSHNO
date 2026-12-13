@@ -149,10 +149,13 @@ pub fn lan_buffers() -> &'static mut super::lan::Buffers {
 
 #[cfg(feature = "display-dcs")]
 pub fn display_frame() -> &'static mut [u8; crate::board::display::FRAME_BYTES] {
+    // Word-aligned, so that pixels can be written into it two at a time.
+    #[repr(C, align(4))]
+    struct Frame([u8; crate::board::display::FRAME_BYTES]);
     unsafe {
-        let ptr = storage::<[u8; crate::board::display::FRAME_BYTES]>();
+        let ptr = storage::<Frame>();
         ptr.write_bytes(0, 1);
-        &mut *ptr
+        &mut *ptr.cast::<[u8; crate::board::display::FRAME_BYTES]>()
     }
 }
 

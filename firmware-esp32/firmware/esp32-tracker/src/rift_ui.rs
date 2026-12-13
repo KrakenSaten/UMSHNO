@@ -226,6 +226,9 @@ async fn interface(
         .await;
     let mut touch = Touch::default();
     let mut force = true;
+    // Input was handed to RIFT 2 and is not drawn yet. RIFT 2 marks what
+    // input changes, so the frame drawn for it sends only changed rows.
+    let mut input_taken = false;
     let mut shown = false;
     let mut confirmed = false;
     let mut confirm_tries = 0u8;
@@ -233,9 +236,14 @@ async fn interface(
     let mut next_tick = Instant::now() + TICK;
 
     loop {
-        if Instant::now() >= next_frame || force {
+        // Input is drawn at once, as MeshCore's loop draws a key in the turn
+        // that takes it: waiting for the next scheduled frame, which RIFT 2
+        // puts up to a second away on a still screen, left a key that long
+        // before it showed.
+        if Instant::now() >= next_frame || force || input_taken {
             let wait = draw(&mut display, pixels, force).await;
             force = false;
+            input_taken = false;
             next_frame = Instant::now() + Duration::from_millis(u64::from(wait));
             if !shown {
                 let _ = display.set_display_on(true).await;
@@ -270,6 +278,9 @@ async fn interface(
                     apply(input, &mut touch);
                     next = INPUT.try_receive().ok();
                 }
+                input_taken = true;
+                #[cfg(feature = "rift-qual")]
+                perf::input();
             }
             Either4::Second(()) => {}
             Either4::Third(_) => {}
@@ -289,11 +300,17 @@ async fn interface(
             take(node, event);
         }
         #[cfg(feature = "rift-qual")]
-        if qual_take(pixels).await {
-            force = true;
+        match qual_take(pixels).await {
+            QualTaken::Nothing => {}
+            QualTaken::Keys => input_taken = true,
+            QualTaken::Dump => force = true,
         }
-        // A failed save stays due, and is tried again next time round.
-        rift_settings::save_if_dirty().await;
+        // A failed save stays due, and is tried again next time round. Not
+        // while input waits to be drawn: the flash write would hold up the
+        // frame that shows it, and the save follows in the next turn.
+        if !input_taken {
+            rift_settings::save_if_dirty().await;
+        }
         // Before the next frame, which shows what became of the switch.
         if SWITCH_REQUESTED.swap(false, Ordering::AcqRel) {
             // Display settings are not worth refusing a switch over, but
@@ -356,8 +373,21 @@ pub(crate) fn qual_feed(bytes: &[u8]) {
                 QUAL_MEMORY.store(true, Ordering::Relaxed);
                 0
             }
+            (2, b'P') => {
+                perf::REPORT.store(true, Ordering::Relaxed);
+                0
+            }
             (3, key) => {
-                let _ = QUAL_IN.try_send(key);
+                perf::key_arrived();
+                // As the board's own keys go: through the input gate, as
+                // the communicator's inputs. Keys the board has no input
+                // for go to RIFT 2 directly.
+                match qual_input(key) {
+                    Some(input) => input_gate::finish_gesture(input, input_gate::start_gesture()),
+                    None => {
+                        let _ = QUAL_IN.try_send(key);
+                    }
+                }
                 0
             }
             _ => 0,
@@ -366,11 +396,37 @@ pub(crate) fn qual_feed(bytes: &[u8]) {
     }
 }
 
+/// The board's input for a RIFT 2 key code, where it has one.
+#[cfg(feature = "rift-qual")]
+fn qual_input(key: u8) -> Option<Input> {
+    Some(match key {
+        K_UP => Input::Move(Arrow::Up),
+        K_DOWN => Input::Move(Arrow::Down),
+        K_LEFT => Input::Move(Arrow::Left),
+        K_RIGHT => Input::Move(Arrow::Right),
+        K_ENTER => Input::Enter,
+        K_BACK => Input::Backspace,
+        b' ' => Input::Space,
+        0x21..=0x7E => Input::Character(char::from(key)),
+        _ => return None,
+    })
+}
+
 /// Acts on what the host sent: keys pressed as typed, or the panel as
 /// text lines `RS<row>.<part> <hex>`, big-endian RGB565, 40 pixels a line.
 #[cfg(feature = "rift-qual")]
-async fn qual_take(pixels: &[u16]) -> bool {
-    let mut any = false;
+enum QualTaken {
+    Nothing,
+    Keys,
+    Dump,
+}
+
+#[cfg(feature = "rift-qual")]
+async fn qual_take(pixels: &[u16]) -> QualTaken {
+    let mut any = QualTaken::Nothing;
+    if perf::REPORT.swap(false, Ordering::Relaxed) {
+        perf::report();
+    }
     if QUAL_MEMORY.swap(false, Ordering::Relaxed) {
         // The least stack left since the last report (or the interface's
         // start), then since boot; and the internal heap.
@@ -396,11 +452,15 @@ async fn qual_take(pixels: &[u16]) -> bool {
         }
     }
     while let Ok(byte) = QUAL_IN.try_receive() {
-        any = true;
         if byte != 0 {
             unsafe { r2h_key(byte) };
+            perf::input();
+            if matches!(any, QualTaken::Nothing) {
+                any = QualTaken::Keys;
+            }
             continue;
         }
+        any = QualTaken::Dump;
         crate::debug_text("RIFTSHOT 320 240").await;
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for (y, row) in pixels.chunks(WIDTH).enumerate() {
@@ -449,23 +509,30 @@ fn notice_str(text: &str, warn: bool) {
 async fn draw(display: &mut Display, pixels: &[u16], force: bool) -> u32 {
     let mut spans = [Span::default(); SPANS];
     let mut wait = 0u32;
+    #[cfg(feature = "rift-qual")]
+    let started = Instant::now();
     let count = unsafe { r2h_frame(force, spans.as_mut_ptr(), SPANS as i32, &mut wait) };
     let count = usize::try_from(count).unwrap_or(0).min(SPANS);
+    #[cfg(feature = "rift-qual")]
+    let rendered = Instant::now();
+    #[cfg(feature = "rift-qual")]
+    let mut copied = rendered;
     if count > 0 {
         let frame = display.color().bytes_mut();
         let mut areas = [Area::default(); SPANS];
         for (area, span) in areas.iter_mut().zip(&spans[..count]) {
             let y0 = usize::try_from(span.y0).unwrap_or(0).min(HEIGHT);
             let y1 = usize::try_from(span.y1).unwrap_or(0).clamp(y0, HEIGHT);
-            // The canvas is in native order, the panel's frame big-endian.
             let rows = y0 * WIDTH..y1 * WIDTH;
-            for (bytes, pixel) in frame[rows.start * 2..rows.end * 2]
-                .chunks_exact_mut(2)
-                .zip(&pixels[rows])
-            {
-                bytes.copy_from_slice(&pixel.to_be_bytes());
-            }
+            to_panel_order(
+                &pixels[rows.clone()],
+                &mut frame[rows.start * 2..rows.end * 2],
+            );
             *area = Area::new(0, y0 as u16, WIDTH as u16, (y1 - y0) as u16);
+        }
+        #[cfg(feature = "rift-qual")]
+        {
+            copied = Instant::now();
         }
         // A frame the panel refused is sent again whole with the next.
         if display.present(&areas[..count]).await.is_err() {
@@ -474,7 +541,163 @@ async fn draw(display: &mut Display, pixels: &[u16], force: bool) -> u32 {
                 .await;
         }
     }
+    #[cfg(feature = "rift-qual")]
+    perf::frame(started, rendered, copied, &spans[..count]);
     wait.max(FRAME_MIN_MS)
+}
+
+/// What the bench reads of the interface's responsiveness (`rift-qual`):
+/// from a key reaching this image to the end of the transfer of the first
+/// frame drawn after it, and what each frame cost.
+#[cfg(feature = "rift-qual")]
+mod perf {
+    use super::{Instant, Mutex, RefCell, Span, debug_log};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// The host asked for the report (ESC 'R' 'P').
+    pub(super) static REPORT: AtomicBool = AtomicBool::new(false);
+    /// When the oldest key not yet on the panel arrived, in microseconds
+    /// (wrapping); 0 for none.
+    static KEY_AT: AtomicU32 = AtomicU32::new(0);
+
+    #[derive(Default, Clone, Copy)]
+    struct Stat {
+        n: u32,
+        sum: u64,
+        max: u32,
+    }
+    impl Stat {
+        fn add(&mut self, us: u64) {
+            let us = us.min(u64::from(u32::MAX)) as u32;
+            self.n += 1;
+            self.sum += u64::from(us);
+            self.max = self.max.max(us);
+        }
+        fn mean(&self) -> u32 {
+            if self.n == 0 {
+                0
+            } else {
+                (self.sum / u64::from(self.n)) as u32
+            }
+        }
+    }
+    #[derive(Default)]
+    struct Perf {
+        latency: Stat,
+        render: Stat,
+        copy: Stat,
+        present: Stat,
+        rows: u32,
+        calls: u32,
+        /// When the oldest input taken and not yet drawn was taken.
+        pending: Option<u32>,
+    }
+    static PERF: Mutex<RefCell<Option<Perf>>> = Mutex::new(RefCell::new(None));
+
+    fn with<R>(f: impl FnOnce(&mut Perf) -> R) -> R {
+        critical_section::with(|cs| f(PERF.borrow_ref_mut(cs).get_or_insert_with(Perf::default)))
+    }
+
+    fn now() -> u32 {
+        (Instant::now().as_micros() as u32).max(1)
+    }
+
+    /// A key from the host reached this image.
+    pub(super) fn key_arrived() {
+        let _ = KEY_AT.compare_exchange(0, now(), Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Inputs were handed to RIFT 2.
+    pub(super) fn input() {
+        let at = match KEY_AT.swap(0, Ordering::AcqRel) {
+            0 => now(),
+            at => at,
+        };
+        with(|p| {
+            p.pending.get_or_insert(at);
+        });
+    }
+
+    /// A call of `r2h_frame` and what followed it.
+    pub(super) fn frame(started: Instant, rendered: Instant, copied: Instant, spans: &[Span]) {
+        let done = Instant::now();
+        let render = (rendered - started).as_micros();
+        with(|p| {
+            p.calls += 1;
+            // A call with nothing to draw returns in a few microseconds.
+            let drew = !spans.is_empty() || render > 300;
+            if !drew {
+                return;
+            }
+            p.render.add(render);
+            if !spans.is_empty() {
+                p.copy.add((copied - rendered).as_micros());
+                p.present.add((done - copied).as_micros());
+                p.rows += spans
+                    .iter()
+                    .map(|s| u32::try_from(s.y1 - s.y0).unwrap_or(0))
+                    .sum::<u32>();
+            }
+            if let Some(at) = p.pending.take() {
+                p.latency
+                    .add(u64::from((done.as_micros() as u32).wrapping_sub(at)));
+            }
+        });
+    }
+
+    /// Prints what was measured since the last report, and starts again.
+    pub(super) fn report() {
+        let p = with(|p| {
+            let pending = p.pending;
+            let out = core::mem::take(p);
+            p.pending = pending;
+            out
+        });
+        debug_log(format_args!(
+            "RIFTPERF k={} lm={} lx={} d={} rm={} rx={} s={} r={} cm={} cx={} xm={} xx={} c={} f={}",
+            p.latency.n,
+            p.latency.mean(),
+            p.latency.max,
+            p.render.n,
+            p.render.mean(),
+            p.render.max,
+            p.present.n,
+            p.rows,
+            p.copy.mean(),
+            p.copy.max,
+            p.present.mean(),
+            p.present.max,
+            p.calls,
+            esp_hal::clock::cpu_clock().as_mhz(),
+        ));
+    }
+}
+
+/// The canvas is in native (little-endian) order, the panel's frame
+/// big-endian. Both are in PSRAM, where every access counts, so two pixels
+/// go across in one 32-bit word when both sides are word-aligned, as the
+/// canvas and the frame are; otherwise one at a time.
+fn to_panel_order(pixels: &[u16], frame: &mut [u8]) {
+    debug_assert_eq!(frame.len(), pixels.len() * 2);
+    // SAFETY: any bit pattern is a valid u32 and u8; `align_to` keeps the
+    // views within the slices.
+    let (head, words, tail) = unsafe { pixels.align_to::<u32>() };
+    let (frame_head, frame_words, frame_tail) = unsafe { frame.align_to_mut::<u32>() };
+    if head.is_empty()
+        && tail.is_empty()
+        && frame_head.is_empty()
+        && frame_tail.is_empty()
+        && words.len() == frame_words.len()
+    {
+        for (out, &pair) in frame_words.iter_mut().zip(words) {
+            // [lo0 hi0 lo1 hi1] in memory becomes [hi0 lo0 hi1 lo1].
+            *out = ((pair & 0x00FF_00FF) << 8) | ((pair >> 8) & 0x00FF_00FF);
+        }
+        return;
+    }
+    for (bytes, pixel) in frame.chunks_exact_mut(2).zip(pixels) {
+        bytes.copy_from_slice(&pixel.to_be_bytes());
+    }
 }
 
 /// Where a finger went down, and how far it has moved.
