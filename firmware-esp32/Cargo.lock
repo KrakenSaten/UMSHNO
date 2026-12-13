@@ -1860,6 +1860,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-hal-bus",
  "embedded-io-async 0.7.0",
+ "embedded-storage-async",
  "embedded-tls",
  "esp-alloc",
  "esp-bootloader-esp-idf",
