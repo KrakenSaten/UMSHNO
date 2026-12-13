@@ -110,7 +110,7 @@ pub(crate) static INBOX: Inbox<CriticalSectionRawMutex> = Inbox::new();
 pub(crate) static INPUT: Channel<CriticalSectionRawMutex, Input, 16> = Channel::new();
 
 /// The chats have changed, and the node holds events for the interface.
-static CHATS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub(crate) static CHATS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// The chats: what reaches [`INBOX`], fed to the node, the node's timers,
 /// and what it sends through the device node.
@@ -126,6 +126,8 @@ pub(crate) async fn chats(node: &'static Node, mesh: crate::device_node::DeviceN
     .await
 }
 
+// RIFT 2's interface (`rift-ui`) takes this one's place.
+#[cfg_attr(feature = "rift-ui", allow(dead_code))]
 #[embassy_executor::task]
 pub(crate) async fn task(
     display: Display,
@@ -465,7 +467,7 @@ async fn interface(
 /// shows the device's name and brightness rather than defaults. A session
 /// not serving within [`PRIME_WAIT`] is shown with defaults, which its
 /// answers replace as they come.
-async fn prime(node: &Node) {
+pub(crate) async fn prime(node: &Node) {
     let deadline = Instant::now() + PRIME_WAIT;
     while !node.primed() && Instant::now() < deadline {
         node.pump();
@@ -584,7 +586,7 @@ fn link_readings() -> Links {
 /// When the clock next turns to a new minute, while it is known.
 /// Plays what the theme has `cue` play at `volume`, on the board's
 /// speaker.
-fn chime(cue: umsh_ux_communicator::model::Cue, volume: u8) {
+pub(crate) fn chime(cue: umsh_ux_communicator::model::Cue, volume: u8) {
     let request = crate::audio_stream::Request {
         choice: umsh_sound::Theme::DEFAULT.choice(cue),
         volume,

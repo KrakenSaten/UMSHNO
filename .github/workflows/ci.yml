@@ -597,19 +597,36 @@ jobs:
             build-tlora-pager,
             build-xiao-esp32s3,
             build-tdeck,
+            build-tdeck-rift,
             build-tdeck-keyboard,
           ]
     steps:
       - uses: actions/checkout@v4
 
+      # The UMSHNO engine of RIFT's dual-mesh T-Deck links RIFT 2's interface
+      # from the pinned RIFT revision, and its target writes the app image
+      # with espflash, so the slot's size is checked on the image itself.
+      - if: matrix.make_target == 'build-tdeck-rift'
+        run: git submodule update --init --depth 1 firmware-esp32/vendor/rift
+      - if: matrix.make_target == 'build-tdeck-rift'
+        run: |
+          curl -sSLf -o "$RUNNER_TEMP/espflash.zip"             https://github.com/esp-rs/espflash/releases/download/v4.7.0/espflash-x86_64-unknown-linux-gnu.zip
+          unzip -q -o "$RUNNER_TEMP/espflash.zip" -d "$RUNNER_TEMP/espflash"
+          install -m755 "$RUNNER_TEMP/espflash/espflash" /usr/local/bin/espflash
+          espflash --version
+
       # espup resolves the "latest" Xtensa Rust release through the GitHub API,
       # which 403s from Actions runners when unauthenticated (shared runner IPs
       # are aggressively rate-limited). espup reads GITHUB_TOKEN and its docs
       # recommend setting it in CI. The action itself declares no token input,
-      # so it goes in the step env. If the lookup is still flaky, pin the
-      # `version:` input to skip the API call entirely.
+      # so it goes in the step env.
+      #
+      # The release is pinned, so that a new one is adopted on purpose: the
+      # cargo of 1.100.0.0 rejects `trim-paths = "macro"`, which
+      # firmware-esp32/.cargo/config.toml sets.
       - uses: esp-rs/xtensa-toolchain@v1.7.0
         with:
+          version: "1.97.0.0"
           ldproxy: false
           buildtargets: esp32,esp32s3
         env:

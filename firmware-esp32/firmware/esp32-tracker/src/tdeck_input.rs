@@ -324,7 +324,12 @@ async fn keyboard_task(bus: &'static board::I2cBus) {
 const KEYBOARD_START: Instant = Instant::from_millis(500);
 /// How often the keyboard is read while lit: often enough that two keys
 /// in quick succession are both seen (it holds only the last).
+#[cfg(not(feature = "rift-ui"))]
 const KEYBOARD_PERIOD: Duration = Duration::from_millis(30);
+/// Under RIFT 2's interface, as often as RIFT's MeshCore engine reads the
+/// same keyboard, so that a key is no slower to show on either engine.
+#[cfg(feature = "rift-ui")]
+const KEYBOARD_PERIOD: Duration = Duration::from_millis(20);
 /// The wait before the controller is tried again after a failure: it
 /// doubles while failures repeat, and a display wake cuts it short.
 const KEYBOARD_RETRY_FIRST: Duration = Duration::from_millis(250);

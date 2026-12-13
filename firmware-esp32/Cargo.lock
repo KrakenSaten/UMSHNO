@@ -1846,6 +1846,7 @@ name = "firmware-tdeck"
 version = "0.1.0"
 dependencies = [
  "bt-hci",
+ "cc",
  "critical-section",
  "edge-mdns",
  "embassy-embedded-hal 0.6.0",
@@ -1859,6 +1860,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-hal-bus",
  "embedded-io-async 0.7.0",
+ "embedded-storage-async",
  "embedded-tls",
  "esp-alloc",
  "esp-bootloader-esp-idf",

@@ -39,6 +39,9 @@ PROLOGUE_LINES = 8
 # matched as mangled, where a path's identifiers appear whole.
 COMMUNICATOR_TASK = re.compile(r"11TaskStorage.*12communicator11___task_task.*4poll")
 COMMUNICATOR_APP = re.compile(r"8external12communicator")
+# The same for RIFT 2's interface (`rift-ui`), which must reach its frame.
+RIFT_TASK = re.compile(r"11TaskStorage.*7rift_ui11___task_task.*4poll")
+RIFT_FRAME = re.compile(r"^r2h_frame$")
 # What the main stack needs beyond the task's deepest path. Interrupts run on
 # whatever stack they land on: one, and a higher priority one preempting it,
 # reach about 1.25 KiB each with their trap frames, and startup and the
@@ -231,24 +234,35 @@ def deepest_path(graph, root):
     return path, set(deepest)
 
 
-def communicator_path(program):
-    """The communicator task's deepest path: from its poll, so that the
+def interface_path(program, task, reaches, what):
+    """The interface task's deepest path: from its poll, so that the
     frames under the constructor count and the redraw path, which does not
     pass through the constructor, is walked too.
 
     A task the graph cannot follow would pass with a path of one frame, so
-    one that no longer reaches the constructor is an error, not a pass.
+    one that no longer reaches `reaches` (`what`) is an error, not a pass.
     """
     graph = {function.address: function for function in program}
     root = next((function for function in program
-                 if COMMUNICATOR_TASK.search(function.name)), None)
+                 if task.search(function.name)), None)
     if root is None:
-        raise SystemExit("stack check: communicator task not found")
+        raise SystemExit("stack check: interface task not found")
     path, reached = deepest_path(graph, root.address)
-    if not any(COMMUNICATOR_APP.search(graph[address].name) for address in reached):
-        raise SystemExit("stack check: communicator task does not reach "
-                         "external::communicator; the call graph is incomplete")
+    if not any(reaches.search(graph[address].name) for address in reached):
+        raise SystemExit(f"stack check: interface task does not reach "
+                         f"{what}; the call graph is incomplete")
     return path
+
+
+def communicator_path(program):
+    """The communicator task's deepest path."""
+    return interface_path(program, COMMUNICATOR_TASK, COMMUNICATOR_APP,
+                          "external::communicator")
+
+
+def rift_path(program):
+    """RIFT 2's interface task's deepest path."""
+    return interface_path(program, RIFT_TASK, RIFT_FRAME, "r2h_frame")
 
 
 def demangle(cxxfilt, names):
@@ -330,12 +344,14 @@ def main():
     parser.add_argument("--communicator", action="store_true",
                         help="also require the communicator task's deepest call path, "
                              f"plus {PATH_MARGIN} bytes, to fit the main stack")
+    parser.add_argument("--rift", action="store_true",
+                        help="the same for RIFT 2's interface task (`rift-ui`)")
     args = parser.parse_args()
     cxxfilt = args.cxxfilt or re.sub(r"objdump$", "c++filt", args.objdump)
     symbols = subprocess.check_output([args.objdump, "-t", args.elf], text=True)
     available = stack_size(symbols)
     tables = frozenset()
-    if args.communicator:
+    if args.communicator or args.rift:
         dump = subprocess.check_output([args.objdump, "-s", "-j", ".rodata", args.elf], text=True)
         tables = frozenset(code_words(dump.splitlines()))
     with subprocess.Popen([args.objdump, "-d", "--no-show-raw-insn", args.elf],
@@ -350,7 +366,12 @@ def main():
     # Only the startup path's stages and what fails are named.
     failing = [(name, size) for name, size in frames if size + args.reserve > available]
     candidates = construction_candidates(frames)
-    path = communicator_path(program) if args.communicator else []
+    if args.communicator:
+        path = communicator_path(program)
+    elif args.rift:
+        path = rift_path(program)
+    else:
+        path = []
     names = demangle(cxxfilt, sorted({name for name, _ in failing + candidates + path}))
     failures = [(names[name], size) for name, size in failing]
     candidates = [(names[name], size) for name, size in candidates]
@@ -371,7 +392,7 @@ def main():
     if path:
         path_size = sum(size for _, size in path)
         spare = available - path_size - PATH_MARGIN
-        needed = (f"communicator path of {len(path)} calls: {path_size} bytes + "
+        needed = (f"{'RIFT 2' if args.rift else 'communicator'} path of {len(path)} calls: {path_size} bytes + "
                   f"{PATH_MARGIN} margin")
         if spare < 0:
             print(f"stack check FAILED: {needed} > {available} byte main stack, "

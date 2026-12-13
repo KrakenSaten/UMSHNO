@@ -245,6 +245,17 @@ mod map_tiles;
 compile_error!("The communicator needs a color panel (`display-dcs`) and the input gate");
 #[cfg(all(feature = "communicator", not(feature = "psram")))]
 compile_error!("The communicator keeps its chats in PSRAM");
+// RIFT's dual-mesh T-Deck: this engine in `app1`, MeshCore in `app0`.
+#[cfg(feature = "rift-ui")]
+mod rift_abi;
+#[cfg(feature = "rift-dual")]
+mod rift_dual;
+#[cfg(feature = "rift-ui")]
+mod rift_settings;
+#[cfg(feature = "rift-ui")]
+mod rift_ui;
+#[cfg(all(feature = "rift-dual", not(feature = "board-tdeck")))]
+compile_error!("`rift-dual` is RIFT's T-Deck layout: build it for the T-Deck");
 #[cfg(all(feature = "debug-log", any(feature = "wifi", feature = "communicator")))]
 mod memory_probe;
 #[cfg_attr(not(feature = "display"), path = "ui_headless.rs")]
@@ -345,7 +356,21 @@ const _: () = assert!(
 
 use journals::ProtoStore;
 
+#[cfg(not(feature = "rift-ui"))]
 esp_bootloader_esp_idf::esp_app_desc!();
+// RIFT's MeshCore engine recognizes its partner by this project name.
+#[cfg(feature = "rift-ui")]
+esp_bootloader_esp_idf::esp_app_desc!(
+    env!("CARGO_PKG_VERSION"),
+    "umshno-rift",
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
 
 // ─── Configuration ───────────────────────────────────────────────────────
 
@@ -429,6 +454,12 @@ const TX_PREAMBLE_SYMBOLS: u16 = 32;
 
 fn session_config() -> SessionConfig {
     let radio = radio_profile();
+    // What the PHY starts on after a reset. RIFT's dual T-Deck starts on a
+    // European profile rather than UMSH's North American default.
+    #[cfg(feature = "rift-dual")]
+    let start = rift_dual::default_profile();
+    #[cfg(not(feature = "rift-dual"))]
+    let start = umsh_ulcp::profiles::DEFAULT;
     SessionConfig {
         dev_version: DEV_VERSION,
         dev_model: Some(radio.model),
@@ -448,14 +479,16 @@ fn session_config() -> SessionConfig {
         // disabled until the host enables it.
         defaults: RadioSettings {
             enabled: false,
-            freq_khz: umsh_ulcp::profiles::DEFAULT.freq_khz,
-            bw_hz: umsh_ulcp::profiles::DEFAULT.bw_hz,
-            sf: umsh_ulcp::profiles::DEFAULT.sf,
-            cr_denom: umsh_ulcp::profiles::DEFAULT.cr_denom,
-            tx_power_dbm: umsh_ulcp::profiles::DEFAULT_TX_POWER_DBM
+            freq_khz: start.freq_khz,
+            bw_hz: start.bw_hz,
+            sf: start.sf,
+            cr_denom: start.cr_denom,
+            tx_power_dbm: start
+                .tx_power_dbm
+                .unwrap_or(umsh_ulcp::profiles::DEFAULT_TX_POWER_DBM)
                 .clamp(radio.min_tx_power_dbm, radio.max_tx_power_dbm),
         },
-        default_duty_limit: umsh_ulcp::profiles::DEFAULT.duty_limit,
+        default_duty_limit: start.duty_limit,
         duty: &DUTY_LEDGER,
         battery_diagnostics: if cfg!(feature = "board-tlora-pager") {
             umsh_ulcp::battery_diagnostics::Fields::DIAGNOSTICS
@@ -848,13 +881,14 @@ static BATTERY_ANNOUNCE: Watch<CriticalSectionRawMutex, board_battery::Reading, 
     feature = "debug-log",
     any(feature = "board-tlora-pager", feature = "board-tdeck")
 ))]
-const DEBUG_LINE_CAPACITY: usize = if cfg!(feature = "motion-qualification") {
-    176
-} else if cfg!(feature = "gui-autopilot") {
-    112
-} else {
-    64
-};
+const DEBUG_LINE_CAPACITY: usize =
+    if cfg!(any(feature = "motion-qualification", feature = "rift-qual")) {
+        176
+    } else if cfg!(feature = "gui-autopilot") {
+        112
+    } else {
+        64
+    };
 #[cfg(all(
     feature = "debug-log",
     not(any(feature = "board-tlora-pager", feature = "board-tdeck"))
@@ -891,6 +925,16 @@ const DEBUG_QUEUE_CAPACITY: usize = 32;
 static DEBUG_CH: Channel<CriticalSectionRawMutex, DebugLine, DEBUG_QUEUE_CAPACITY> = Channel::new();
 #[cfg(feature = "debug-log")]
 static DEBUG_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// One line of `text` on the debug log, waiting for room rather than
+/// dropping it: RIFT 2's panel dump (`rift-qual`) must arrive whole.
+#[cfg(feature = "rift-qual")]
+pub(crate) async fn debug_text(text: &str) {
+    let mut line = DebugLine::new();
+    let _ = line.push_str(&text[..text.len().min(DEBUG_LINE_CAPACITY - 2)]);
+    let _ = line.push_str("\r\n");
+    DEBUG_CH.send(line).await;
+}
 
 /// How many more lines the debug queue takes now.
 #[cfg(all(feature = "gui-profile", feature = "debug-log"))]
@@ -2889,6 +2933,8 @@ async fn input_pump(rx: &mut WiredRx) {
                 }
             }
             Ok(len) => {
+                #[cfg(feature = "rift-qual")]
+                rift_ui::qual_feed(&packet[..len]);
                 for &byte in &packet[..len] {
                     let bytes = match decoder.push(byte) {
                         None => continue,
@@ -4020,6 +4066,12 @@ async fn main(spawner: Spawner) {
     let sampler = BatterySampler::new(peripherals.ADC1, peripherals.GPIO4);
 
     // ── Flash: discover the `umsh` partition (never hardcoded) ───────────
+    // Started by the MeshCore engine's restart, the second core is left
+    // clocked; esp-storage would refuse every write. See `rift_dual`.
+    #[cfg(feature = "rift-dual")]
+    if rift_dual::hold_app_cpu() {
+        println!("rift: second core left running by the last engine; held in reset");
+    }
     let (flash, partition) = flash_store::open_partition(peripherals.FLASH)
         .unwrap_or_else(|e| panic!("umsh partition not found: {e:?}"));
     println!(
@@ -4034,6 +4086,8 @@ async fn main(spawner: Spawner) {
     let flash = flash.multicore_auto_park();
     static FLASH: StaticCell<flash_store::Flash> = StaticCell::new();
     let flash: &'static flash_store::Flash = FLASH.init(flash_store::Flash::new(flash));
+    #[cfg(feature = "rift-dual")]
+    rift_dual::init(flash);
     // The communicator's chats keep a partition of their own, so that
     // their churn never crowds the journals.
     #[cfg(feature = "communicator")]
@@ -4701,7 +4755,10 @@ async fn main(spawner: Spawner) {
         #[cfg(all(feature = "communicator", not(feature = "map-tiles")))]
         let shown_tiles = &umsh_ux_communicator::model::NoTiles;
         if let Some((panel, splash)) = boot_display {
+            #[cfg(not(feature = "rift-ui"))]
             spawner.spawn(communicator::task(panel, splash, chat_node, shown_tiles).unwrap());
+            #[cfg(feature = "rift-ui")]
+            spawner.spawn(rift_ui::task(panel, splash, chat_node).unwrap());
         }
         #[cfg(feature = "map-tiles")]
         spawner.spawn(map_tiles::task(panel_spi, sd_cs, shown_tiles).unwrap());
