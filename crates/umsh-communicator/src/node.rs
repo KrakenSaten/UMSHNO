@@ -462,6 +462,20 @@ impl<P: LocalPort, S: ChatStore> CommunicatorNode<P, S> {
             .peers(self.clock.now_ms(), self.clock.wall())
     }
 
+    /// Every node the device keeps, saved or only heard, the most recently
+    /// heard first, with whole keys and numbers (see [`crate::KnownNode`]).
+    pub fn known_nodes(&self) -> alloc::vec::Vec<crate::KnownNode> {
+        self.chats
+            .borrow()
+            .known_nodes(self.clock.now_ms(), self.clock.wall())
+    }
+
+    /// Every channel the device holds, by its chat and the identifier its
+    /// frames carry (see [`crate::HeldChannel`]): never its key.
+    pub fn held_channels(&self) -> alloc::vec::Vec<crate::HeldChannel> {
+        self.chats.borrow().held_channels()
+    }
+
     /// Whether every setting has been read from the device once.
     pub fn primed(&self) -> bool {
         self.settings.borrow().primed()

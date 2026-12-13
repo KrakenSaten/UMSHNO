@@ -1503,3 +1503,88 @@ async fn this_devices_own_list_is_read_here() {
         })
         .await;
 }
+
+/// What the device knows, as plain facts for a host that is not a screen:
+/// a node heard is listed by its whole key, with how it was heard, and a
+/// channel held by its chat and the identifier its frames carry, never its
+/// key. (`CommunicatorNode::known_nodes`, `CommunicatorNode::held_channels`.)
+#[tokio::test(flavor = "current_thread")]
+async fn known_nodes_and_held_channels_are_plain_facts() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), far.id());
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            while bob.node.next_event().is_some() {}
+
+            // Alice keeps Bob as a saved peer; Bob answers her, so she hears
+            // him directly.
+            bob.mesh.peer(alice.key).await.unwrap();
+            phone_inserts(&alice.sim, prop::DEV_PEERS, &bob.key.0);
+            alice.node.pump();
+            let chat = alice
+                .node
+                .direct_chat(&address(&bob.key), "Bob", &alice.node.avatar())
+                .unwrap();
+            alice
+                .node
+                .send(chat.id, "Meet at the ridge", None, false)
+                .unwrap();
+            let mut arrived = None;
+            until("the message did not arrive", || {
+                while let Some(event) = bob.node.next_event() {
+                    if let NodeEvent::Arrived { chat, .. } = event {
+                        arrived = Some(chat);
+                    }
+                }
+                arrived.is_some()
+            })
+            .await;
+            let answer = bob
+                .node
+                .send(arrived.unwrap(), "On my way", None, false)
+                .unwrap();
+            until("the answer was not delivered", || {
+                while alice.node.next_event().is_some() {}
+                bob.node
+                    .message(arrived.unwrap(), answer.id)
+                    .unwrap()
+                    .delivery
+                    == Delivery::Delivered
+            })
+            .await;
+
+            // Bob, to Alice: his whole key, saved, heard just now over one
+            // radio link, with the signal of a direct reception.
+            let known = alice.node.known_nodes();
+            let heard = known
+                .iter()
+                .find(|node| node.key == bob.key.0)
+                .expect("Bob is known by his whole key");
+            assert!(heard.peer.is_some(), "Bob is saved");
+            assert_eq!(heard.hops, Some(1));
+            assert!(heard.heard_ago_s.is_some_and(|ago| ago < 60));
+            assert!(heard.rssi_dbm.is_some() && heard.snr_centibels.is_some());
+            assert!(!heard.forwards);
+
+            // Every channel held is listed by its chat; the well-known
+            // public channel is known by its key, and its identifier is
+            // the one its frames carry.
+            let held = alice.node.held_channels();
+            let mut chats = umsh_ux_communicator::model::ChannelChats::new();
+            alice.node.channel_chats(&mut chats);
+            assert_eq!(held.len(), chats.len());
+            for channel in &held {
+                assert!(chats.contains(&channel.chat));
+            }
+            let public = umsh::node::Channel::named("public").unwrap();
+            assert!(held.iter().filter(|channel| channel.public).count() <= 1);
+            if let Some(channel) = held.iter().find(|channel| channel.public) {
+                assert_eq!(&channel.channel_id, &public.channel_id().0);
+            }
+        })
+        .await;
+}

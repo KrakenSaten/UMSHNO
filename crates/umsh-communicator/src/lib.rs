@@ -63,7 +63,7 @@ pub use record::{
 pub use store::ChatStore;
 
 #[cfg(feature = "node")]
-pub use chat::ChannelCrypto;
+pub use chat::{ChannelCrypto, HeldChannel, KnownNode};
 #[cfg(feature = "node")]
 pub use node::{Clock, CommunicatorNode};
 #[cfg(feature = "node")]

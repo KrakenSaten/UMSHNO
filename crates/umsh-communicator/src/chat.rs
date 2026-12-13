@@ -50,6 +50,7 @@ use crate::store::ChatStore;
 use crate::task::Command;
 
 mod channels;
+mod directory;
 mod neighbors;
 mod peers;
 mod places;
@@ -58,6 +59,7 @@ mod routes;
 mod shown;
 
 pub(crate) use channels::Joined;
+pub use directory::{HeldChannel, KnownNode};
 pub(crate) use peers::short_age;
 pub(crate) use places::Gathered;
 
