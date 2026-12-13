@@ -213,6 +213,13 @@ async fn interface(
     // SAFETY: the canvas is never freed, and RIFT 2 writes it only within
     // `r2h_*` calls, all made from this task.
     let pixels = unsafe { core::slice::from_raw_parts(canvas, WIDTH * HEIGHT) };
+    // The least stack left so far, through bring-up; the stack is painted
+    // again, so that what the interface uses is measured apart.
+    #[cfg(feature = "debug-log")]
+    debug_log(format_args!(
+        "rift: started, stack free={}",
+        crate::memory_probe::take()
+    ));
 
     let _ = display
         .set_brightness(Brightness::level(brightness_level(node.brightness())))
@@ -323,9 +330,12 @@ static QUAL_IN: embassy_sync::channel::Channel<
     u8,
     64,
 > = embassy_sync::channel::Channel::new();
-/// Where [`qual_feed`] is in ESC 'R' ('K' key | 'S').
+/// Where [`qual_feed`] is in ESC 'R' ('K' key | 'S' | 'M').
 #[cfg(feature = "rift-qual")]
 static QUAL_STATE: AtomicU32 = AtomicU32::new(0);
+/// The host asked for the memory report (ESC 'R' 'M').
+#[cfg(feature = "rift-qual")]
+static QUAL_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// Reads the wired transport's bytes for the host's keys and dump
 /// requests. ULCP frames are 0x7E-delimited, and these sequences are not
@@ -340,6 +350,10 @@ pub(crate) fn qual_feed(bytes: &[u8]) {
             (2, b'K') => 3,
             (2, b'S') => {
                 let _ = QUAL_IN.try_send(0);
+                0
+            }
+            (2, b'M') => {
+                QUAL_MEMORY.store(true, Ordering::Relaxed);
                 0
             }
             (3, key) => {
@@ -357,6 +371,30 @@ pub(crate) fn qual_feed(bytes: &[u8]) {
 #[cfg(feature = "rift-qual")]
 async fn qual_take(pixels: &[u16]) -> bool {
     let mut any = false;
+    if QUAL_MEMORY.swap(false, Ordering::Relaxed) {
+        // The least stack left since the last report (or the interface's
+        // start), then since boot; and the internal heap.
+        let recent = crate::memory_probe::take();
+        let stack = crate::memory_probe::stack();
+        let free = esp_alloc::HEAP.free();
+        debug_log(format_args!(
+            "RIFTMEM stack_free_recent={} stack_free_boot={} stack_used={} heap_free={} heap_largest={}",
+            recent,
+            stack.margin,
+            stack.used,
+            free,
+            crate::memory_probe::largest_allocation(free)
+        ));
+        // The node's public key, by which its identity is followed across
+        // engine switches; public, and only its start.
+        let mut key = [0u8; 32];
+        if unsafe { crate::rift_abi::r2u_self_key(key.as_mut_ptr()) } {
+            debug_log(format_args!(
+                "RIFTID {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]
+            ));
+        }
+    }
     while let Ok(byte) = QUAL_IN.try_receive() {
         any = true;
         if byte != 0 {
