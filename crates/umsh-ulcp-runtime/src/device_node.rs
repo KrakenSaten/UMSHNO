@@ -49,7 +49,7 @@ extern crate alloc;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -829,6 +829,73 @@ pub enum BeaconTrigger {
     /// kind, flood budget, source form, and channel all come from the
     /// request rather than from a policy of this layer's.
     Host(AnnounceRequest),
+    /// What the device's own interface asked for, shaped as a host's
+    /// request is. Unlike every other trigger its fate is reported, through
+    /// [`LOCAL_ANNOUNCE_OUTCOME`]: a person who asked to announce is told
+    /// whether the radio sent it, not only that it was asked.
+    Local(AnnounceRequest),
+}
+
+/// What became of the announcement the device's own interface asked for
+/// ([`BeaconTrigger::Local`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalAnnounceOutcome {
+    /// The radio transmitted it.
+    Sent,
+    /// It never went: the node was inactive, the MAC refused it, or the MAC
+    /// gave it up before it reached the air.
+    NotSent,
+    /// The radio said nothing of it within [`LOCAL_ANNOUNCE_WATCH`].
+    Unconfirmed,
+}
+
+/// The outcome of the latest [`BeaconTrigger::Local`], once there is one.
+pub static LOCAL_ANNOUNCE_OUTCOME: Signal<NodeMutex, LocalAnnounceOutcome> = Signal::new();
+
+/// A [`BeaconTrigger::Local`] is queued or on its way and has no outcome
+/// yet. Set by [`request_local_announce`], cleared as the outcome is given.
+static LOCAL_ANNOUNCE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// How long the radio is given to send an announcement the interface
+/// asked for before it is reported unconfirmed. Channel access and the
+/// duty ledger can hold a frame; a minute is longer than either should.
+pub const LOCAL_ANNOUNCE_WATCH: Duration = Duration::from_secs(60);
+
+/// Asks for `request` on behalf of the device's own interface. `false`
+/// when one is already pending (its outcome not yet given) or the queue is
+/// full: nothing new was queued.
+pub fn request_local_announce(request: AnnounceRequest) -> bool {
+    if LOCAL_ANNOUNCE_PENDING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if BEACON_TRIGGER
+        .try_send(BeaconTrigger::Local(request))
+        .is_ok()
+    {
+        return true;
+    }
+    LOCAL_ANNOUNCE_PENDING.store(false, Ordering::Release);
+    false
+}
+
+/// Whether an announcement the interface asked for has no outcome yet.
+pub fn local_announce_pending() -> bool {
+    LOCAL_ANNOUNCE_PENDING.load(Ordering::Acquire)
+}
+
+fn local_announce_done(outcome: LocalAnnounceOutcome) {
+    LOCAL_ANNOUNCE_PENDING.store(false, Ordering::Release);
+    LOCAL_ANNOUNCE_OUTCOME.signal(outcome);
+    debug_log(format_args!("node announce: local {outcome:?}"));
+}
+
+/// The outcome a finished send ticket gives.
+fn local_announce_finished(ticket: &umsh_node::SendProgressTicket) -> LocalAnnounceOutcome {
+    if ticket.was_transmitted() {
+        LocalAnnounceOutcome::Sent
+    } else {
+        LocalAnnounceOutcome::NotSent
+    }
 }
 
 /// Beacon requests into the node. A full queue drops an additional
@@ -1012,11 +1079,41 @@ impl MacMirrors {
 /// advertisement either way—unsolicited for the button slot, echoing a
 /// nonce for an Advertisement Request.
 pub async fn beacon_loop<CS: CounterStore + 'static>(node: DeviceNode<CS>, hooks: NodeHooks) {
+    // The interface's announcement, watched until the radio has sent it or
+    // given it up, while other triggers go on being served.
+    let mut watched: Option<(umsh_node::SendProgressTicket, Instant)> = None;
     loop {
-        let trigger = BEACON_TRIGGER.receive().await;
+        let trigger = match watched.take() {
+            None => BEACON_TRIGGER.receive().await,
+            Some((ticket, deadline)) => {
+                let woke = select3(
+                    BEACON_TRIGGER.receive(),
+                    ticket.finished(),
+                    Timer::at(deadline),
+                )
+                .await;
+                match woke {
+                    Either3::First(trigger) => {
+                        watched = Some((ticket, deadline));
+                        trigger
+                    }
+                    Either3::Second(()) => {
+                        local_announce_done(local_announce_finished(&ticket));
+                        continue;
+                    }
+                    Either3::Third(()) => {
+                        local_announce_done(LocalAnnounceOutcome::Unconfirmed);
+                        continue;
+                    }
+                }
+            }
+        };
         // A factory-cleared identity leaves the slot inert, exactly like
         // an unprovisioned one.
         if !NODE_ACTIVE.load(Ordering::Relaxed) {
+            if matches!(trigger, BeaconTrigger::Local(_)) {
+                local_announce_done(LocalAnnounceOutcome::NotSent);
+            }
             continue;
         }
         match trigger {
@@ -1026,23 +1123,31 @@ pub async fn beacon_loop<CS: CounterStore + 'static>(node: DeviceNode<CS>, hooks
                 // node learns nothing from a bare packet, and until the
                 // node is reachable by discovery the button is the only
                 // way to introduce it. Costs airtime a beacon does not.
-                if send_advertisement(&node, None, AnnounceShape::INTRODUCTION).await {
+                if send_advertisement(&node, None, AnnounceShape::INTRODUCTION)
+                    .await
+                    .is_some()
+                {
                     (hooks.beacon_confirm)();
                 }
             }
             BeaconTrigger::Advertise { nonce } => {
-                let accepted = send_advertisement(&node, nonce, AnnounceShape::INTRODUCTION).await;
+                let accepted = send_advertisement(&node, nonce, AnnounceShape::INTRODUCTION)
+                    .await
+                    .is_some();
                 debug_log(format_args!(
                     "node advert: nonce={nonce:?} accepted={accepted}"
                 ));
             }
             BeaconTrigger::AutoAdvertise => {
-                let accepted =
-                    send_advertisement(&node, None, AnnounceShape::SCHEDULED_ADVERT).await;
+                let accepted = send_advertisement(&node, None, AnnounceShape::SCHEDULED_ADVERT)
+                    .await
+                    .is_some();
                 debug_log(format_args!("node advert: scheduled accepted={accepted}"));
             }
             BeaconTrigger::Beacon => {
-                let accepted = send_beacon(&node, AnnounceShape::SCHEDULED_BEACON).await;
+                let accepted = send_beacon(&node, AnnounceShape::SCHEDULED_BEACON)
+                    .await
+                    .is_some();
                 debug_log(format_args!("node beacon: accepted={accepted}"));
             }
             BeaconTrigger::Host(request) => {
@@ -1050,13 +1155,33 @@ pub async fn beacon_loop<CS: CounterStore + 'static>(node: DeviceNode<CS>, hooks
                 let accepted = match request.kind {
                     AnnouncementKind::Advertisement => send_advertisement(&node, None, shape).await,
                     AnnouncementKind::Beacon => send_beacon(&node, shape).await,
-                };
+                }
+                .is_some();
                 debug_log(format_args!(
                     "node announce: hops={} full_source={} multicast={} accepted={accepted}",
                     shape.flood_hops,
                     shape.full_source,
                     shape.channel_key.is_some()
                 ));
+            }
+            BeaconTrigger::Local(request) => {
+                let shape = AnnounceShape::from(request);
+                let ticket = match request.kind {
+                    AnnouncementKind::Advertisement => send_advertisement(&node, None, shape).await,
+                    AnnouncementKind::Beacon => send_beacon(&node, shape).await,
+                };
+                debug_log(format_args!(
+                    "node announce: local hops={} accepted={}",
+                    shape.flood_hops,
+                    ticket.is_some()
+                ));
+                match ticket {
+                    None => local_announce_done(LocalAnnounceOutcome::NotSent),
+                    Some(ticket) if ticket.is_finished() => {
+                        local_announce_done(local_announce_finished(&ticket));
+                    }
+                    Some(ticket) => watched = Some((ticket, Instant::now() + LOCAL_ANNOUNCE_WATCH)),
+                }
             }
         }
     }
@@ -1155,16 +1280,16 @@ async fn transmit_announcement<CS: CounterStore + 'static>(
     payload: &[u8],
     options: &SendOptions,
     channel_key: Option<ChannelKey>,
-) -> bool {
+) -> Option<umsh_node::SendProgressTicket> {
     use umsh_node::Transport as _;
     let Some(key) = channel_key else {
-        return node.send_all(payload, options).await.is_ok();
+        return node.send_all(payload, options).await.ok();
     };
     let Some(bound) = node.bound_channel(&NodeChannel::private(key, "")) else {
         debug_log(format_args!("node announce: channel no longer joined"));
-        return false;
+        return None;
     };
-    bound.send_all(payload, options).await.is_ok()
+    bound.send_all(payload, options).await.ok()
 }
 
 /// Send an empty beacon: no payload, so nothing identifies the sender
@@ -1173,7 +1298,7 @@ async fn transmit_announcement<CS: CounterStore + 'static>(
 async fn send_beacon<CS: CounterStore + 'static>(
     node: &DeviceNode<CS>,
     shape: AnnounceShape,
-) -> bool {
+) -> Option<umsh_node::SendProgressTicket> {
     transmit_announcement(node, &[], &shape.options(), shape.channel_key).await
 }
 
@@ -1188,35 +1313,29 @@ async fn send_advertisement<CS: CounterStore + 'static>(
     node: &DeviceNode<CS>,
     nonce: Option<u32>,
     shape: AnnounceShape,
-) -> bool {
+) -> Option<umsh_node::SendProgressTicket> {
     use umsh_mac::SendDestination;
     // The node's own profile is the canonical statement of what this node
     // is—kept current by `dev_sync_loop` and `identity_profile_loop`—
     // so build the payload from it rather than assembling a second,
     // drifting copy here.
-    let Some(payload) = node.with_identity_profile(|profile| profile.to_payload(nonce)) else {
-        return false;
-    };
+    let payload = node.with_identity_profile(|profile| profile.to_payload(nonce))?;
     let options = shape.options().with_signature();
     let destination = match &shape.channel_key {
         Some(key) => SendDestination::Multicast(key),
         None => SendDestination::Broadcast,
     };
     let Ok(capacity) = node.payload_capacity(destination, &options).await else {
-        return false;
+        return None;
     };
     // Sized to what this frame can carry, so the encoder drops trailing
     // regions to fit rather than framing a payload the MAC would refuse.
     let mut buf = [0u8; umsh_core::MAX_FRAME_LEN];
-    let Some(buf) = buf.get_mut(..capacity) else {
-        return false;
-    };
-    let Some((kind, body)) = buf.split_first_mut() else {
-        return false;
-    };
+    let buf = buf.get_mut(..capacity)?;
+    let (kind, body) = buf.split_first_mut()?;
     *kind = umsh_core::PayloadType::NodeIdentity as u8;
     let Ok(body_len) = payload.encode_fitting(body) else {
-        return false;
+        return None;
     };
     // Every shape this node originates carries the full source rather
     // than a hint: the frame signature is only checkable against the
@@ -1744,6 +1863,40 @@ pub async fn bring_up<CS: CounterStore + 'static>(
 mod tests {
     use super::*;
     use umsh_ulcp::ids::{MAX_AUTO_ANNOUNCE_INTERVAL_S, MIN_AUTO_ANNOUNCE_INTERVAL_S};
+
+    /// The device's own interface has one announcement pending at a time:
+    /// a second is refused without being queued, and the first one's
+    /// outcome both clears the way and is there to be taken.
+    #[test]
+    fn a_local_announcement_is_one_at_a_time_and_reports_its_outcome() {
+        let request = AnnounceRequest {
+            kind: AnnouncementKind::Advertisement,
+            flood_hops: 0,
+            full_source: true,
+            channel_key: None,
+        };
+        while BEACON_TRIGGER.try_receive().is_ok() {}
+        LOCAL_ANNOUNCE_OUTCOME.reset();
+        assert!(request_local_announce(request));
+        assert!(local_announce_pending());
+        assert!(!request_local_announce(request));
+        assert!(matches!(
+            BEACON_TRIGGER.try_receive(),
+            Ok(BeaconTrigger::Local(queued)) if queued.flood_hops == 0 && queued.full_source
+        ));
+        assert!(BEACON_TRIGGER.try_receive().is_err());
+        assert!(LOCAL_ANNOUNCE_OUTCOME.try_take().is_none());
+        local_announce_done(LocalAnnounceOutcome::Sent);
+        assert!(!local_announce_pending());
+        assert_eq!(
+            LOCAL_ANNOUNCE_OUTCOME.try_take(),
+            Some(LocalAnnounceOutcome::Sent)
+        );
+        assert!(request_local_announce(request));
+        while BEACON_TRIGGER.try_receive().is_ok() {}
+        local_announce_done(LocalAnnounceOutcome::NotSent);
+        assert!(!local_announce_pending());
+    }
 
     /// With no role configured, a forwarding device is a bridge when it
     /// has a link beyond its radio and a repeater otherwise, and any other

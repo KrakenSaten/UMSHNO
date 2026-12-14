@@ -65,6 +65,20 @@ mod rift {
                 root.display()
             );
         }
+        // The ABI version the pinned header declares, which `rift_abi.rs`
+        // is held to at compile time: two halves that disagree do not link.
+        let header = std::fs::read_to_string(kit.join("r2_umsh_abi.h")).unwrap();
+        let version = header
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("#define R2U_ABI_VERSION"))
+            .map(|rest| rest.trim().trim_end_matches(['u', 'U']).to_string())
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .expect("r2_umsh_abi.h declares no R2U_ABI_VERSION");
+        println!("cargo:rustc-env=R2U_ABI_VERSION={version}");
+        println!(
+            "cargo:rerun-if-changed={}",
+            kit.join("r2_umsh_abi.h").display()
+        );
         println!("cargo:rerun-if-changed={}", ui.display());
         println!("cargo:rerun-if-changed={}", kit.display());
         println!("cargo:rerun-if-changed={}", kit.join("shim").display());

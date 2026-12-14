@@ -14,14 +14,54 @@ use critical_section::Mutex;
 use heapless::Vec;
 use umsh_ux_communicator::model::{Node as _, Profile};
 
+use crate::communicator::Node;
 use crate::rift_ui::{self, node, now_ms};
 use crate::{BATTERY_CHARGE, BATTERY_LEVEL, BATTERY_MV, STATS};
 
-/// The version of `r2_umsh_abi.h` this implements.
-const ABI_VERSION: u32 = 2;
+/// The version of `r2_umsh_abi.h` this implements, held to the header's own
+/// `R2U_ABI_VERSION` when this image is built (`build.rs` reads it): an
+/// image whose two halves disagree does not build.
+const ABI_VERSION: u32 = 3;
+const _: () = assert!(
+    ABI_VERSION == parse_u32(env!("R2U_ABI_VERSION")),
+    "rift_abi.rs and the pinned r2_umsh_abi.h implement different ABI versions"
+);
+
+const fn parse_u32(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut value = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i].is_ascii_digit());
+        value = value * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    value
+}
 
 const SEND_FAILED: i32 = 0;
 const SEND_QUEUED: i32 = 1;
+
+/// `R2U_CONV_*`.
+const CONV_CHANNEL: i32 = 1;
+const CONV_DM: i32 = 2;
+
+/// `R2U_CONTACT_*`.
+const CONTACT_OK: i32 = 0;
+const CONTACT_INVALID: i32 = 1;
+const CONTACT_SELF: i32 = 2;
+const CONTACT_FULL: i32 = 3;
+const CONTACT_FAILED: i32 = 4;
+
+/// `R2U_ANNOUNCE_*`.
+const ANNOUNCE_NEAR: i32 = 0;
+const ANNOUNCE_MESH: i32 = 1;
+const ANNOUNCE_FAILED: i32 = 0;
+const ANNOUNCE_QUEUED: i32 = 1;
+const ANNOUNCE_RADIO_OFF: i32 = 2;
+const ANNOUNCE_BUSY: i32 = 3;
+/// UMSHNO's own introduction floods this far (`AnnounceShape::INTRODUCTION`).
+const ANNOUNCE_MESH_HOPS: u8 = 5;
 const GPS_ABSENT: i32 = 0;
 const GPS_OFF: i32 = 1;
 const GPS_ON: i32 = 2;
@@ -86,7 +126,7 @@ unsafe fn put(text: &str, out: *mut c_char, cap: usize) -> usize {
 ///
 /// # Safety
 /// `utf8` is null or a terminated string.
-unsafe fn text<'a>(utf8: *const c_char) -> Option<&'a str> {
+unsafe fn text_of<'a>(utf8: *const c_char) -> Option<&'a str> {
     if utf8.is_null() {
         return None;
     }
@@ -104,7 +144,7 @@ unsafe fn sized<'a>(utf8: *const c_char, len: usize) -> Option<&'a str> {
     core::str::from_utf8(unsafe { core::slice::from_raw_parts(utf8.cast::<u8>(), len) }).ok()
 }
 
-fn address(key: &[u8; 32]) -> heapless::String<44> {
+pub(crate) fn address(key: &[u8; 32]) -> heapless::String<44> {
     let mut out = heapless::String::new();
     for &digit in &umsh_core::base58::encode(key) {
         _ = out.push(char::from(digit));
@@ -161,7 +201,7 @@ pub unsafe extern "C" fn r2u_node_name(out: *mut c_char, cap: usize) -> usize {
 /// `utf8` is null or a terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn r2u_set_node_name(utf8: *const c_char) -> bool {
-    match (node(), unsafe { text(utf8) }) {
+    match (node(), unsafe { text_of(utf8) }) {
         (Some(node), Some(name)) => {
             node.set_name(name);
             true
@@ -343,57 +383,216 @@ pub unsafe extern "C" fn r2u_send_channel(index: i32, utf8: *const c_char, len: 
     }
 }
 
-// ─── Peers ───────────────────────────────────────────────────────────────
+// ─── Nodes and contacts ──────────────────────────────────────────────────
 
-#[unsafe(no_mangle)]
-pub extern "C" fn r2u_peer_count() -> i32 {
-    node().map_or(0, |node| node.peer_count() as i32)
+/// `struct r2u_node`: one node, named by its whole key.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct R2uNode {
+    pub key: [u8; 32],
+    pub name: [u8; 32],
+    pub contact: bool,
+    pub verified: bool,
+    pub forwards: bool,
+    pub hops: u8,
+    pub route: u8,
+    pub reserved: [u8; 3],
+    pub rssi_dbm: i16,
+    pub snr_cb: i16,
+    pub heard_ago_s: u32,
+}
+const _: () = assert!(core::mem::size_of::<R2uNode>() == 80);
+
+/// `R2U_UNKNOWN_I16`.
+pub(crate) const UNKNOWN_I16: i16 = i16::MIN;
+
+/// # Safety
+/// `out` is null or points at an `r2u_node`.
+unsafe fn put_node(node: Option<R2uNode>, out: *mut R2uNode) -> bool {
+    match (node, unsafe { out.as_mut() }) {
+        (Some(node), Some(out)) => {
+            *out = node;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn r2u_peer_capacity() -> i32 {
-    umsh_ulcp_device::MAX_DEV_PEERS as i32
+pub extern "C" fn r2u_node_count() -> i32 {
+    rift_ui::node_count() as i32
 }
 
 /// # Safety
-/// `key` is null or has room for 32 bytes, `name` is null or has room for
-/// `cap` bytes, and `last_heard_utc` is null or points at a `uint32_t`.
+/// `out` is null or points at an `r2u_node`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2u_peer_at(
-    index: i32,
-    key: *mut u8,
-    name: *mut c_char,
-    cap: usize,
-    last_heard_utc: *mut u32,
-) -> bool {
-    let Some(node) = node() else {
-        return false;
-    };
-    let Some(peer) = usize::try_from(index)
-        .ok()
-        .and_then(|index| node.peer_at(index))
-    else {
-        return false;
-    };
-    let (Some(summary), Some(detail)) = (node.peer(peer), node.peer_detail(peer)) else {
-        return false;
-    };
-    let Ok(public) = umsh_core::base58::decode(detail.address.as_bytes()) else {
-        return false;
-    };
-    let public: [u8; 32] = public;
-    unsafe {
-        if !key.is_null() {
-            core::ptr::copy_nonoverlapping(public.as_ptr(), key, 32);
-        }
-        put(&summary.name, name, cap);
-        // The node keeps how long ago, as text; when is not read back.
-        if let Some(heard) = last_heard_utc.as_mut() {
-            *heard = 0;
-        }
-    }
-    true
+pub unsafe extern "C" fn r2u_node_at(index: i32, out: *mut R2uNode) -> bool {
+    let node = usize::try_from(index).ok().and_then(rift_ui::node_at);
+    unsafe { put_node(node, out) }
 }
+
+/// The 32 bytes `key` points at.
+///
+/// # Safety
+/// `key` is null or points at 32 bytes.
+unsafe fn whole_key(key: *const u8) -> Option<[u8; 32]> {
+    if key.is_null() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    unsafe { core::ptr::copy_nonoverlapping(key, out.as_mut_ptr(), 32) };
+    Some(out)
+}
+
+/// # Safety
+/// `key` is null or points at 32 bytes; `out` is null or points at an
+/// `r2u_node`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_node_find(key: *const u8, out: *mut R2uNode) -> bool {
+    let node = unsafe { whole_key(key) }.and_then(|key| rift_ui::node_find(&key));
+    unsafe { put_node(node, out) }
+}
+
+/// # Safety
+/// `key` is null or points at 32 bytes; `out` is null or has room for
+/// `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_address(key: *const u8, out: *mut c_char, cap: usize) -> usize {
+    match unsafe { whole_key(key) } {
+        Some(key) => unsafe { put(&address(&key), out, cap) },
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_contact_capacity() -> i32 {
+    umsh_ulcp_device::MAX_DEV_PEERS as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_contact_count() -> i32 {
+    rift_ui::contact_count() as i32
+}
+
+/// Saves the node at `address`, as UMSHNO's own interface saves a member:
+/// what is known of it, kept among the saved peers, and on the device.
+fn save_address(node: &Node, address: &str) -> i32 {
+    if address == node.address().as_str() {
+        return CONTACT_SELF;
+    }
+    let Some(member) = node.known_member(address) else {
+        return CONTACT_INVALID;
+    };
+    if member.saved {
+        return CONTACT_OK;
+    }
+    if rift_ui::contact_count() >= umsh_ulcp_device::MAX_DEV_PEERS {
+        return CONTACT_FULL;
+    }
+    let saved = node.save_peer(&member).is_some();
+    node.sort_peers();
+    rift_ui::refresh_nodes(node);
+    if saved { CONTACT_OK } else { CONTACT_FAILED }
+}
+
+/// # Safety
+/// `text` is null or a terminated string; `key_out` is null or has room
+/// for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_contact_add(text: *const c_char, key_out: *mut u8) -> i32 {
+    let (Some(node), Some(text)) = (node(), unsafe { text_of(text) }) else {
+        return CONTACT_INVALID;
+    };
+    // UMSHNO's own reading of an address or a node link: a whole address,
+    // or nothing. A link's signed identity is learned as it is read.
+    let umsh_ux_communicator::model::PeerEntry::Complete { address, .. } =
+        node.inspect_peer(text.trim())
+    else {
+        return CONTACT_INVALID;
+    };
+    let Ok(key) = umsh_core::base58::decode(address.as_bytes()) else {
+        return CONTACT_INVALID;
+    };
+    let key: [u8; 32] = key;
+    if text.trim().starts_with("umsh:") {
+        // Learns what the link says of the node, signed or not.
+        _ = node.known_member(text.trim());
+    }
+    let result = save_address(node, &address);
+    if result == CONTACT_OK && !key_out.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), key_out, 32) };
+    }
+    result
+}
+
+/// # Safety
+/// `key` is null or points at 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_contact_save(key: *const u8) -> i32 {
+    let (Some(node), Some(key)) = (node(), unsafe { whole_key(key) }) else {
+        return CONTACT_INVALID;
+    };
+    if rift_ui::node_find(&key).is_none() {
+        return CONTACT_INVALID;
+    }
+    save_address(node, &address(&key))
+}
+
+/// # Safety
+/// `key` is null or points at 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_contact_forget(key: *const u8) -> bool {
+    let (Some(node), Some(key)) = (node(), unsafe { whole_key(key) }) else {
+        return false;
+    };
+    let Some(peer) = node.saved_peer(&address(&key)) else {
+        return false;
+    };
+    node.forget_peer(peer);
+    node.sort_peers();
+    rift_ui::refresh_nodes(node);
+    node.saved_peer(&address(&key)).is_none()
+}
+
+// ─── Announcing ──────────────────────────────────────────────────────────
+
+/// UMSH's advertisement, asked for by a person: the device node's own,
+/// signed, as the ULCP `CMD_ANNOUNCE` request it would be from a host.
+#[unsafe(no_mangle)]
+pub extern "C" fn r2u_announce(scope: i32) -> i32 {
+    use umsh_ulcp::announce::AnnouncementKind;
+    use umsh_ulcp_runtime::device_node;
+    let flood_hops = match scope {
+        ANNOUNCE_NEAR => 0,
+        ANNOUNCE_MESH => ANNOUNCE_MESH_HOPS,
+        _ => return ANNOUNCE_FAILED,
+    };
+    match device_node::radio_enabled() {
+        Some(true) => {}
+        Some(false) => return ANNOUNCE_RADIO_OFF,
+        None => return ANNOUNCE_FAILED,
+    }
+    if !device_node::node_active() {
+        return ANNOUNCE_FAILED;
+    }
+    if device_node::local_announce_pending() {
+        return ANNOUNCE_BUSY;
+    }
+    let request = umsh_ulcp_device::AnnounceRequest {
+        kind: AnnouncementKind::Advertisement,
+        flood_hops,
+        full_source: true,
+        channel_key: None,
+    };
+    if device_node::request_local_announce(request) {
+        rift_ui::announce_queued();
+        ANNOUNCE_QUEUED
+    } else {
+        ANNOUNCE_BUSY
+    }
+}
+
+// ─── Direct messages ─────────────────────────────────────────────────────
 
 /// # Safety
 /// `key` points at 32 bytes, `utf8` at `len` bytes, and `ticket` is null
@@ -405,21 +604,29 @@ pub unsafe extern "C" fn r2u_send_direct(
     len: usize,
     ticket: *mut u32,
 ) -> i32 {
-    let (Some(node), false) = (node(), key.is_null()) else {
+    let (Some(node), Some(public)) = (node(), unsafe { whole_key(key) }) else {
         return SEND_FAILED;
     };
     let Some(text) = (unsafe { sized(utf8, len) }).filter(|text| !text.is_empty()) else {
         return SEND_FAILED;
     };
-    let mut public = [0u8; 32];
-    unsafe { core::ptr::copy_nonoverlapping(key, public.as_mut_ptr(), 32) };
     let address = address(&public);
+    // A node needs no saving to be written to, as in UMSHNO's own
+    // interface: the chat is made with it if there is none.
     let chat = node.find_direct_chat(&address).or_else(|| {
-        let peer = node.saved_peer(&address).and_then(|peer| node.peer(peer))?;
-        node.direct_chat(&address, &peer.name, &peer.avatar)
+        let name = rift_ui::node_find(&public)
+            .map(|known| rift_ui::node_name(&known))
+            .unwrap_or_default();
+        node.direct_chat(&address, &name, &node.avatar())
             .map(|chat| chat.id)
     });
-    let Some(sent) = chat.and_then(|chat| node.send(chat, text, None, false)) else {
+    let Some(chat) = chat else {
+        return SEND_FAILED;
+    };
+    // As UMSHNO's own interface sends: under forward secrecy when the
+    // chat says so.
+    let forward_secret = node.chat(chat).is_some_and(|chat| chat.forward_secret);
+    let Some(sent) = node.send(chat, text, None, forward_secret) else {
         return SEND_FAILED;
     };
     let issued = rift_ui::sent(sent.id);
@@ -427,6 +634,28 @@ pub unsafe extern "C" fn r2u_send_direct(
         *ticket = issued;
     }
     SEND_QUEUED
+}
+
+/// # Safety
+/// `key` is null or points at 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r2u_conversation_read(kind: i32, channel_index: i32, key: *const u8) {
+    let Some(node) = node() else {
+        return;
+    };
+    let chat = match kind {
+        CONV_CHANNEL => usize::try_from(channel_index)
+            .ok()
+            .and_then(rift_ui::channel),
+        CONV_DM => unsafe { whole_key(key) }.and_then(|key| node.find_direct_chat(&address(&key))),
+        _ => None,
+    };
+    // Only when it holds something unread: marking read writes the store.
+    if let Some(chat) = chat
+        && node.chat(chat).is_some_and(|summary| summary.unread)
+    {
+        node.opened(chat);
+    }
 }
 
 // ─── The board ───────────────────────────────────────────────────────────
