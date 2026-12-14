@@ -43,8 +43,6 @@ const FRAME_MIN_MS: u32 = 16;
 const TAP_SLOP: i32 = 6;
 /// Sent direct messages awaiting their delivery, for the trip time.
 const PENDING: usize = 32;
-/// When a message in `SENT` went, unknown: sent before this start.
-const SENT_BEFORE_START: u32 = u32::MAX;
 /// How many nodes RIFT 2 is shown: every contact, then the most recently
 /// heard of the rest.
 const NODES: usize = 96;
@@ -1175,30 +1173,38 @@ fn delivery_state(delivery: Delivery) -> i32 {
 }
 
 fn settled(node: &Node, chat: ChatId, message: MessageId) {
-    let Some(sent_at) = critical_section::with(|cs| {
-        let sent = SENT.borrow_ref(cs);
-        sent.iter()
-            .find(|&&(id, _)| id == message)
-            .map(|&(_, at)| at)
-    }) else {
-        return;
-    };
     let Some(sent) = node.message(chat, message) else {
         return;
     };
+    if sent.direction != Direction::Outbound
+        || !node
+            .chat(chat)
+            .is_some_and(|summary| matches!(summary.kind, ChatKind::Peer { .. }))
+    {
+        return;
+    }
     let outcome = delivery_state(sent.delivery);
     if outcome == R2H_PENDING {
         return;
     }
-    // Delivered is final. One not acknowledged stays watched: an
-    // acknowledgment that comes late still turns it delivered.
-    if outcome == R2H_DELIVERED || outcome == R2H_DELIVERED_FLOOD {
-        critical_section::with(|cs| SENT.borrow_ref_mut(cs).retain(|&(id, _)| id != message));
-    }
-    let trip = if sent_at == SENT_BEFORE_START {
-        R2H_TRIP_UNKNOWN
-    } else {
-        now_ms().wrapping_sub(sent_at).min(R2H_TRIP_UNKNOWN - 1)
+    // When it went is known only for one sent since this start and still
+    // in `SENT`; the outcome is reported either way, by its ticket, so a
+    // message pushed out of the table or sent before a restart still gets
+    // it - a late acknowledgment included.
+    let sent_at = critical_section::with(|cs| {
+        let mut table = SENT.borrow_ref_mut(cs);
+        let at = table
+            .iter()
+            .find(|&&(id, _)| id == message)
+            .map(|&(_, at)| at);
+        if outcome == R2H_DELIVERED || outcome == R2H_DELIVERED_FLOOD {
+            table.retain(|&(id, _)| id != message);
+        }
+        at
+    });
+    let trip = match sent_at {
+        Some(at) => now_ms().wrapping_sub(at).min(R2H_TRIP_UNKNOWN - 1),
+        _ => R2H_TRIP_UNKNOWN,
     };
     unsafe { r2h_delivery(ticket(message), outcome, trip) };
 }
@@ -1242,10 +1248,12 @@ fn restore(node: &Node) {
                 unread: false,
             });
         }
-        if summary.unread
-            && let Some(last) = items[first..].last_mut()
-        {
-            last.unread = true;
+        // Every message of an unread chat carries the mark, so it is not lost
+        // when its newest is not one RIFT 2 shows; RIFT 2 marks it once.
+        if summary.unread {
+            for item in &mut items[first..] {
+                item.unread = true;
+            }
         }
     }
     items.sort_by_key(|item| item.time);
@@ -1310,15 +1318,14 @@ fn restore_one(node: &Node, chat: ChatId, message: MessageId, unread: bool) -> b
             stored.key = key;
             if outgoing {
                 stored.ticket = ticket(message);
-                stored.state = delivery_state(kept.delivery);
-                if stored.state == R2H_PENDING {
-                    critical_section::with(|cs| {
-                        let mut sent = SENT.borrow_ref_mut(cs);
-                        if !sent.iter().any(|&(id, _)| id == message) && !sent.is_full() {
-                            _ = sent.push((message, SENT_BEFORE_START));
-                        }
-                    });
-                }
+                stored.state = match kept.delivery {
+                    // Sent and waiting for its acknowledgment when the
+                    // board stopped: what would have matched that
+                    // acknowledgment was in RAM, so none can come now. It
+                    // was not acknowledged - the honest word is no ack.
+                    Delivery::Sent | Delivery::Confirming => R2H_UNCONFIRMED,
+                    delivery => delivery_state(delivery),
+                };
             }
             CText::new(&summary.name)
         }

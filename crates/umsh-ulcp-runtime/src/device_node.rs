@@ -1319,9 +1319,7 @@ async fn send_advertisement<CS: CounterStore + 'static>(
     // is—kept current by `dev_sync_loop` and `identity_profile_loop`—
     // so build the payload from it rather than assembling a second,
     // drifting copy here.
-    let Some(payload) = node.with_identity_profile(|profile| profile.to_payload(nonce)) else {
-        return None;
-    };
+    let payload = node.with_identity_profile(|profile| profile.to_payload(nonce))?;
     let options = shape.options().with_signature();
     let destination = match &shape.channel_key {
         Some(key) => SendDestination::Multicast(key),
@@ -1333,12 +1331,8 @@ async fn send_advertisement<CS: CounterStore + 'static>(
     // Sized to what this frame can carry, so the encoder drops trailing
     // regions to fit rather than framing a payload the MAC would refuse.
     let mut buf = [0u8; umsh_core::MAX_FRAME_LEN];
-    let Some(buf) = buf.get_mut(..capacity) else {
-        return None;
-    };
-    let Some((kind, body)) = buf.split_first_mut() else {
-        return None;
-    };
+    let buf = buf.get_mut(..capacity)?;
+    let (kind, body) = buf.split_first_mut()?;
     *kind = umsh_core::PayloadType::NodeIdentity as u8;
     let Ok(body_len) = payload.encode_fitting(body) else {
         return None;
