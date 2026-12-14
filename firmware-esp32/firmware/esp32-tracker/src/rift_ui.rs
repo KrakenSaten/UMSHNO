@@ -9,7 +9,7 @@
 //! fingerprint, a peer its public key.
 use core::cell::RefCell;
 use core::ffi::c_char;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use critical_section::Mutex;
 use embassy_futures::select::{Either4, select, select4};
@@ -17,7 +17,8 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use umsh_ux_communicator::input::{Arrow, Input, TouchPhase};
 use umsh_ux_communicator::model::{
-    ChannelChats, ChatId, ChatKind, Direction, MessageId, Node as _, NodeEvent, brightness_level,
+    ChannelChats, ChatId, ChatKind, Delivery, Direction, Message, MessageId, Node as _, NodeEvent,
+    Presence, brightness_level,
 };
 
 use crate::board::display::{Area, Brightness, Display};
@@ -41,7 +42,35 @@ const FRAME_MIN_MS: u32 = 16;
 /// A touch that moves less than this is a tap (RIFT's `RIFT_TAP_SLOP_PX`).
 const TAP_SLOP: i32 = 6;
 /// Sent direct messages awaiting their delivery, for the trip time.
-const PENDING: usize = 16;
+const PENDING: usize = 32;
+/// When a message in `SENT` went, unknown: sent before this start.
+const SENT_BEFORE_START: u32 = u32::MAX;
+/// How many nodes RIFT 2 is shown: every contact, then the most recently
+/// heard of the rest.
+const NODES: usize = 96;
+/// How often the nodes are read again without an event saying so: how
+/// long ago each was heard moves on, and a node heard again sends none.
+const NODES_EVERY: Duration = Duration::from_secs(5);
+/// How many of each conversation's newest messages are shown again at a
+/// start, and how many in all: RIFT 2's view holds 96 lines.
+const RESTORE_PER_CHAT: usize = 24;
+const RESTORE_MAX: usize = 120;
+/// Messages still arriving in parts, held until they are whole.
+const PARTIAL: usize = 8;
+/// `R2H_*` delivery outcomes and states.
+const R2H_DELIVERED: i32 = 1;
+const R2H_DELIVERED_FLOOD: i32 = 2;
+const R2H_UNCONFIRMED: i32 = 3;
+const R2H_UNDELIVERED: i32 = 4;
+const R2H_PENDING: i32 = 5;
+const R2H_TRIP_UNKNOWN: u32 = u32::MAX;
+/// `R2H_ANNOUNCE_*`.
+const R2H_ANNOUNCE_SENT: i32 = 1;
+const R2H_ANNOUNCE_NOT_SENT: i32 = 2;
+const R2H_ANNOUNCE_UNCONFIRMED: i32 = 3;
+/// `R2U_CONV_*`.
+const CONV_CHANNEL: i32 = 1;
+const CONV_DM: i32 = 2;
 
 /// RIFT 2's key codes (`r2_umsh_abi.h`).
 const K_LEFT: u8 = 0xB4;
@@ -69,12 +98,40 @@ unsafe extern "C" {
         channel_index: i32,
         sender: *const c_char,
         text: *const c_char,
+        len: usize,
         hops: u8,
     );
-    fn r2h_incoming_direct(key: *const u8, sender: *const c_char, text: *const c_char);
-    fn r2h_delivered(ticket: u32, trip_ms: u32);
+    fn r2h_incoming_direct(
+        key: *const u8,
+        sender: *const c_char,
+        text: *const c_char,
+        len: usize,
+        hops: u8,
+    );
+    fn r2h_delivery(ticket: u32, outcome: i32, trip_ms: u32);
+    fn r2h_restore(message: *const Stored);
+    fn r2h_announced(outcome: i32);
     fn r2h_notice(text: *const c_char, warn: bool);
 }
+
+/// `struct r2h_stored`: one message of the history, as it is shown again.
+#[repr(C)]
+struct Stored {
+    kind: i32,
+    channel_index: i32,
+    key: [u8; 32],
+    outgoing: bool,
+    unread: bool,
+    hops: u8,
+    sender: *const c_char,
+    text: *const c_char,
+    len: usize,
+    utc: u32,
+    state: i32,
+    ticket: u32,
+}
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Stored>() == 68);
 
 /// How long a switch abandoned after the radio stopped stays on the panel
 /// before the reset into this engine.
@@ -108,6 +165,21 @@ pub(crate) static LAST_SNR_X10: AtomicI32 = AtomicI32::new(0);
 /// Direct messages sent and not yet settled: the message and when it went.
 static SENT: Mutex<RefCell<Vec<(MessageId, u32), PENDING>>> = Mutex::new(RefCell::new(Vec::new()));
 
+/// Messages that arrived in part, shown once they are whole.
+static PARTS: Mutex<RefCell<Vec<(ChatId, MessageId), PARTIAL>>> =
+    Mutex::new(RefCell::new(Vec::new()));
+
+/// The nodes RIFT 2 is shown (`r2u_node_*`): a snapshot in PSRAM, made and
+/// read only on this task. How many it holds, how many are contacts, and
+/// when it was taken.
+static NODE_CACHE: AtomicPtr<crate::rift_abi::R2uNode> = AtomicPtr::new(core::ptr::null_mut());
+static NODE_LEN: AtomicUsize = AtomicUsize::new(0);
+static CONTACTS: AtomicUsize = AtomicUsize::new(0);
+static NODES_AT_MS: AtomicU32 = AtomicU32::new(0);
+
+/// An announcement RIFT 2 asked for waits for its outcome.
+static ANNOUNCE_WAITING: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn node() -> Option<&'static Node> {
     // SAFETY: set once from a `&'static Node`, never cleared.
     unsafe { NODE.load(Ordering::Acquire).as_ref() }
@@ -123,6 +195,143 @@ pub(crate) fn channel(index: usize) -> Option<ChatId> {
 
 pub(crate) fn channel_count() -> usize {
     critical_section::with(|cs| CHANNELS.borrow_ref(cs).len())
+}
+
+fn node_cache() -> Option<&'static mut [crate::rift_abi::R2uNode]> {
+    let mut ptr = NODE_CACHE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        ptr = crate::external::rift_alloc(NODES * core::mem::size_of::<crate::rift_abi::R2uNode>())
+            .cast();
+        if ptr.is_null() {
+            return None;
+        }
+        NODE_CACHE.store(ptr, Ordering::Release);
+    }
+    // SAFETY: allocated once, zeroed (a valid `R2uNode` of all zeros), never
+    // freed, and touched only from this task, which never holds two of these.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr, NODES) })
+}
+
+pub(crate) fn node_count() -> usize {
+    NODE_LEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn contact_count() -> usize {
+    CONTACTS.load(Ordering::Acquire)
+}
+
+/// The node at `index`, how long ago it was heard brought up to now.
+pub(crate) fn node_at(index: usize) -> Option<crate::rift_abi::R2uNode> {
+    if index >= node_count() {
+        return None;
+    }
+    let mut node = *node_cache()?.get(index)?;
+    if node.heard_ago_s != u32::MAX {
+        let since = now_ms().wrapping_sub(NODES_AT_MS.load(Ordering::Relaxed)) / 1000;
+        node.heard_ago_s = node.heard_ago_s.saturating_add(since).min(u32::MAX - 1);
+    }
+    Some(node)
+}
+
+/// The node whose whole key is `key`. Nothing shorter is ever looked up.
+pub(crate) fn node_find(key: &[u8; 32]) -> Option<crate::rift_abi::R2uNode> {
+    let cache = node_cache()?;
+    let index = cache[..node_count()]
+        .iter()
+        .position(|node| node.key == *key)?;
+    node_at(index)
+}
+
+/// What a node is called: as `r2u_node` carries it.
+pub(crate) fn node_name(node: &crate::rift_abi::R2uNode) -> heapless::String<32> {
+    let end = node
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(node.name.len());
+    let mut out = heapless::String::new();
+    _ = out.push_str(core::str::from_utf8(&node.name[..end]).unwrap_or(""));
+    out
+}
+
+/// Reads the nodes again: every contact, then the most recently heard of
+/// the rest, back in the order they were heard.
+pub(crate) fn refresh_nodes(node: &Node) {
+    use crate::rift_abi::{R2uNode, UNKNOWN_I16};
+    let Some(cache) = node_cache() else {
+        return;
+    };
+    let known = node.known_nodes();
+    // Whom a direct conversation is with: kept in view however long ago
+    // they were heard, so no conversation loses its partner.
+    let mut partners: alloc::vec::Vec<[u8; 32]> = alloc::vec::Vec::new();
+    for i in 0..node.chat_count() {
+        if let Some(chat) = node.chat_at(i)
+            && node
+                .chat(chat)
+                .is_some_and(|summary| matches!(summary.kind, ChatKind::Peer { .. }))
+            && let Some(key) = chat_key(node, chat)
+        {
+            partners.push(key);
+        }
+    }
+    let rank = |known: &umsh_communicator::KnownNode| {
+        if known.peer.is_some() {
+            0
+        } else if partners.contains(&known.key) {
+            1
+        } else {
+            2
+        }
+    };
+    let mut len = 0;
+    for pass in 0..3 {
+        for known in known.iter().filter(|known| rank(known) == pass) {
+            let saved = known.peer.is_some();
+            let Some(slot) = cache.get_mut(len) else {
+                break;
+            };
+            let mut name = [0u8; 32];
+            let shown = known
+                .alias
+                .as_deref()
+                .or(known.name.as_deref())
+                .unwrap_or("");
+            let mut end = shown.len().min(name.len() - 1);
+            while !shown.is_char_boundary(end) {
+                end -= 1;
+            }
+            name[..end].copy_from_slice(&shown.as_bytes()[..end]);
+            *slot = R2uNode {
+                key: known.key,
+                name,
+                contact: saved,
+                verified: known.verified,
+                forwards: known.forwards,
+                hops: known.hops.unwrap_or(0),
+                route: known.route_repeaters.map_or(0xFF, |r| r.min(0xFE)),
+                reserved: [0; 3],
+                rssi_dbm: known.rssi_dbm.unwrap_or(UNKNOWN_I16),
+                snr_cb: known.snr_centibels.unwrap_or(UNKNOWN_I16),
+                heard_ago_s: known.heard_ago_s.map_or(u32::MAX, |s| s.min(u32::MAX - 1)),
+            };
+            len += 1;
+        }
+    }
+    cache[..len].sort_by_key(|node| node.heard_ago_s);
+    CONTACTS.store(
+        known.iter().filter(|known| known.peer.is_some()).count(),
+        Ordering::Release,
+    );
+    NODE_LEN.store(len, Ordering::Release);
+    NODES_AT_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// RIFT 2 queued an announcement: its outcome is to be reported.
+pub(crate) fn announce_queued() {
+    // Any outcome still signalled belongs to an older one.
+    umsh_ulcp_runtime::device_node::LOCAL_ANNOUNCE_OUTCOME.reset();
+    ANNOUNCE_WAITING.store(true, Ordering::Release);
 }
 
 pub(crate) fn meshcore() -> Option<[u8; 32]> {
@@ -213,6 +422,20 @@ async fn interface(
     // SAFETY: the canvas is never freed, and RIFT 2 writes it only within
     // `r2h_*` calls, all made from this task.
     let pixels = unsafe { core::slice::from_raw_parts(canvas, WIDTH * HEIGHT) };
+    // What the node already holds: its nodes, and its history, shown again
+    // once. The events queued until now are of messages the history holds,
+    // so they are let go first rather than shown twice.
+    while let Some(event) = node.next_event() {
+        match event {
+            NodeEvent::ChatChanged(_) | NodeEvent::ChatRemoved(_) | NodeEvent::Resync => {
+                refresh_channels(node);
+            }
+            _ => {}
+        }
+    }
+    refresh_nodes(node);
+    restore(node);
+    let mut next_nodes = Instant::now() + NODES_EVERY;
     // The least stack left so far, through bring-up; the stack is painted
     // again, so that what the interface uses is measured apart.
     #[cfg(feature = "debug-log")]
@@ -304,8 +527,25 @@ async fn interface(
             unsafe { r2h_tick() };
         }
         node.pump();
+        let mut nodes_changed = false;
         while let Some(event) = node.next_event() {
-            take(node, event);
+            nodes_changed |= take(node, event);
+        }
+        if nodes_changed || Instant::now() >= next_nodes {
+            next_nodes = Instant::now() + NODES_EVERY;
+            refresh_nodes(node);
+        }
+        if ANNOUNCE_WAITING.load(Ordering::Acquire)
+            && let Some(outcome) = umsh_ulcp_runtime::device_node::LOCAL_ANNOUNCE_OUTCOME.try_take()
+        {
+            use umsh_ulcp_runtime::device_node::LocalAnnounceOutcome;
+            ANNOUNCE_WAITING.store(false, Ordering::Release);
+            let outcome = match outcome {
+                LocalAnnounceOutcome::Sent => R2H_ANNOUNCE_SENT,
+                LocalAnnounceOutcome::NotSent => R2H_ANNOUNCE_NOT_SENT,
+                LocalAnnounceOutcome::Unconfirmed => R2H_ANNOUNCE_UNCONFIRMED,
+            };
+            unsafe { r2h_announced(outcome) };
         }
         #[cfg(feature = "rift-qual")]
         match qual_take(pixels).await {
@@ -774,19 +1014,78 @@ fn heard() {
     }
 }
 
-/// Takes one of the node's events to RIFT 2.
-fn take(node: &Node, event: NodeEvent) {
+/// Takes one of the node's events to RIFT 2. Returns whether the nodes
+/// RIFT 2 is shown are to be read again.
+fn take(node: &Node, event: NodeEvent) -> bool {
     match event {
-        NodeEvent::Arrived { chat, message } => arrived(node, chat, message),
-        NodeEvent::Settled { chat, message } => settled(node, chat, message),
-        NodeEvent::ChatChanged(_) | NodeEvent::ChatRemoved(_) => refresh_channels(node),
-        NodeEvent::PeerChanged(_) | NodeEvent::PeerRemoved(_) => node.sort_peers(),
+        NodeEvent::Arrived { chat, message } => {
+            arrived(node, chat, message);
+            false
+        }
+        NodeEvent::MessageChanged { chat, message } => {
+            // One arriving in parts is shown once it is whole.
+            let held = critical_section::with(|cs| {
+                PARTS
+                    .borrow_ref(cs)
+                    .iter()
+                    .any(|&held| held == (chat, message))
+            });
+            if held {
+                arrived(node, chat, message);
+            }
+            false
+        }
+        NodeEvent::Settled { chat, message } => {
+            settled(node, chat, message);
+            false
+        }
+        NodeEvent::ChatChanged(_) | NodeEvent::ChatRemoved(_) => {
+            refresh_channels(node);
+            false
+        }
+        NodeEvent::PeerChanged(_) | NodeEvent::PeerRemoved(_) => {
+            node.sort_peers();
+            true
+        }
+        NodeEvent::IdentitiesLearned | NodeEvent::PlacesChanged | NodeEvent::RouteChanged(_) => {
+            true
+        }
         NodeEvent::Resync => {
             refresh_channels(node);
             node.sort_peers();
+            true
         }
-        _ => {}
+        _ => false,
     }
+}
+
+/// The repeaters between, as RIFT counts them, of a message received:
+/// UMSH counts the links, and one is heard directly. 0xFF when unknown.
+fn repeaters_between(node: &Node, chat: ChatId, message: MessageId) -> u8 {
+    node.details(chat, message)
+        .and_then(|details| details.hops)
+        .map_or(0xFF, |hops| hops.saturating_sub(1).min(0x3F))
+}
+
+/// The whole public key of the node a direct chat is with, saved or not.
+fn chat_key(node: &Node, chat: ChatId) -> Option<[u8; 32]> {
+    let member = node.chat_member(chat)?;
+    umsh_core::base58::decode(member.address?.as_bytes()).ok()
+}
+
+/// RIFT 2's index of the channel `chat`.
+fn channel_index(chat: ChatId) -> Option<usize> {
+    critical_section::with(|cs| CHANNELS.borrow_ref(cs).iter().position(|&c| c == chat))
+}
+
+/// Whether a message is one RIFT 2 shows: present, whole, with something
+/// to say.
+fn shown(message: &Message) -> bool {
+    message.status.is_none()
+        && !message.deleted
+        && message.presence == Presence::Present
+        && message.parts.is_none()
+        && !message.text.is_empty()
 }
 
 fn arrived(node: &Node, chat: ChatId, message: MessageId) {
@@ -796,12 +1095,25 @@ fn arrived(node: &Node, chat: ChatId, message: MessageId) {
     if received.direction != Direction::Inbound || received.status.is_some() || received.deleted {
         return;
     }
+    // Held while it arrives in parts; let go once it is whole, or gone.
+    let whole = received.parts.is_none();
+    critical_section::with(|cs| {
+        let mut parts = PARTS.borrow_ref_mut(cs);
+        parts.retain(|&held| held != (chat, message));
+        if !whole {
+            if parts.is_full() {
+                parts.remove(0);
+            }
+            _ = parts.push((chat, message));
+        }
+    });
+    if !shown(&received) {
+        return;
+    }
     let Some(summary) = node.chat(chat) else {
         return;
     };
-    let details = node.details(chat, message);
-    let hops = details.as_ref().and_then(|details| details.hops);
-    if let Some(details) = &details {
+    if let Some(details) = node.details(chat, message) {
         if let Some(rssi) = details.rssi {
             LAST_RSSI_X10.store(i32::from(rssi) * 10, Ordering::Relaxed);
         }
@@ -810,52 +1122,210 @@ fn arrived(node: &Node, chat: ChatId, message: MessageId) {
         }
     }
     LAST_RX_MS.store(now_ms().max(1), Ordering::Relaxed);
-    let text: CText<512> = CText::new(&received.text);
+    let hops = repeaters_between(node, chat, message);
+    // The whole text, by its length: RIFT 2 shows all of it.
+    let text: &str = &received.text;
     match summary.kind {
         ChatKind::Channel { .. } => {
-            let Some(index) = critical_section::with(|cs| {
-                CHANNELS.borrow_ref(cs).iter().position(|&c| c == chat)
-            }) else {
+            let Some(index) = channel_index(chat) else {
                 return;
             };
             let sender: CText<32> =
                 CText::new(received.sender.as_ref().map_or("", |sender| &sender.name));
-            // RIFT counts the repeaters between, UMSH the hops: one is
-            // heard directly.
-            let path = hops.map_or(0xFF, |hops| hops.saturating_sub(1).min(0x3F));
             unsafe {
-                r2h_incoming_channel(index as i32, sender.as_ptr(), text.as_ptr(), path);
+                r2h_incoming_channel(
+                    index as i32,
+                    sender.as_ptr(),
+                    text.as_ptr().cast(),
+                    text.len(),
+                    hops,
+                );
             }
         }
         ChatKind::Peer { .. } => {
-            let Some(key) = node
-                .chat_peer(chat)
-                .and_then(|peer| node.peer_detail(peer))
-                .and_then(|detail| umsh_core::base58::decode(detail.address.as_bytes()).ok())
-            else {
+            // Saved or only heard: a direct message is shown either way, by
+            // the whole key of the node it came from.
+            let Some(key) = chat_key(node, chat) else {
                 return;
             };
-            let key: [u8; 32] = key;
             let sender: CText<40> = CText::new(&summary.name);
-            unsafe { r2h_incoming_direct(key.as_ptr(), sender.as_ptr(), text.as_ptr()) };
+            unsafe {
+                r2h_incoming_direct(
+                    key.as_ptr(),
+                    sender.as_ptr(),
+                    text.as_ptr().cast(),
+                    text.len(),
+                    hops,
+                );
+            }
         }
+    }
+}
+
+/// What RIFT 2 is told of a direct message's delivery. Only an
+/// acknowledgment is delivered; none of the states before one is.
+fn delivery_state(delivery: Delivery) -> i32 {
+    match delivery {
+        Delivery::Delivered => R2H_DELIVERED,
+        Delivery::Flooded => R2H_DELIVERED_FLOOD,
+        Delivery::Unconfirmed => R2H_UNCONFIRMED,
+        Delivery::Undelivered => R2H_UNDELIVERED,
+        Delivery::Sending | Delivery::Sent | Delivery::Confirming => R2H_PENDING,
     }
 }
 
 fn settled(node: &Node, chat: ChatId, message: MessageId) {
     let Some(sent_at) = critical_section::with(|cs| {
-        let mut sent = SENT.borrow_ref_mut(cs);
-        let index = sent.iter().position(|&(id, _)| id == message)?;
-        Some(sent.remove(index).1)
+        let sent = SENT.borrow_ref(cs);
+        sent.iter()
+            .find(|&&(id, _)| id == message)
+            .map(|&(_, at)| at)
     }) else {
         return;
     };
-    if node
-        .message(chat, message)
-        .is_some_and(|sent| sent.delivery.delivered())
-    {
-        unsafe { r2h_delivered(ticket(message), now_ms().wrapping_sub(sent_at)) };
+    let Some(sent) = node.message(chat, message) else {
+        return;
+    };
+    let outcome = delivery_state(sent.delivery);
+    if outcome == R2H_PENDING {
+        return;
     }
+    // Delivered is final. One not acknowledged stays watched: an
+    // acknowledgment that comes late still turns it delivered.
+    if outcome == R2H_DELIVERED || outcome == R2H_DELIVERED_FLOOD {
+        critical_section::with(|cs| SENT.borrow_ref_mut(cs).retain(|&(id, _)| id != message));
+    }
+    let trip = if sent_at == SENT_BEFORE_START {
+        R2H_TRIP_UNKNOWN
+    } else {
+        now_ms().wrapping_sub(sent_at).min(R2H_TRIP_UNKNOWN - 1)
+    };
+    unsafe { r2h_delivery(ticket(message), outcome, trip) };
+}
+
+/// Shows the history the node holds again, as RIFT 2 starts: each
+/// conversation's newest messages, all of them oldest first.
+fn restore(node: &Node) {
+    struct Item {
+        chat: ChatId,
+        message: MessageId,
+        time: u32,
+        unread: bool,
+    }
+    let mut items: alloc::vec::Vec<Item> = alloc::vec::Vec::new();
+    for i in 0..node.chat_count() {
+        let Some(chat) = node.chat_at(i) else {
+            continue;
+        };
+        let Some(summary) = node.chat(chat) else {
+            continue;
+        };
+        if matches!(summary.kind, ChatKind::Channel { .. }) && channel_index(chat).is_none() {
+            continue;
+        }
+        let rows = node.rows(chat);
+        let first = items.len();
+        // A message without a time keeps its place in its conversation: it
+        // takes the time of the one before it.
+        let mut time = 0u32;
+        for row in rows.saturating_sub(RESTORE_PER_CHAT)..rows {
+            let Some(message) = node.row_id(chat, row) else {
+                continue;
+            };
+            if let Some(at) = node.message(chat, message).and_then(|m| m.time) {
+                time = at;
+            }
+            items.push(Item {
+                chat,
+                message,
+                time,
+                unread: false,
+            });
+        }
+        if summary.unread
+            && let Some(last) = items[first..].last_mut()
+        {
+            last.unread = true;
+        }
+    }
+    items.sort_by_key(|item| item.time);
+    let skip = items.len().saturating_sub(RESTORE_MAX);
+    let mut shown_count = 0usize;
+    for item in &items[skip..] {
+        if restore_one(node, item.chat, item.message, item.unread) {
+            shown_count += 1;
+        }
+    }
+    debug_log(format_args!(
+        "rift: history restored, {shown_count} messages"
+    ));
+}
+
+/// One message of the history, to RIFT 2. Whether it was shown.
+fn restore_one(node: &Node, chat: ChatId, message: MessageId, unread: bool) -> bool {
+    let Some(kept) = node.message(chat, message) else {
+        return false;
+    };
+    if !shown(&kept) {
+        return false;
+    }
+    let Some(summary) = node.chat(chat) else {
+        return false;
+    };
+    let outgoing = kept.direction == Direction::Outbound;
+    let mut stored = Stored {
+        kind: CONV_CHANNEL,
+        channel_index: 0,
+        key: [0; 32],
+        outgoing,
+        unread,
+        hops: if outgoing {
+            0xFF
+        } else {
+            repeaters_between(node, chat, message)
+        },
+        sender: core::ptr::null(),
+        text: kept.text.as_ptr().cast(),
+        len: kept.text.len(),
+        utc: kept.time.unwrap_or(0),
+        state: 0,
+        ticket: 0,
+    };
+    let sender: CText<40> = match summary.kind {
+        ChatKind::Channel { .. } => {
+            let Some(index) = channel_index(chat) else {
+                return false;
+            };
+            stored.channel_index = index as i32;
+            match (&kept.sender, outgoing) {
+                (Some(sender), false) => CText::new(&sender.name),
+                _ => CText::new(&summary.name),
+            }
+        }
+        ChatKind::Peer { .. } => {
+            let Some(key) = chat_key(node, chat) else {
+                return false;
+            };
+            stored.kind = CONV_DM;
+            stored.key = key;
+            if outgoing {
+                stored.ticket = ticket(message);
+                stored.state = delivery_state(kept.delivery);
+                if stored.state == R2H_PENDING {
+                    critical_section::with(|cs| {
+                        let mut sent = SENT.borrow_ref_mut(cs);
+                        if !sent.iter().any(|&(id, _)| id == message) && !sent.is_full() {
+                            _ = sent.push((message, SENT_BEFORE_START));
+                        }
+                    });
+                }
+            }
+            CText::new(&summary.name)
+        }
+    };
+    stored.sender = sender.as_ptr();
+    unsafe { r2h_restore(&stored) };
+    true
 }
 
 /// UTF-8 text, cut at a character to fit, and terminated.
