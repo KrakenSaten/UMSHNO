@@ -207,6 +207,153 @@ struct ConversationThreadView: View {
     }
 
     var body: some View {
+        thread
+        .sheet(item: $inspectedMessage) { message in
+            NavigationStack {
+                MessageDetailsSheet(
+                    message: message,
+                    renderRepeaterHint: peerActions.renderRepeaterHint,
+                    peerBrowsing: peerBrowsing,
+                    identifyRepeater: peerActions.identifyRepeater
+                ) { inspectedMessage = nil }
+            }
+        }
+        .failureAlert($failure)
+        .sheet(item: $editingMessage) { message in
+            MessageEditSheet(
+                originalBody: message.body,
+                text: $editDraft,
+                save: { newBody in
+                    editingMessage = nil
+                    await edit(message, newBody: newBody)
+                },
+                cancel: { editingMessage = nil }
+            )
+        }
+        .sheet(item: $reactingMessage) { message in
+            EmojiReactionSheet { emoji in
+                reactingMessage = nil
+                recentReactions = ReactionEmoji.recent(recentReactions, picking: emoji)
+                sendReaction { try await messageActions.react(conversation, message, .other(cluster: emoji)) }
+            } cancel: {
+                reactingMessage = nil
+            }
+        }
+        // Turning the warning down before a send, by Cancel or a swipe,
+        // leaves EMERGENCY too. The draft stays. Turned down before anything
+        // else, it just drops what was waiting. Agreed to but not taken by
+        // the core, it drops what was waiting and says why.
+        .sheet(isPresented: $showsEmergencyWarning, onDismiss: {
+            let wasSend = certifiedAction == nil
+            certifiedAction = nil
+            if let notice = certificationFailure {
+                certificationFailure = nil
+                failure = notice
+            } else if wasSend, !agreedHere {
+                leaveConversation()
+            }
+        }) {
+            EmergencyWarningSheet(sends: certifiedAction == nil) {
+                do {
+                    try groupActions.certifyEmergency()
+                    agreedHere = true
+                } catch {
+                    certificationFailure = FailureNotice(
+                        certifiedAction == nil
+                            ? Self.messageNotSentTitle
+                            : String(localized: "Not Sent", comment: "Alert title: a request could not go out."),
+                        error
+                    )
+                    showsEmergencyWarning = false
+                    return
+                }
+                showsEmergencyWarning = false
+                if let action = certifiedAction {
+                    certifiedAction = nil
+                    action()
+                } else {
+                    Task { await send() }
+                }
+            } cancel: {
+                showsEmergencyWarning = false
+            }
+        }
+        .confirmationDialog(
+            "Delete This Message?",
+            isPresented: Binding(
+                get: { deletingMessage != nil },
+                set: { if !$0 { deletingMessage = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(role: .destructive) {
+                if let message = deletingMessage {
+                    deletingMessage = nil
+                    Task { await delete(message) }
+                }
+            } label: {
+                Text(
+                    "Delete for Everyone",
+                    comment: "Button: deletes a sent message from every recipient's transcript, not only this phone's."
+                )
+            }
+        } message: {
+            Text(deleteMessageWarning)
+        }
+        // Confirmed rather than fired on the tap: the badge sits right where
+        // a finger rests while scrolling, and a resend puts frames on the
+        // air—never something a stray touch should do. What the tap means
+        // depends on the failure's age. A recent one goes out again as
+        // itself, invisible to anyone who already has it; an old one can
+        // only go out as a genuinely new message. One that went under forward
+        // secrecy never quietly goes without it: going without is its own
+        // choice.
+        .confirmationDialog(
+            resendingMessage?.actions.resend == .asNew
+                ? String(
+                    localized: "Resend This Message?",
+                    comment: "Title of the dialog that sends an old undelivered message again as a new one."
+                )
+                : String(
+                    localized: "Retry Sending Message?",
+                    comment: "Title of the dialog that sends a recent undelivered message again."
+                ),
+            isPresented: Binding(
+                get: { resendingMessage != nil },
+                set: { if !$0 { resendingMessage = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let message = resendingMessage {
+                Button {
+                    resendingMessage = nil
+                    resend(message, forwardSecret: message.isForwardSecret)
+                } label: {
+                    if message.actions.resend == .inPlace {
+                        Text("Try Again", comment: "Button: send a recent undelivered message again.")
+                    } else {
+                        Text("Resend", comment: "Button: send an old undelivered message again as a new one.")
+                    }
+                }
+                if message.isForwardSecret {
+                    Button {
+                        resendingMessage = nil
+                        resend(message, forwardSecret: false)
+                    } label: {
+                        Text(
+                            "Send Without PFS",
+                            comment: "Button: send an undelivered message again without perfect forward secrecy. PFS is an acronym and is not translated."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// The transcript, the composer and the header, without the message
+    /// sheets and dialogs `body` adds: as one expression the two are more
+    /// than the compiler will type-check.
+    private var thread: some View {
         VStack(spacing: 0) {
             // Gated on the summary rather than the window: the summary knows
             // synchronously whether anything was ever said here, so a long
@@ -649,146 +796,6 @@ struct ConversationThreadView: View {
                     peerActions: peerActions,
                     messageActions: messageActions
                 )
-            }
-        }
-        .sheet(item: $inspectedMessage) { message in
-            NavigationStack {
-                MessageDetailsSheet(
-                    message: message,
-                    renderRepeaterHint: peerActions.renderRepeaterHint,
-                    peerBrowsing: peerBrowsing,
-                    identifyRepeater: peerActions.identifyRepeater
-                ) { inspectedMessage = nil }
-            }
-        }
-        .failureAlert($failure)
-        .sheet(item: $editingMessage) { message in
-            MessageEditSheet(
-                originalBody: message.body,
-                text: $editDraft,
-                save: { newBody in
-                    editingMessage = nil
-                    await edit(message, newBody: newBody)
-                },
-                cancel: { editingMessage = nil }
-            )
-        }
-        .sheet(item: $reactingMessage) { message in
-            EmojiReactionSheet { emoji in
-                reactingMessage = nil
-                recentReactions = ReactionEmoji.recent(recentReactions, picking: emoji)
-                sendReaction { try await messageActions.react(conversation, message, .other(cluster: emoji)) }
-            } cancel: {
-                reactingMessage = nil
-            }
-        }
-        // Turning the warning down before a send, by Cancel or a swipe,
-        // leaves EMERGENCY too. The draft stays. Turned down before anything
-        // else, it just drops what was waiting. Agreed to but not taken by
-        // the core, it drops what was waiting and says why.
-        .sheet(isPresented: $showsEmergencyWarning, onDismiss: {
-            let wasSend = certifiedAction == nil
-            certifiedAction = nil
-            if let notice = certificationFailure {
-                certificationFailure = nil
-                failure = notice
-            } else if wasSend, !agreedHere {
-                leaveConversation()
-            }
-        }) {
-            EmergencyWarningSheet(sends: certifiedAction == nil) {
-                do {
-                    try groupActions.certifyEmergency()
-                    agreedHere = true
-                } catch {
-                    certificationFailure = FailureNotice(
-                        certifiedAction == nil
-                            ? Self.messageNotSentTitle
-                            : String(localized: "Not Sent", comment: "Alert title: a request could not go out."),
-                        error
-                    )
-                    showsEmergencyWarning = false
-                    return
-                }
-                showsEmergencyWarning = false
-                if let action = certifiedAction {
-                    certifiedAction = nil
-                    action()
-                } else {
-                    Task { await send() }
-                }
-            } cancel: {
-                showsEmergencyWarning = false
-            }
-        }
-        .confirmationDialog(
-            "Delete This Message?",
-            isPresented: Binding(
-                get: { deletingMessage != nil },
-                set: { if !$0 { deletingMessage = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(role: .destructive) {
-                if let message = deletingMessage {
-                    deletingMessage = nil
-                    Task { await delete(message) }
-                }
-            } label: {
-                Text(
-                    "Delete for Everyone",
-                    comment: "Button: deletes a sent message from every recipient's transcript, not only this phone's."
-                )
-            }
-        } message: {
-            Text(deleteMessageWarning)
-        }
-        // Confirmed rather than fired on the tap: the badge sits right where
-        // a finger rests while scrolling, and a resend puts frames on the
-        // air—never something a stray touch should do. What the tap means
-        // depends on the failure's age. A recent one goes out again as
-        // itself, invisible to anyone who already has it; an old one can
-        // only go out as a genuinely new message. One that went under forward
-        // secrecy never quietly goes without it: going without is its own
-        // choice.
-        .confirmationDialog(
-            resendingMessage?.actions.resend == .asNew
-                ? String(
-                    localized: "Resend This Message?",
-                    comment: "Title of the dialog that sends an old undelivered message again as a new one."
-                )
-                : String(
-                    localized: "Retry Sending Message?",
-                    comment: "Title of the dialog that sends a recent undelivered message again."
-                ),
-            isPresented: Binding(
-                get: { resendingMessage != nil },
-                set: { if !$0 { resendingMessage = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let message = resendingMessage {
-                Button {
-                    resendingMessage = nil
-                    resend(message, forwardSecret: message.isForwardSecret)
-                } label: {
-                    if message.actions.resend == .inPlace {
-                        Text("Try Again", comment: "Button: send a recent undelivered message again.")
-                    } else {
-                        Text("Resend", comment: "Button: send an old undelivered message again as a new one.")
-                    }
-                }
-                if message.isForwardSecret {
-                    Button {
-                        resendingMessage = nil
-                        resend(message, forwardSecret: false)
-                    } label: {
-                        Text(
-                            "Send Without PFS",
-                            comment: "Button: send an undelivered message again without perfect forward secrecy. PFS is an acronym and is not translated."
-                        )
-                    }
-                }
             }
         }
     }
