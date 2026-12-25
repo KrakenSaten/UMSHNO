@@ -990,5 +990,7 @@ impl Runner {
         if batch != MobileRadioDriverUpdateRecord::default() {
             self.shared.publish(batch, states);
         }
+        // Last, so a caller reads the state its answer came from.
+        self.core.release_answers();
     }
 }

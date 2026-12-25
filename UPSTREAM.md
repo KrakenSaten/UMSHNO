@@ -97,3 +97,4 @@ release tags were not pushed: they name upstream releases.
 | Upstream sync at `74ad379f6` (2026-12-25) | Yes | Merge commit; upstream's channel-to-group renames are followed in UMSHNO's own code (`HeldChannel` is `HeldGroup`), its `TransmitOutcome` replaces our rejected-frame result, and `trouble` is pinned to upstream's commit again |
 | Held-frame fuzz seeds wait out the acknowledgment quiet period | Yes | Test input only; offer upstream |
 | iOS conversation view split in two expressions | Yes | The compiler gave up on it as one; offer upstream |
+| Phone core: a radio operation answers its caller after the state it led to is published | Yes | Offer upstream |

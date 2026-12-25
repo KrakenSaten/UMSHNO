@@ -147,6 +147,7 @@ impl Bench {
     fn carry(&mut self, effects: Vec<Effect>) {
         let mut batch = effects;
         loop {
+            self.core.release_answers();
             for effect in batch.drain(..) {
                 match effect {
                     Effect::Send {
@@ -330,6 +331,21 @@ fn outcome<T: std::fmt::Debug>(
     mut receiver: oneshot::Receiver<Result<T, MobileRadioError>>,
 ) -> Option<Result<T, MobileRadioError>> {
     receiver.try_recv().ok()
+}
+
+/// A caller is answered once the effects of the same event are carried
+/// out. Answered as the core reached the outcome, a caller waiting for the
+/// attach could read the published state before the attach was in it.
+#[test]
+fn a_caller_is_answered_after_the_effects_are_carried_out() {
+    let mut bench = Bench::attached();
+    let (reply, mut outcome) = oneshot::channel();
+    let event = Event::Command(Command::Attached { reply });
+    let effects = bench.core.handle(event, bench.now());
+    assert!(outcome.try_recv().is_err(), "answered too early");
+    bench.carry(effects);
+    let state = outcome.try_recv().unwrap().unwrap();
+    assert_eq!(&state, bench.state());
 }
 
 #[test]
