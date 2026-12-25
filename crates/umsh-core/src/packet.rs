@@ -3,6 +3,7 @@ use core::ops::Range;
 use crate::{
     EncodeError, ParseError, SignatureInputError,
     options::{OptionDecoder, TraceRef},
+    region_option::RegionOption,
 };
 
 /// Current UMSH packet version encoded in the FCF high bits.
@@ -24,8 +25,8 @@ pub const FRAME_SIGNATURE_OPTION_LEN: usize = 4 + SIGNATURE_LEN;
 ///
 /// The canonical TLV form turns an option record of `h + L` wire bytes
 /// (`h ≥ 1`) into `4 + L ≤ 4(h + L)` bytes, and every other field enters at
-/// most at its own length. The 2 is the AAD terminator and the 32 the channel
-/// commitment.
+/// most at its own length. The 2 is the AAD terminator and the 32 the group
+/// ID.
 pub const SIGNATURE_INPUT_MAX: usize = SIGNATURE_LABEL.len() + 2 + 32 + 4 * MAX_FRAME_LEN;
 
 /// Packet class encoded in the frame-control field.
@@ -38,8 +39,8 @@ pub enum PacketType {
     UnicastAckReq = 3,
     Multicast = 4,
     Reserved5 = 5,
-    BlindUnicast = 6,
-    BlindUnicastAckReq = 7,
+    GroupUnicast = 6,
+    GroupUnicastAckReq = 7,
 }
 
 impl PacketType {
@@ -52,8 +53,8 @@ impl PacketType {
             3 => Self::UnicastAckReq,
             4 => Self::Multicast,
             5 => Self::Reserved5,
-            6 => Self::BlindUnicast,
-            _ => Self::BlindUnicastAckReq,
+            6 => Self::GroupUnicast,
+            _ => Self::GroupUnicastAckReq,
         }
     }
 
@@ -64,14 +65,14 @@ impl PacketType {
             Self::Unicast
                 | Self::UnicastAckReq
                 | Self::Multicast
-                | Self::BlindUnicast
-                | Self::BlindUnicastAckReq
+                | Self::GroupUnicast
+                | Self::GroupUnicastAckReq
         )
     }
 
     /// Return whether this packet type requests a MAC ACK.
     pub fn ack_requested(self) -> bool {
-        matches!(self, Self::UnicastAckReq | Self::BlindUnicastAckReq)
+        matches!(self, Self::UnicastAckReq | Self::GroupUnicastAckReq)
     }
 
     /// Return whether this packet type participates in mesh routing/forwarding.
@@ -141,8 +142,8 @@ impl PayloadType {
                 packet_type,
                 PacketType::Unicast
                     | PacketType::UnicastAckReq
-                    | PacketType::BlindUnicast
-                    | PacketType::BlindUnicastAckReq
+                    | PacketType::GroupUnicast
+                    | PacketType::GroupUnicastAckReq
                     | PacketType::Multicast
                     | PacketType::Broadcast
             ),
@@ -150,8 +151,8 @@ impl PayloadType {
                 packet_type,
                 PacketType::Unicast
                     | PacketType::UnicastAckReq
-                    | PacketType::BlindUnicast
-                    | PacketType::BlindUnicastAckReq
+                    | PacketType::GroupUnicast
+                    | PacketType::GroupUnicastAckReq
                     | PacketType::Multicast
             ),
             // Only a Hello rides a broadcast; every other Meet message is
@@ -165,8 +166,8 @@ impl PayloadType {
                     packet_type,
                     PacketType::Unicast
                         | PacketType::UnicastAckReq
-                        | PacketType::BlindUnicast
-                        | PacketType::BlindUnicastAckReq
+                        | PacketType::GroupUnicast
+                        | PacketType::GroupUnicastAckReq
                 )
             }
         }
@@ -461,46 +462,46 @@ impl core::fmt::Display for RepeaterHint {
     }
 }
 
-/// Two-byte multicast channel identifier.
+/// Two-byte group hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ChannelId(pub [u8; 2]);
+pub struct GroupHint(pub [u8; 2]);
 
-/// Sixteen-byte channel tag: a local identity for a channel, wide enough to
-/// distinguish channels that a [`ChannelId`] cannot.
+/// Sixteen-byte short group ID: a local identity for a group, wide enough to
+/// distinguish groups that a [`GroupHint`] cannot.
 ///
-/// The two-byte identifier is a hint, and collisions between distinct channel
-/// keys are legal—a frame belongs to whichever channel key authenticates it,
-/// not to whichever key derives the same identifier. Bookkeeping that has no
-/// key at hand to authenticate against therefore needs a wider name; this is
-/// that name. Nothing on the wire carries it.
+/// Two bytes are only a hint, and collisions between distinct group keys are
+/// legal—a frame belongs to whichever group key authenticates it, not to
+/// whichever key derives the same hint. Bookkeeping that has no key at hand to
+/// authenticate against therefore needs a wider name; this is that name.
+/// Nothing on the wire carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ChannelTag(pub [u8; 16]);
+pub struct ShortGroupId(pub [u8; 16]);
 
-impl ChannelTag {
-    /// The channel identifier this tag begins with.
+impl ShortGroupId {
+    /// The group hint this short group ID begins with.
     ///
-    /// Both come from the same derivation, so the identifier is the tag's own
+    /// Both come from the same derivation, so the hint is the short ID's own
     /// first two bytes rather than a separate computation.
-    pub fn channel_id(&self) -> ChannelId {
-        ChannelId([self.0[0], self.0[1]])
+    pub fn group_hint(&self) -> GroupHint {
+        GroupHint([self.0[0], self.0[1]])
     }
 }
 
-/// Thirty-two-byte channel commitment: the first 32 bytes of the same
-/// derivation [`ChannelTag`] and [`ChannelId`] begin.
+/// Thirty-two-byte group ID: the first 32 bytes of the same
+/// derivation [`ShortGroupId`] and [`GroupHint`] begin.
 ///
-/// A signature over a channel frame covers it, so the signature holds only on
-/// the channel whose key it was made under, never on another key that shares
-/// the two-byte identifier. Nothing on the wire carries it.
+/// A signature over a group frame covers it, so the signature holds only on
+/// the group whose key it was made under, never on another key that shares
+/// the group hint. Nothing on the wire carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ChannelCommitment(pub [u8; 32]);
+pub struct GroupId(pub [u8; 32]);
 
-impl ChannelCommitment {
-    /// The channel tag this commitment begins with.
-    pub fn channel_tag(&self) -> ChannelTag {
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&self.0[..16]);
-        ChannelTag(tag)
+impl GroupId {
+    /// The short group ID this ID begins with.
+    pub fn short_group_id(&self) -> ShortGroupId {
+        let mut short = [0u8; 16];
+        short.copy_from_slice(&self.0[..16]);
+        ShortGroupId(short)
     }
 }
 
@@ -576,21 +577,21 @@ impl core::str::FromStr for PublicKey {
     }
 }
 
-/// Raw 32-byte multicast channel secret.
+/// Raw 32-byte group key.
 #[derive(Clone, Copy, zeroize::Zeroize)]
-pub struct ChannelKey(pub [u8; 32]);
+pub struct GroupKey(pub [u8; 32]);
 
-impl PartialEq for ChannelKey {
+impl PartialEq for GroupKey {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl Eq for ChannelKey {}
+impl Eq for GroupKey {}
 
-impl core::fmt::Debug for ChannelKey {
+impl core::fmt::Debug for GroupKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ChannelKey([redacted])")
+        f.write_str("GroupKey([redacted])")
     }
 }
 
@@ -668,7 +669,7 @@ impl SecInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionNumber {
     FrameSignature,
-    RegionCode,
+    Region,
     SourceRoute,
     OperatorCallsign,
     MinRssi,
@@ -687,7 +688,7 @@ impl OptionNumber {
     pub fn as_u16(self) -> u16 {
         match self {
             Self::FrameSignature => 0,
-            Self::RegionCode => 11,
+            Self::Region => 11,
             Self::SourceRoute => 3,
             Self::OperatorCallsign => 4,
             Self::MinRssi => 5,
@@ -724,7 +725,12 @@ impl OptionNumber {
     pub fn is_singleton(self) -> bool {
         matches!(
             self,
-            Self::Trace | Self::SourceRoute | Self::MinRssi | Self::RouteRetry | Self::MinSnr
+            Self::Trace
+                | Self::SourceRoute
+                | Self::MinRssi
+                | Self::RouteRetry
+                | Self::MinSnr
+                | Self::Region
         )
     }
 }
@@ -741,7 +747,7 @@ impl From<u16> for OptionNumber {
             8 => Self::AckMic,
             9 => Self::MinSnr,
             15 => Self::StationCallsign,
-            11 => Self::RegionCode,
+            11 => Self::Region,
             257 => Self::Fence,
             other => Self::Unknown(other),
         }
@@ -777,7 +783,7 @@ pub struct PacketHeader {
     pub options_range: Range<usize>,
     pub flood_hops: Option<FloodHops>,
     pub dst: Option<NodeHint>,
-    pub channel: Option<ChannelId>,
+    pub group: Option<GroupHint>,
     pub source: SourceAddrRef,
     pub sec_info: Option<SecInfo>,
     /// Located only, not verified.
@@ -816,7 +822,7 @@ impl PacketHeader {
 
         let packet_type = fcf.packet_type();
         let mut dst = None;
-        let mut channel = None;
+        let mut group = None;
         let mut source = SourceAddrRef::None;
         let mut sec_info = None;
 
@@ -844,7 +850,7 @@ impl PacketHeader {
                     options_range,
                     flood_hops,
                     dst,
-                    channel,
+                    group,
                     source,
                     sec_info,
                     signature,
@@ -882,7 +888,7 @@ impl PacketHeader {
                     options_range,
                     flood_hops,
                     dst,
-                    channel,
+                    group,
                     source,
                     sec_info,
                     signature,
@@ -925,7 +931,7 @@ impl PacketHeader {
                     options_range,
                     flood_hops,
                     dst,
-                    channel,
+                    group,
                     source,
                     sec_info,
                     signature,
@@ -936,7 +942,7 @@ impl PacketHeader {
             }
             PacketType::Multicast => {
                 ensure_len(buf, cursor, 2)?;
-                channel = Some(ChannelId([buf[cursor], buf[cursor + 1]]));
+                group = Some(GroupHint([buf[cursor], buf[cursor + 1]]));
                 cursor += 2;
                 let parsed_sec = SecInfo::decode(&buf[cursor..])?;
                 let sec_len = parsed_sec.wire_len();
@@ -966,7 +972,7 @@ impl PacketHeader {
                         options_range,
                         flood_hops,
                         dst,
-                        channel,
+                        group,
                         source,
                         sec_info,
                         signature,
@@ -990,7 +996,7 @@ impl PacketHeader {
                         options_range,
                         flood_hops,
                         dst,
-                        channel,
+                        group,
                         source,
                         sec_info,
                         signature,
@@ -1000,9 +1006,9 @@ impl PacketHeader {
                     })
                 }
             }
-            PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => {
+            PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => {
                 ensure_len(buf, cursor, 2)?;
-                channel = Some(ChannelId([buf[cursor], buf[cursor + 1]]));
+                group = Some(GroupHint([buf[cursor], buf[cursor + 1]]));
                 cursor += 2;
                 let parsed_sec = SecInfo::decode(&buf[cursor..])?;
                 let sec_len = parsed_sec.wire_len();
@@ -1045,7 +1051,7 @@ impl PacketHeader {
                     options_range,
                     flood_hops,
                     dst,
-                    channel,
+                    group,
                     source,
                     sec_info,
                     signature,
@@ -1105,11 +1111,11 @@ impl PacketHeader {
         self.signature.as_ref().filter(|_| self.sec_info.is_some())
     }
 
-    /// Where a blind unicast's `DST ‖ SRC` address block sits in the frame,
+    /// Where a group unicast's `DST ‖ SRC` address block sits in the frame,
     /// encrypted or not. `None` for every other packet type.
-    pub fn blind_addr_range(&self) -> Option<Range<usize>> {
+    pub fn address_block_range(&self) -> Option<Range<usize>> {
         match self.packet_type() {
-            PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => {
+            PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => {
                 let len = 3 + source_len(self.fcf.full_source());
                 let end = self.body_range.start;
                 Some(end.checked_sub(len)?..end)
@@ -1119,18 +1125,18 @@ impl PacketHeader {
     }
 }
 
-/// A blind unicast's address block in plaintext: `DST (3) ‖ SRC (3 or 32)`.
+/// A group unicast's address block in plaintext: `DST (3) ‖ SRC (3 or 32)`.
 ///
-/// The AAD of a blind unicast covers these bytes in plaintext whether or not
+/// The AAD of a group unicast covers these bytes in plaintext whether or not
 /// they are encrypted on the wire, so [`feed_aad`] takes them as a value
 /// rather than reading the frame, where they may still be ciphertext.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlindAddr {
+pub struct AddressBlock {
     bytes: [u8; 35],
     len: u8,
 }
 
-impl BlindAddr {
+impl AddressBlock {
     /// Copy a plaintext address block. Returns `None` unless `bytes` is 6 or
     /// 35 bytes long.
     pub fn from_plaintext(bytes: &[u8]) -> Option<Self> {
@@ -1177,16 +1183,46 @@ pub const DEFAULT_MIN_RSSI_DBM: i16 = -100;
 /// zero-length value. Per the spec this value is subject to change.
 pub const DEFAULT_MIN_SNR_DB: i8 = -3;
 
+/// The highest Route Retry count: a sender re-attempts a logical packet at
+/// most this many times (UEP-0013 § Route Retry).
+pub const ROUTE_RETRY_CAP: u8 = 3;
+
+/// The retry count a Route Retry option's value carries. A count of 1 is
+/// sent empty and 2 or 3 as one byte; a one-byte value above the cap reads
+/// as the cap, and any other value as 1.
+pub fn route_retry_count(value: &[u8]) -> u8 {
+    match value {
+        [count] => (*count).clamp(1, ROUTE_RETRY_CAP),
+        _ => 1,
+    }
+}
+
+/// The Route Retry option value that carries `count`, which is clamped to
+/// 1 through [`ROUTE_RETRY_CAP`].
+pub fn route_retry_value(count: u8) -> &'static [u8] {
+    match count {
+        0 | 1 => &[],
+        2 => &[2],
+        _ => &[ROUTE_RETRY_CAP],
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedOptions {
-    pub region_code: Option<[u8; 2]>,
+    /// The first Region option, when its value can be interpreted. A
+    /// packet whose first one cannot carries no Region, and refuses
+    /// forwarding.
+    pub region: Option<RegionOption>,
     pub source_route: Option<Range<usize>>,
     /// A well-formed Trace option's value; read it through
     /// [`Self::trace`].
     pub trace: Option<Range<usize>>,
     pub min_rssi: Option<i16>,
     pub min_snr: Option<i8>,
-    pub route_retry: bool,
+    /// The Route Retry count, 1 to [`ROUTE_RETRY_CAP`], or 0 when the
+    /// packet carries no Route Retry option. Read it as presence through
+    /// [`Self::route_retry`].
+    pub route_retry_count: u8,
     /// The first Operator Callsign option's value, when it is a callsign
     /// ([`is_callsign`]). A packet whose first one is not carries no
     /// Operator Callsign.
@@ -1218,6 +1254,11 @@ impl ParsedOptions {
         self.has_unknown_delivery_critical || self.has_malformed_delivery_critical
     }
 
+    /// Whether the packet carries a Route Retry option.
+    pub fn route_retry(&self) -> bool {
+        self.route_retry_count != 0
+    }
+
     /// The frame's trace, parsed from `frame`, the buffer these options
     /// were extracted from.
     pub fn trace<'a>(&self, frame: &'a [u8]) -> Option<TraceRef<'a>> {
@@ -1238,10 +1279,10 @@ impl ParsedOptions {
         }
         let options = &buf[range.clone()];
         let mut decoder = OptionDecoder::new(options);
-        // Singletons already seen, by option number. Trace and Route Retry
-        // are read from their first occurrence (and a forwarder carries only
-        // that one); any other repeated singleton is ambiguous and is
-        // malformed in its classes.
+        // Singletons already seen, by option number. Trace, Route Retry,
+        // and Region are read from their first occurrence (and a forwarder
+        // carries only that one); any other repeated singleton is ambiguous
+        // and is malformed in its classes.
         let mut seen = 0u16;
         // Driven by hand rather than `for`: the value's offset comes from
         // the decoder's own position, which a `for` loop would move.
@@ -1257,7 +1298,10 @@ impl ParsedOptions {
             if option.is_singleton() {
                 let bit = 1u16 << number;
                 if seen & bit != 0 {
-                    if !matches!(option, OptionNumber::Trace | OptionNumber::RouteRetry) {
+                    if !matches!(
+                        option,
+                        OptionNumber::Trace | OptionNumber::RouteRetry | OptionNumber::Region
+                    ) {
                         parsed.mark_malformed(option);
                     }
                     continue;
@@ -1265,18 +1309,16 @@ impl ParsedOptions {
                 seen |= bit;
             }
             match option {
-                OptionNumber::RegionCode if value.len() == 2 => {
-                    parsed.region_code = Some([value[0], value[1]]);
-                }
-                OptionNumber::RegionCode => parsed.mark_malformed(option),
+                OptionNumber::Region => match RegionOption::parse(value) {
+                    Some(region) => parsed.region = Some(region),
+                    None => parsed.mark_malformed(option),
+                },
                 OptionNumber::Trace if TraceRef::parse(value).is_some() => {
                     parsed.trace = Some(value_range)
                 }
                 OptionNumber::Trace => parsed.mark_malformed(option),
                 OptionNumber::SourceRoute => parsed.source_route = Some(value_range),
-                // A flag: its presence is the meaning. Senders send it
-                // empty; a value is reserved and does not hide the flag.
-                OptionNumber::RouteRetry => parsed.route_retry = true,
+                OptionNumber::RouteRetry => parsed.route_retry_count = route_retry_count(value),
                 // Minimum RSSI (option 5): unsigned 1-byte value read as a
                 // negative dBm threshold (e.g. 130 → -130 dBm). A zero-length
                 // value selects the default threshold. Longer values are
@@ -1324,13 +1366,50 @@ impl ParsedOptions {
 mod parsed_options_tests {
     use super::*;
     use crate::options::OptionEncoder;
+    use crate::region_option::RegionList;
 
     #[test]
-    fn route_retry_is_a_flag_whatever_its_value() {
-        // Option 6, length 1: a reserved value does not hide the flag.
-        let buf = [0x61u8, 0x2A];
+    fn route_retry_carries_a_count() {
+        // Option 6 (delta 6). Empty is 1, one byte is the count, a byte
+        // past the cap reads as the cap, and anything else reads as 1.
+        let cases: [(&[u8], u8); 8] = [
+            (&[0x60], 1),
+            (&[0x61, 0x00], 1),
+            (&[0x61, 0x01], 1),
+            (&[0x61, 0x02], 2),
+            (&[0x61, 0x03], 3),
+            (&[0x61, 0x07], 3),
+            (&[0x61, 0xFF], 3),
+            (&[0x62, 0x00, 0x02], 1),
+        ];
+        for (buf, count) in cases {
+            let parsed = ParsedOptions::extract(buf, 0..buf.len()).unwrap();
+            assert_eq!(parsed.route_retry_count, count, "{buf:02X?}");
+            assert!(parsed.route_retry());
+            assert!(!parsed.has_malformed_forwarding_critical);
+        }
+        let parsed = ParsedOptions::extract(&[0x70], 0..1).unwrap();
+        assert_eq!(parsed.route_retry_count, 0);
+        assert!(!parsed.route_retry());
+    }
+
+    #[test]
+    fn route_retry_value_round_trips_every_count() {
+        assert_eq!(route_retry_value(1), &[] as &[u8]);
+        assert_eq!(route_retry_value(2), &[2]);
+        assert_eq!(route_retry_value(3), &[3]);
+        assert_eq!(route_retry_value(9), &[ROUTE_RETRY_CAP]);
+        for count in 1..=ROUTE_RETRY_CAP {
+            assert_eq!(route_retry_count(route_retry_value(count)), count);
+        }
+    }
+
+    #[test]
+    fn a_repeated_route_retry_is_read_from_its_first_occurrence() {
+        // `61 02` then `61 03` at delta 0.
+        let buf = [0x61u8, 0x02, 0x01, 0x03];
         let parsed = ParsedOptions::extract(&buf, 0..buf.len()).unwrap();
-        assert!(parsed.route_retry);
+        assert_eq!(parsed.route_retry_count, 2);
         assert!(!parsed.has_malformed_forwarding_critical);
     }
 
@@ -1361,10 +1440,24 @@ mod parsed_options_tests {
         let parsed = ParsedOptions::extract(&buf, 0..buf.len()).unwrap();
         assert_eq!(parsed.source_route, Some(1..3));
         assert!(parsed.has_malformed_forwarding_critical);
-        // Region Code (11) is not a singleton: two are a list.
+    }
+
+    #[test]
+    fn a_repeated_region_is_read_from_its_first_occurrence() {
+        // Region (11) `SJC`, then Region `MFR`.
         let buf = [0xB2u8, 0x78, 0x53, 0x02, 0x52, 0x42];
         let parsed = ParsedOptions::extract(&buf, 0..buf.len()).unwrap();
-        assert!(!parsed.has_malformed_forwarding_critical);
+        assert_eq!(
+            parsed.region,
+            Some(RegionOption::List(RegionList::one([0x78, 0x53])))
+        );
+        assert!(!parsed.refuses_forwarding());
+        // An uninterpretable first one refuses forwarding, whatever follows.
+        let buf = [0xB3u8, 1, 2, 3, 0x02, 0x52, 0x42];
+        let parsed = ParsedOptions::extract(&buf, 0..buf.len()).unwrap();
+        assert_eq!(parsed.region, None);
+        assert!(parsed.has_malformed_forwarding_critical);
+        assert!(!parsed.refuses_delivery());
     }
 
     #[test]
@@ -1464,18 +1557,26 @@ mod parsed_options_tests {
     }
 
     #[test]
-    fn region_code_wrong_length_is_malformed() {
-        for len in [0usize, 1, 3] {
+    fn region_values_of_no_bytes_or_an_odd_length_above_one_are_malformed() {
+        for len in [0usize, 3, 5] {
             let mut buf = [0u8; 16];
             let mut encoder = OptionEncoder::new(&mut buf);
             encoder
-                .put(OptionNumber::RegionCode.as_u16(), &[0xAB; 3][..len])
+                .put(OptionNumber::Region.as_u16(), &[0xAB; 5][..len])
                 .unwrap();
             let used = encoder.finish();
             let parsed = ParsedOptions::extract(&buf, 0..used).unwrap();
-            assert_eq!(parsed.region_code, None, "len {len}");
+            assert_eq!(parsed.region, None, "len {len}");
             assert!(parsed.has_malformed_forwarding_critical, "len {len}");
         }
+    }
+
+    #[test]
+    fn a_one_byte_region_is_an_intent() {
+        let buf = [0xB1u8, 0x0A];
+        let parsed = ParsedOptions::extract(&buf, 0..buf.len()).unwrap();
+        assert_eq!(parsed.region, Some(RegionOption::Intent(0x0A)));
+        assert!(!parsed.refuses_forwarding());
     }
 
     #[test]
@@ -1547,8 +1648,8 @@ pub fn iter_options<'a>(buf: &'a [u8], range: Range<usize>) -> OptionDecoder<'a>
 /// | Broadcast | `FCF ‖ SRC ‖ options ‖ FFFF` |
 /// | MAC ack | `FCF ‖ options ‖ FFFF` |
 /// | Unicast | `FCF ‖ DST ‖ SRC ‖ SECINFO ‖ options ‖ FFFF` |
-/// | Multicast | `FCF ‖ CHANNEL ‖ SECINFO ‖ options ‖ FFFF` |
-/// | Blind unicast | `FCF ‖ CHANNEL ‖ SECINFO ‖ options ‖ FFFF ‖ DST ‖ SRC` |
+/// | Multicast | `FCF ‖ GROUP ‖ SECINFO ‖ options ‖ FFFF` |
+/// | Group unicast | `FCF ‖ GROUP ‖ SECINFO ‖ options ‖ FFFF ‖ DST ‖ SRC` |
 ///
 /// The packet format is self-describing from left to right, and the
 /// terminator restores the delimiter the record re-encoding drops, so the AAD
@@ -1556,17 +1657,17 @@ pub fn iter_options<'a>(buf: &'a [u8], range: Range<usize>) -> OptionDecoder<'a>
 /// dynamic, and dynamic options never enter the AAD. Multicast's `SRC` is
 /// never here; it is the start of S2 (see [`PacketHeader::protected_range`]).
 ///
-/// A blind unicast's address block enters in plaintext whether or not it is
-/// encrypted on the wire, so it is passed in as `blind_addr` and is required
+/// A group unicast's address block enters in plaintext whether or not it is
+/// encrypted on the wire, so it is passed in as `address_block` and is required
 /// for that family. An option block that fails to decode is an error rather
 /// than a silently shortened AAD.
 pub fn feed_aad(
     header: &PacketHeader,
     packet_buf: &[u8],
-    blind_addr: Option<&BlindAddr>,
-    sink: impl FnMut(&[u8]),
+    address_block: Option<&AddressBlock>,
+    mut sink: impl FnMut(&[u8]),
 ) -> Result<(), ParseError> {
-    feed_aad_inner(header, packet_buf, blind_addr, false, sink)
+    feed_aad_inner(header, packet_buf, address_block, false, &mut sink)
 }
 
 /// [`feed_aad`], optionally with a broadcast's Frame Signature value fed as
@@ -1574,9 +1675,9 @@ pub fn feed_aad(
 fn feed_aad_inner(
     header: &PacketHeader,
     packet_buf: &[u8],
-    blind_addr: Option<&BlindAddr>,
+    address_block: Option<&AddressBlock>,
     zero_signature: bool,
-    mut sink: impl FnMut(&[u8]),
+    sink: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ParseError> {
     sink(&[header.fcf.aad_byte()]);
     let feed_source = |sink: &mut dyn FnMut(&[u8])| -> Result<(), ParseError> {
@@ -1603,21 +1704,21 @@ fn feed_aad_inner(
         Ok(())
     };
 
-    let blind = matches!(
+    let group_unicast = matches!(
         header.packet_type(),
-        PacketType::BlindUnicast | PacketType::BlindUnicastAckReq
+        PacketType::GroupUnicast | PacketType::GroupUnicastAckReq
     );
     match header.packet_type() {
-        PacketType::Broadcast => feed_source(&mut sink)?,
+        PacketType::Broadcast => feed_source(sink)?,
         PacketType::MacAck => {}
         PacketType::Unicast | PacketType::UnicastAckReq => {
             sink(&header.dst.ok_or(ParseError::Truncated)?.0);
-            feed_source(&mut sink)?;
-            feed_sec_info(&mut sink)?;
+            feed_source(sink)?;
+            feed_sec_info(sink)?;
         }
-        PacketType::Multicast | PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => {
-            sink(&header.channel.ok_or(ParseError::Truncated)?.0);
-            feed_sec_info(&mut sink)?;
+        PacketType::Multicast | PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => {
+            sink(&header.group.ok_or(ParseError::Truncated)?.0);
+            feed_sec_info(sink)?;
         }
         PacketType::Reserved5 => return Err(ParseError::MalformedOption),
     }
@@ -1645,8 +1746,8 @@ fn feed_aad_inner(
     }
     sink(&[0xFF, 0xFF]);
 
-    if blind {
-        let addr = blind_addr.ok_or(ParseError::MissingAddressBlock)?;
+    if group_unicast {
+        let addr = address_block.ok_or(ParseError::MissingAddressBlock)?;
         if addr.as_bytes().len() != 3 + source_len(header.fcf.full_source()) {
             return Err(ParseError::MissingAddressBlock);
         }
@@ -1658,33 +1759,33 @@ fn feed_aad_inner(
 /// Write the bytes a frame's signature signs into `out`, returning their
 /// length:
 ///
-/// `SIGNATURE_LABEL ‖ AAD ‖ [CHANNEL COMMITMENT] ‖ plaintext`
+/// `SIGNATURE_LABEL ‖ AAD ‖ [GROUP ID] ‖ plaintext`
 ///
 /// - The AAD is [`feed_aad`]'s, except that a broadcast's Frame Signature
 ///   enters as its counter followed by 64 zeros.
-/// - The commitment follows for a frame that names a channel, and only then:
-///   `channel` must be present exactly when the header has a channel, since
-///   the frame's bytes alone cannot name its channel key.
+/// - The group ID follows for a frame that carries a group hint, and only
+///   then: `group` must be present exactly when the header has a group hint,
+///   since the frame's bytes alone cannot name its group key.
 /// - The plaintext is what S2 covers, without the signature: `SRC ‖ PAYLOAD`
 ///   for multicast and the payload for every other type. With `E` set the
 ///   frame must already be open.
 ///
 /// Signing and verifying both use this. The AAD fixes its own end and its
-/// FCF says whether a commitment follows, so no two frames share an input.
+/// FCF says whether a group ID follows, so no two frames share an input.
 /// [`SIGNATURE_INPUT_MAX`] bytes always suffice for a frame the parser
 /// accepts.
 pub fn signature_input(
     header: &PacketHeader,
     packet_buf: &[u8],
-    blind_addr: Option<&BlindAddr>,
-    channel: Option<&ChannelCommitment>,
+    address_block: Option<&AddressBlock>,
+    group: Option<&GroupId>,
     out: &mut [u8],
 ) -> Result<usize, SignatureInputError> {
     if header.signature.is_none() {
         return Err(SignatureInputError::Unsigned);
     }
-    if header.channel.is_some() != channel.is_some() {
-        return Err(SignatureInputError::ChannelMismatch);
+    if header.group.is_some() != group.is_some() {
+        return Err(SignatureInputError::GroupMismatch);
     }
     let mut len = 0;
     let mut overflow = false;
@@ -1696,9 +1797,9 @@ pub fn signature_input(
         len += bytes.len();
     };
     sink(SIGNATURE_LABEL);
-    feed_aad_inner(header, packet_buf, blind_addr, true, &mut sink)?;
-    if let Some(commitment) = channel {
-        sink(&commitment.0);
+    feed_aad_inner(header, packet_buf, address_block, true, &mut sink)?;
+    if let Some(group_id) = group {
+        sink(&group_id.0);
     }
     let plaintext = header.protected_range().start..header.body_range.end;
     sink(
@@ -1825,7 +1926,7 @@ pub struct UnsealedPacket<'a> {
     buf: &'a mut [u8],
     total_len: usize,
     body_range: Range<usize>,
-    blind_addr_range: Option<Range<usize>>,
+    address_block_range: Option<Range<usize>>,
     signature_range: Option<Range<usize>>,
     mic_range: Range<usize>,
     sec_info_range: Range<usize>,
@@ -1838,7 +1939,7 @@ impl<'a> UnsealedPacket<'a> {
         buf: &'a mut [u8],
         total_len: usize,
         body_range: Range<usize>,
-        blind_addr_range: Option<Range<usize>>,
+        address_block_range: Option<Range<usize>>,
         signature_range: Option<Range<usize>>,
         mic_range: Range<usize>,
         sec_info_range: Range<usize>,
@@ -1848,7 +1949,7 @@ impl<'a> UnsealedPacket<'a> {
             buf,
             total_len,
             body_range,
-            blind_addr_range,
+            address_block_range,
             signature_range,
             mic_range,
             sec_info_range,
@@ -1868,12 +1969,12 @@ impl<'a> UnsealedPacket<'a> {
         &mut self.buf[self.body_range.clone()]
     }
 
-    pub fn blind_addr_range(&self) -> Option<Range<usize>> {
-        self.blind_addr_range.clone()
+    pub fn address_block_range(&self) -> Option<Range<usize>> {
+        self.address_block_range.clone()
     }
 
-    pub fn blind_addr(&self) -> Option<&[u8]> {
-        let range = self.blind_addr_range.clone()?;
+    pub fn address_block(&self) -> Option<&[u8]> {
+        let range = self.address_block_range.clone()?;
         Some(&self.buf[range])
     }
 
@@ -1922,8 +2023,8 @@ mod tests {
             for packet_type in [
                 PacketType::Unicast,
                 PacketType::UnicastAckReq,
-                PacketType::BlindUnicast,
-                PacketType::BlindUnicastAckReq,
+                PacketType::GroupUnicast,
+                PacketType::GroupUnicastAckReq,
             ] {
                 assert!(payload_type.allowed_for(packet_type));
             }
@@ -1950,8 +2051,8 @@ mod tests {
             assert!(PayloadType::Meet.allowed_for(packet_type));
         }
         for packet_type in [
-            PacketType::BlindUnicast,
-            PacketType::BlindUnicastAckReq,
+            PacketType::GroupUnicast,
+            PacketType::GroupUnicastAckReq,
             PacketType::Multicast,
             PacketType::MacAck,
         ] {
@@ -2173,8 +2274,8 @@ mod signature_tests {
     const SRC_HINT: NodeHint = NodeHint([0xA1, 0xB2, 0x03]);
     const SRC_FULL: PublicKey = PublicKey([0xA1; 32]);
     const DST: NodeHint = NodeHint([0xC3, 0xD4, 0x25]);
-    const CHANNEL: ChannelId = ChannelId([0x7E, 0x5F]);
-    const COMMITMENT: ChannelCommitment = ChannelCommitment([0xC0; 32]);
+    const GROUP: GroupHint = GroupHint([0x7E, 0x5F]);
+    const GROUP_ID: GroupId = GroupId([0xC0; 32]);
 
     fn signed_unicast(payload: &[u8], trace: bool) -> Vec<u8> {
         let mut buf = [0u8; 256];
@@ -2192,7 +2293,7 @@ mod signature_tests {
     fn signed_multicast(encrypted: bool) -> Vec<u8> {
         let mut buf = [0u8; 256];
         let builder = PacketBuilder::new(&mut buf)
-            .multicast(CHANNEL)
+            .multicast(GROUP)
             .source_hint(SRC_HINT)
             .frame_counter(7)
             .signed();
@@ -2212,7 +2313,7 @@ mod signature_tests {
             .broadcast()
             .source_hint(SRC_HINT)
             .signed(0x0102_0304)
-            .region_code([0x78, 0x53])
+            .regions(&crate::RegionList::one([0x78, 0x53]))
             .payload(payload)
             .build()
             .unwrap()
@@ -2305,10 +2406,10 @@ mod signature_tests {
     }
 
     #[test]
-    fn a_signed_blind_unicast_carries_its_signature_after_the_payload() {
+    fn a_signed_group_unicast_carries_its_signature_after_the_payload() {
         let mut buf = [0u8; 256];
         let packet = PacketBuilder::new(&mut buf)
-            .blind_unicast(CHANNEL, DST)
+            .group_unicast(GROUP, DST)
             .source_full(&SRC_FULL)
             .frame_counter(9)
             .signed()
@@ -2321,7 +2422,7 @@ mod signature_tests {
         assert_eq!(signature.counter, 9);
         assert_eq!(header.body_range.end, signature.range.start);
         assert_eq!(&frame[header.body_range.clone()], b"hello");
-        assert_eq!(header.blind_addr_range().unwrap().len(), 35);
+        assert_eq!(header.address_block_range().unwrap().len(), 35);
         assert_eq!(
             header.protected_range(),
             header.body_range.start..signature.range.end
@@ -2394,9 +2495,9 @@ mod signature_tests {
         assert_eq!(header.signature(), None);
     }
 
-    fn input(header: &PacketHeader, frame: &[u8], channel: Option<&ChannelCommitment>) -> Vec<u8> {
+    fn input(header: &PacketHeader, frame: &[u8], group: Option<&GroupId>) -> Vec<u8> {
         let mut out = [0u8; SIGNATURE_INPUT_MAX];
-        let len = signature_input(header, frame, None, channel, &mut out).unwrap();
+        let len = signature_input(header, frame, None, group, &mut out).unwrap();
         out[..len].to_vec()
     }
 
@@ -2411,16 +2512,16 @@ mod signature_tests {
         expected.extend_from_slice(&[0x00, 0x00, 0x00, 68]);
         expected.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
         expected.extend_from_slice(&[0u8; 64]);
-        // Region Code is dynamic, so it stays out.
+        // Region is dynamic, so it stays out.
         expected.extend_from_slice(&[0xFF, 0xFF]);
         expected.extend_from_slice(b"advert");
         assert_eq!(input(&header, &frame, None), expected);
     }
 
-    /// Multicast's input is `label ‖ AAD ‖ commitment ‖ SRC ‖ PAYLOAD`, the
+    /// Multicast's input is `label ‖ AAD ‖ group ID ‖ SRC ‖ PAYLOAD`, the
     /// signature itself left out.
     #[test]
-    fn a_multicast_signature_input_covers_the_commitment_and_source() {
+    fn a_multicast_signature_input_covers_the_group_id_and_source() {
         let frame = signed_multicast(false);
         let header = PacketHeader::parse(&frame).unwrap();
         let mut expected = Vec::new();
@@ -2429,26 +2530,26 @@ mod signature_tests {
             expected.extend_from_slice(bytes)
         })
         .unwrap();
-        expected.extend_from_slice(&COMMITMENT.0);
+        expected.extend_from_slice(&GROUP_ID.0);
         expected.extend_from_slice(&SRC_HINT.0);
         expected.extend_from_slice(b"help");
-        assert_eq!(input(&header, &frame, Some(&COMMITMENT)), expected);
+        assert_eq!(input(&header, &frame, Some(&GROUP_ID)), expected);
     }
 
     #[test]
-    fn the_signature_input_requires_a_commitment_exactly_for_channel_frames() {
+    fn the_signature_input_requires_a_group_id_exactly_for_group_frames() {
         let mut out = [0u8; SIGNATURE_INPUT_MAX];
         let frame = signed_multicast(false);
         let header = PacketHeader::parse(&frame).unwrap();
         assert_eq!(
             signature_input(&header, &frame, None, None, &mut out),
-            Err(SignatureInputError::ChannelMismatch)
+            Err(SignatureInputError::GroupMismatch)
         );
         let frame = signed_unicast(b"hi", false);
         let header = PacketHeader::parse(&frame).unwrap();
         assert_eq!(
-            signature_input(&header, &frame, None, Some(&COMMITMENT), &mut out),
-            Err(SignatureInputError::ChannelMismatch)
+            signature_input(&header, &frame, None, Some(&GROUP_ID), &mut out),
+            Err(SignatureInputError::GroupMismatch)
         );
         let frame = broadcast_with_options(&[]);
         let header = PacketHeader::parse(&frame).unwrap();

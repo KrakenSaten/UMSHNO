@@ -174,13 +174,13 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/KrakenSaten/UMSHNO"
 
-# Override dependencies for the two audited forks carried by UMSH. Trouble is
-# pinned to the pairing-policy gate revision; nrf-sdc/nrf-mpsl are pinned to the
-# controller revision audited with it. Pins move only after deliberate review.
+# Keep Trouble in sync with firmware-esp32. Its role gates let the nRF52
+# images use the peripheral-only controller with pairing and privacy enabled.
+# Move the audited dependency pins only after deliberate review.
 [patch.crates-io]
 lora-phy        = { git = "https://github.com/darconeous/lora-rs.git", rev = "0a97a66d2c634f43db07cc6b045d51497204e772" }
 lora-modulation = { git = "https://github.com/darconeous/lora-rs.git", rev = "0a97a66d2c634f43db07cc6b045d51497204e772" }
-trouble-host    = { git = "https://github.com/KrakenSaten/trouble.git", rev = "993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f" }
+trouble-host    = { git = "https://github.com/darconeous/trouble.git", rev = "bd44f6ec51ed022546338ebbe0293267e453b68b" }
 nrf-sdc         = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe49d22ebfc85fae134eb082fbfddf752016a55" }
 nrf-mpsl        = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe49d22ebfc85fae134eb082fbfddf752016a55" }
 

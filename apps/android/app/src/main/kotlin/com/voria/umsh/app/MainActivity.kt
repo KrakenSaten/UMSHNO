@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,7 +17,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.voria.umsh.BuildConfig
-import com.voria.umsh.features.channels.ChannelKeyText
+import com.voria.umsh.features.groups.GroupKeyText
 import com.voria.umsh.services.mobilecore.AppLog
 import com.voria.umsh.services.notifications.NotificationPermission
 import com.voria.umsh.services.permissions.PermissionAsking
@@ -87,7 +88,7 @@ class MainActivity : ComponentActivity() {
             // A link the shell had not opened yet (onboarding, or the store
             // still loading) waits on across process death; one holding a
             // private key only within this process (§3.8).
-            saved.getString(STATE_LINK)?.let(ChannelKeyText::open)?.let { link ->
+            saved.getString(STATE_LINK)?.let(GroupKeyText::open)?.let { link ->
                 val origin = saved.getString(STATE_LINK_ORIGIN)?.let(LinkOrigin::valueOf) ?: LinkOrigin.OtherApp
                 openRequests.offer(OpenRequest.Link(link, origin))
             }
@@ -133,6 +134,24 @@ class MainActivity : ComponentActivity() {
         setContent { AppRoot(host, openRequests) }
     }
 
+    /**
+     * Esc goes back, as Back does (D26), once nothing on screen has taken
+     * it. With predictive back on, the platform's own Esc-as-Back in
+     * `Activity.onKeyUp` stands down. A menu closes itself first, and a
+     * sheet through `UmshBottomSheet`; a page pops, through its own guards.
+     */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_ESCAPE) return super.onKeyDown(keyCode, event)
+        event.startTracking()
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_ESCAPE) return super.onKeyUp(keyCode, event)
+        if (event.isTracking && !event.isCanceled) onBackPressedDispatcher.onBackPressed()
+        return true
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_ASK_PENDING, notificationAskPending)
@@ -140,7 +159,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean(STATE_DIALOG_SHOWN, notificationDialogShown)
         outState.putBoolean(STATE_ASK_DEFERRED, notificationAskDeferred)
         openRequests.link?.let { link ->
-            outState.putString(STATE_LINK, ChannelKeyText.seal(link.uri))
+            outState.putString(STATE_LINK, GroupKeyText.seal(link.uri))
             outState.putString(STATE_LINK_ORIGIN, link.origin.name)
         }
     }
@@ -174,10 +193,12 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra(EXTRA_CONVERSATION)?.let { openRequests.offer(OpenRequest.Conversation(it)) }
             intent.getStringExtra(EXTRA_PEER)?.let { openRequests.offer(OpenRequest.Peer(it)) }
             if (intent.getBooleanExtra(EXTRA_RADIO_DETAIL, false)) openRequests.offer(OpenRequest.RadioDetail)
+            if (intent.getBooleanExtra(EXTRA_REQUESTS, false)) openRequests.offer(OpenRequest.MessageRequests)
         }
         intent.removeExtra(EXTRA_CONVERSATION)
         intent.removeExtra(EXTRA_PEER)
         intent.removeExtra(EXTRA_RADIO_DETAIL)
+        intent.removeExtra(EXTRA_REQUESTS)
     }
 
     private suspend fun askForNotificationsOnce() {
@@ -210,6 +231,9 @@ class MainActivity : ComponentActivity() {
         /** Radio Detail: the radio notification's tap. */
         const val EXTRA_RADIO_DETAIL = "umsh.radioDetail"
 
+        /** Message requests: their notification's tap. */
+        const val EXTRA_REQUESTS = "umsh.requests"
+
         private const val TAG = "umsh.activity"
         private const val STATE_ASK_PENDING = "umsh.notifications.pending"
         private const val STATE_RATIONALE_BEFORE = "umsh.notifications.rationale"
@@ -235,6 +259,13 @@ class MainActivity : ComponentActivity() {
             Intent(context, MainActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
                 .putExtra(EXTRA_PEER, address)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
+        /** Opens the app at the message requests: the existing activity, brought to front, or a new one. */
+        fun requestsIntent(context: Context): Intent =
+            Intent(context, MainActivity::class.java)
+                .setAction(Intent.ACTION_VIEW)
+                .putExtra(EXTRA_REQUESTS, true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
         /** Opens the app at Radio Detail: the existing activity, brought to front, or a new one. */

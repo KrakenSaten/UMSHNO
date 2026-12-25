@@ -20,12 +20,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 
-use umsh_core::{ChannelKey, RegionCode};
+use umsh_core::{GroupKey, RegionCode};
 use umsh_crypto::CryptoEngine;
 use umsh_crypto::software::{SoftwareAes, SoftwareSha256};
-use umsh_hal::{CadPolicy, Radio, RxBuffered, RxInfo, RxOrigin, Snr, TxError, TxOptions};
+use umsh_hal::{
+    ACK_TIMING_PREAMBLE_SYMBOLS, AckTiming, CadPolicy, Radio, RxBuffered, RxInfo, RxOrigin, Snr,
+    TxError, TxOptions,
+};
 use umsh_ulcp::Status;
-use umsh_ulcp::airtime::lora_airtime_ms_with_preamble;
+use umsh_ulcp::airtime::{lora_ack_timing_ms, lora_airtime_ms_with_preamble};
 use umsh_ulcp::alert::AlertState;
 use umsh_ulcp::announce::Announcement;
 use umsh_ulcp::battery::BatteryStatus;
@@ -263,8 +266,8 @@ pub struct NodeMessage {
     pub data: Vec<u8>,
     pub kind: umsh_ulcp::node_msg::Kind,
     pub source: umsh_ulcp::node_msg::Source,
-    /// The full channel identifier, for a kind with a channel.
-    pub channel: Option<[u8; umsh_ulcp::items::CHANNEL_IDENTIFIER_LEN]>,
+    /// The group's short ID, for a kind with a group.
+    pub group: Option<[u8; umsh_ulcp::items::SHORT_GROUP_ID_LEN]>,
     /// The sender is authenticated, pairwise or by signature.
     pub sender_auth: bool,
     /// The device acknowledged the message.
@@ -560,9 +563,9 @@ pub struct DeviceSync {
     pub queue_dropped: Option<u32>,
     /// `PROP_HOST_RX_FILTERS` (`CAP_HOST_FILTER`).
     pub filters: Option<Vec<ReportedFilter>>,
-    /// Derived channel identifiers of `PROP_HOST_CHANNEL_KEYS`
+    /// Derived short group IDs of `PROP_HOST_GROUP_KEYS`
     /// (`CAP_HOST_KEYS`).
-    pub host_channel_ids: Option<Vec<[u8; items::CHANNEL_IDENTIFIER_LEN]>>,
+    pub host_short_group_ids: Option<Vec<[u8; items::SHORT_GROUP_ID_LEN]>>,
     /// Provisioned peer public keys of `PROP_HOST_PEER_KEYS`
     /// (`CAP_HOST_KEYS`).
     pub host_peer_keys: Option<Vec<[u8; items::PUBLIC_KEY_LEN]>>,
@@ -820,8 +823,8 @@ pub struct HostProvisioning {
     pub host_key: [u8; 32],
     /// Desired explicit receive filter set (`PROP_HOST_RX_FILTERS`).
     pub filters: Vec<items::Filter>,
-    /// Desired channel keys (`PROP_HOST_CHANNEL_KEYS`).
-    pub channel_keys: Vec<[u8; items::CHANNEL_KEY_LEN]>,
+    /// Desired group keys (`PROP_HOST_GROUP_KEYS`).
+    pub group_keys: Vec<[u8; items::GROUP_KEY_LEN]>,
     /// Desired peer key entries (`PROP_HOST_PEER_KEYS`). Reconciled by
     /// public-key membership: an entry whose public key the device
     /// already reports is *not* re-sent, so rotated key material for
@@ -847,12 +850,12 @@ pub struct ProvisionReport {
     pub host_replaced: bool,
     /// The filter table was written whole.
     pub filters_replaced: bool,
-    /// The channel-key table was written whole, because the device held
-    /// an identifier we have no key for and the remove selector is the
+    /// The group-key table was written whole, because the device held
+    /// a short group ID we have no key for and the remove selector is the
     /// key itself.
-    pub channels_replaced: bool,
-    /// Channel keys inserted individually.
-    pub channels_inserted: usize,
+    pub groups_replaced: bool,
+    /// Group keys inserted individually.
+    pub groups_inserted: usize,
     /// Peer entries inserted.
     pub peers_inserted: usize,
     /// Peer entries removed because the desired set omits them.
@@ -1784,7 +1787,7 @@ where
         let host_domain = matches!(
             key,
             prop::HOST_KEY
-                | prop::HOST_CHANNEL_KEYS
+                | prop::HOST_GROUP_KEYS
                 | prop::HOST_PEER_KEYS
                 | prop::HOST_RX_FILTERS
                 | prop::HOST_AUTO_ACK
@@ -3199,7 +3202,7 @@ where
 
     /// Announce the device now (`CMD_ANNOUNCE`; requires `CAP_ADVERT`):
     /// send an advertisement or a beacon, as a broadcast or on one of the
-    /// device's own channels.
+    /// device's own groups.
     ///
     /// The device answers once the announcement is queued for
     /// transmission—channel access and the duty limit decide later
@@ -3581,11 +3584,11 @@ where
                 .map(|value| decode_filter_table(&value)),
             false => None,
         };
-        let (host_channel_ids, host_peer_keys) = if has(cap::HOST_KEYS) {
+        let (host_short_group_ids, host_peer_keys) = if has(cap::HOST_KEYS) {
             (
-                self.get_optional(prop::HOST_CHANNEL_KEYS)
+                self.get_optional(prop::HOST_GROUP_KEYS)
                     .await?
-                    .map(|value| decode_fixed_list::<{ items::CHANNEL_IDENTIFIER_LEN }>(&value)),
+                    .map(|value| decode_fixed_list::<{ items::SHORT_GROUP_ID_LEN }>(&value)),
                 self.get_optional(prop::HOST_PEER_KEYS)
                     .await?
                     .map(|value| decode_fixed_list::<{ items::PUBLIC_KEY_LEN }>(&value)),
@@ -3622,7 +3625,7 @@ where
             queue_count,
             queue_dropped,
             filters,
-            host_channel_ids,
+            host_short_group_ids,
             host_peer_keys,
             auto_ack,
             dev_key,
@@ -3633,10 +3636,10 @@ where
     /// writing every part of it unconditionally.
     ///
     /// **This does not compare and patch, and that is deliberate.** Key
-    /// tables read back in lossy form only: the device reports channel
-    /// identifiers and peer public keys, never key material. An
-    /// administrator can replace a peer's `K_enc`/`K_mic` without
-    /// changing anything observable, so no comparison over the readable
+    /// tables read back in lossy form only: the device reports short group
+    /// IDs and peer public keys, never key material. An administrator can
+    /// replace a peer's `K_enc`/`K_mic` without changing anything
+    /// observable, so no comparison over the readable
     /// surface can detect it—and a digest over the secret state would
     /// mean deriving a readable value from key material, which is worse
     /// than the problem. The host asserts what it wants; it does not
@@ -3695,43 +3698,43 @@ where
         self.set_prop(prop::HOST_RX_FILTERS, &table).await?;
         report.filters_replaced = true;
 
-        // Channel keys: the remove selector is the key itself, which we
+        // Group keys: the remove selector is the key itself, which we
         // hold for everything we want and not for anything we do not, so
-        // shedding an unknown channel needs the whole-table form. That
+        // shedding an unknown group needs the whole-table form. That
         // table is bounded and small enough to send.
         let engine = CryptoEngine::new(SoftwareAes, SoftwareSha256);
-        let desired_ids: Vec<[u8; items::CHANNEL_IDENTIFIER_LEN]> = desired
-            .channel_keys
+        let desired_ids: Vec<[u8; items::SHORT_GROUP_ID_LEN]> = desired
+            .group_keys
             .iter()
-            .map(|key| engine.derive_channel_tag(&ChannelKey(*key)).0)
+            .map(|key| engine.derive_short_group_id(&GroupKey(*key)).0)
             .collect();
         // A listing with a ragged tail holds something this host cannot
-        // name, which is as good a reason to replace the table as an
-        // identifier it does not want.
+        // name, which is as good a reason to replace the table as a short
+        // group ID it does not want.
         let (current_ids, ragged) = if report.host_replaced {
             (Vec::new(), false)
         } else {
-            let listing = self.get_prop(prop::HOST_CHANNEL_KEYS).await?;
+            let listing = self.get_prop(prop::HOST_GROUP_KEYS).await?;
             (
-                decode_fixed_list::<{ items::CHANNEL_IDENTIFIER_LEN }>(&listing),
-                listing.len() % items::CHANNEL_IDENTIFIER_LEN != 0,
+                decode_fixed_list::<{ items::SHORT_GROUP_ID_LEN }>(&listing),
+                listing.len() % items::SHORT_GROUP_ID_LEN != 0,
             )
         };
         if ragged || current_ids.iter().any(|id| !desired_ids.contains(id)) {
-            let table: Vec<u8> = desired.channel_keys.concat();
-            self.set_prop(prop::HOST_CHANNEL_KEYS, &table).await?;
-            report.channels_replaced = true;
+            let table: Vec<u8> = desired.group_keys.concat();
+            self.set_prop(prop::HOST_GROUP_KEYS, &table).await?;
+            report.groups_replaced = true;
         } else {
             // Insert every desired key, including ones already reported.
-            // A channel key *is* its own item, so a duplicate insert
+            // A group key *is* its own item, so a duplicate insert
             // asserts a state that already holds: `STATUS_ALREADY` says
             // "the entry is present", which is what was asked for, and
             // is treated as success. (Peers differ—a matching public
             // key replaces the entry's key material—so their inserts
             // never report it.)
-            for key in &desired.channel_keys {
-                match self.insert_prop_item(prop::HOST_CHANNEL_KEYS, key).await {
-                    Ok(_) => report.channels_inserted += 1,
+            for key in &desired.group_keys {
+                match self.insert_prop_item(prop::HOST_GROUP_KEYS, key).await {
+                    Ok(_) => report.groups_inserted += 1,
                     Err(UlcpError::Status(Status::ALREADY)) => {}
                     Err(error) => return Err(error),
                 }
@@ -4218,7 +4221,7 @@ where
             data: payload.data.to_vec(),
             kind: meta.kind,
             source: meta.source,
-            channel: meta.channel,
+            group: meta.group,
             sender_auth: meta.sender_auth,
             acked: meta.acked,
             gap: meta.gap,
@@ -4374,6 +4377,11 @@ where
                 RxOrigin::Air
             },
             buffered,
+            // The radio's clock is the device's reception clock, as wide as
+            // `RX_END` carries it: an immediate reply's deadline goes back
+            // to the device as `TX_NOCCA_UNTIL` on the same clock. A frame
+            // the device gives no time for earns no immediate reply.
+            rx_end_ms: buffered_meta.and_then(|meta| meta.rx_end_ms).map(u64::from),
         })
     }
 
@@ -4586,17 +4594,24 @@ where
                 meta.flags |= TX_FLAG_NOCCA;
                 None
             }
-            // Gate is a single attempt: a zero-length budget, so a busy channel
-            // fails immediately with CadTimeout.
-            CadPolicy::Gate => Some(Instant::now()),
+            // An immediate reply goes unsensed only before its deadline,
+            // which is on the device's reception clock, so the device
+            // judges it. One that misses it is sensed once, as a Gate.
+            CadPolicy::SkipUntil { deadline_ms } => {
+                meta = meta.skip_cca_until(deadline_ms as u32);
+                Some(Instant::now())
+            }
             CadPolicy::RetryFor { timeout_ms } => {
                 Some(Instant::now() + Duration::from_millis(timeout_ms.into()))
             }
+            // Gate is a single attempt: a zero-length budget, so a busy
+            // channel fails immediately with CadTimeout.
+            CadPolicy::Gate => Some(Instant::now()),
         };
-        let mut meta_buf = [0u8; TxMeta::WIRE_LEN];
+        let mut meta_buf = [0u8; TxMeta::MAX_WIRE_LEN];
         let meta_len = meta
             .encode(&mut meta_buf)
-            .expect("buffer sized with WIRE_LEN");
+            .expect("buffer sized with MAX_WIRE_LEN");
 
         self.send_confirmed(data, &meta_buf[..meta_len], cca_deadline)
             .await
@@ -4648,6 +4663,19 @@ where
 
     fn spreading_factor(&self) -> Option<u8> {
         Some(self.config.spreading_factor)
+    }
+
+    fn ack_timing(&self) -> AckTiming {
+        let (d_ack_ms, deadline_ms) = lora_ack_timing_ms(
+            self.config.spreading_factor,
+            self.config.bandwidth_hz,
+            self.config.coding_rate_denom,
+        );
+        AckTiming {
+            d_ack_ms,
+            deadline_ms,
+            long_preamble: FIRMWARE_TX_PREAMBLE >= ACK_TIMING_PREAMBLE_SYMBOLS,
+        }
     }
 }
 
@@ -5065,7 +5093,7 @@ pub mod testing {
                             let receipt = RecvMeta {
                                 kind: meta.kind,
                                 source: Source::Key(meta.peer.unwrap_or([0x5A; 32])),
-                                channel: meta.channel,
+                                group: meta.group,
                                 sender_auth: true,
                                 acked: meta.ack,
                                 gap: false,
@@ -5198,6 +5226,7 @@ pub mod testing {
                                 },
                                 flags: RX_FLAG_BUFFERED,
                                 age_s,
+                                rx_end_ms: None,
                             }
                             .encode(&mut meta)
                             .unwrap();
@@ -5363,7 +5392,7 @@ mod tests {
                     filter_type: 0x7F,
                     value: vec![0xAB, 0xCD],
                 },
-                ReportedFilter::Known(items::Filter::ChannelId([0x12, 0x34])),
+                ReportedFilter::Known(items::Filter::GroupHint([0x12, 0x34])),
             ]
         );
     }
@@ -6738,7 +6767,7 @@ mod tests {
         let len = frame::prop_removed(
             &mut buf,
             TID_UNSOLICITED,
-            prop::HOST_CHANNEL_KEYS,
+            prop::HOST_GROUP_KEYS,
             &[0x12, 0x34],
         )
         .unwrap();
@@ -6754,7 +6783,7 @@ mod tests {
         assert_eq!(
             radio.pop_prop_event(),
             Some(PropEvent::Removed {
-                key: prop::HOST_CHANNEL_KEYS,
+                key: prop::HOST_GROUP_KEYS,
                 digest: vec![0x12, 0x34],
             })
         );

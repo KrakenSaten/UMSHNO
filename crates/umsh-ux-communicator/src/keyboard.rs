@@ -45,6 +45,8 @@ pub enum Field {
     /// A number, typed from the top row in symbol lock, which nothing
     /// releases.
     Number,
+    /// A PIN: digits alone, typed as a number is, and never shown.
+    Pin,
 }
 
 impl Field {
@@ -63,7 +65,7 @@ impl Field {
     /// Whether the field opens in symbol lock.
     #[must_use]
     pub const fn symbols(self) -> bool {
-        matches!(self, Self::Number)
+        matches!(self, Self::Number | Self::Pin)
     }
 
     /// Whether `c` can be typed into the field.
@@ -71,6 +73,7 @@ impl Field {
     pub fn accepts(self, c: char) -> bool {
         match self {
             Self::Number => c.is_ascii_digit() || c == '-',
+            Self::Pin => c.is_ascii_digit(),
             Self::Prose | Self::Name | Self::Literal => true,
         }
     }
@@ -312,6 +315,14 @@ impl Keyboard {
         {
             self.tap(modifier, now);
         }
+    }
+
+    /// Input was lost on its way here, perhaps a modifier coming up: both
+    /// are let go of, without the tap letting go would be. What is armed
+    /// or locked stays.
+    pub fn let_go(&mut self) {
+        self.shift.down = false;
+        self.alt.down = false;
     }
 
     fn tap(&mut self, modifier: Modifier, now: u64) {
@@ -574,6 +585,43 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_after_lost_input_taps_nothing_and_keeps_latches() {
+        // Held and unused: letting it go this way is no tap.
+        let mut k = prose();
+        k.modifier(Modifier::Alt, true, 0);
+        k.let_go();
+        assert!(!k.alt_held());
+        assert_eq!(k.latches(), (Latch::Off, Latch::Off));
+        assert_eq!(k.letter('q', Some('1')), 'q');
+        // Its own letting go, coming late, is nothing either.
+        k.modifier(Modifier::Alt, false, 100);
+        assert_eq!(k.latches(), (Latch::Off, Latch::Off));
+
+        // Both held: no lock, as a tap of one under the other would be.
+        k.modifier(Modifier::Shift, true, 1000);
+        k.modifier(Modifier::Alt, true, 1000);
+        k.let_go();
+        assert_eq!(k.latches(), (Latch::Off, Latch::Off));
+
+        // A lock set before stays.
+        tap(&mut k, Modifier::Shift, 2000);
+        tap(&mut k, Modifier::Shift, 2100);
+        k.modifier(Modifier::Alt, true, 2200);
+        k.let_go();
+        assert_eq!(k.latches(), (Latch::Locked, Latch::Off));
+        assert!(!k.alt_held());
+        tap(&mut k, Modifier::Shift, 3000);
+
+        // Shift armed, Alt held and let go of: Alt's late letting go
+        // neither locks Shift nor disarms it.
+        tap(&mut k, Modifier::Shift, 4000);
+        k.modifier(Modifier::Alt, true, 4100);
+        k.let_go();
+        k.modifier(Modifier::Alt, false, 4200);
+        assert_eq!(k.latches(), (Latch::Once, Latch::Off));
+    }
+
+    #[test]
     fn a_held_modifier_applies_while_down_and_changes_nothing() {
         let mut k = prose();
         k.modifier(Modifier::Shift, true, 0);
@@ -709,6 +757,18 @@ mod tests {
         assert_eq!(k.space(200, ON), Spaced::Space, "no picker");
         assert!(Field::Number.accepts('7') && Field::Number.accepts('-'));
         assert!(!Field::Number.accepts('w') && !Field::Number.accepts(' '));
+    }
+
+    #[test]
+    fn a_pin_takes_digits_alone_in_symbol_lock() {
+        let mut k = Keyboard::default();
+        k.focus(Some(Field::Pin));
+        assert_eq!(k.latches(), (Latch::Off, Latch::Locked));
+        assert_eq!(k.letter('w', Some('2')), '2');
+        tap(&mut k, Modifier::Alt, 0);
+        assert_eq!(k.latches(), (Latch::Off, Latch::Locked));
+        assert!(Field::Pin.accepts('0') && Field::Pin.accepts('9'));
+        assert!(!Field::Pin.accepts('-') && !Field::Pin.accepts('w') && !Field::Pin.accepts(' '));
     }
 
     #[test]

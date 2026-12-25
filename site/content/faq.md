@@ -80,6 +80,11 @@ is not well tested yet.
 There is some possibility that MeshCore support may be added to the app, so that
 it can communicate with contacts from either. But that's far from decided.
 
+If you're coming from MeshCore or Meshtastic,
+[UMSH for MeshCore users](@/meshcore.md) and
+[UMSH for Meshtastic users](@/meshtastic.md) cover what's the same and what's
+different.
+
 </div>
 <div class="faq-item">
 
@@ -110,14 +115,16 @@ authentication-only mode.
 Additionally, operator and station callsigns have their own compact encoding,
 and repeaters update the station callsign as they pass a packet along.
 
-Note, this mode isn't yet exposed in the iOS app but it will be soon.
+Note, this mode isn't yet exposed in the app but it will be soon.
 
 </div>
 <div class="faq-item">
 
 ### Is there an Android app?
 
-Not yet, but hopefully there will be at some point.
+Yes. It is in beta alongside the iPhone app, and you can
+[join the beta on Google Play]({{ config.extra.android_beta_url }}).
+It needs Android 12 or later.
 
 </div>
 <div class="faq-item">

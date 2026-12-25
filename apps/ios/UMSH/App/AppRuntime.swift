@@ -97,6 +97,8 @@ final class AppRuntime {
     /// The addresses of the direct conversations whose next message goes
     /// under a session with forward secrecy, as the core reports them.
     var forwardSecretConversations: Set<String> = []
+    /// Each peer's PFS session as the core reports it, by address.
+    var pfsSessions: [String: MobilePfsSessionRecord] = [:]
     /// The peer the last exchange produced, recorded unsaved, for Add Peer
     /// to open. Shown while that exchange is; Add Peer clears it once it
     /// has.
@@ -128,7 +130,10 @@ final class AppRuntime {
     /// to the peers read in the same answer.
     var mapNodes: [MapNode] = []
     var conversations: [DirectConversationSummary] = []
-    var channelConversations: [ChannelConversationSummary] = []
+    var groupConversations: [GroupConversationSummary] = []
+    /// What senders the user has not accepted sent, most recently active
+    /// first. Never counted as unread.
+    var messageRequests: [MessageRequestSummary] = []
     /// The latest words added to drafts from outside a composer, oldest
     /// first, for a composer open on one of them to take in.
     var draftAdditions: [DraftAddition] = []
@@ -136,7 +141,7 @@ final class AppRuntime {
     /// A composer takes in what it has not seen as it changes, so only the
     /// newest few need be held.
     static let draftAdditionsKept = 8
-    var channels: [ChannelSummary] = []
+    var groups: [GroupSummary] = []
     var advertisedName = ""
     /// Bumped by every write of `advertisedName` other than a state reload's,
     /// so a reload whose read began before such a write leaves it standing.
@@ -185,7 +190,9 @@ final class AppRuntime {
     let regionService = RegionService()
     let identityVault: any IdentityVault
     var stateLoadError: AppOperationError?
-    var failedReadAddress: String?
+    /// A conversation that could not be marked read, and through when, for
+    /// the banner's retry.
+    var failedRead: (address: String, throughMilliseconds: Int64)?
     let identityOperations: IdentityOperations
     let drafts: ConversationDraftStore
     let radioConnection: any RadioConnection
@@ -224,7 +231,7 @@ final class AppRuntime {
     /// The staged seed this runtime began, which may still be writing.
     var stagedSeed: Task<Void, Never>?
     /// Writes the staged mesh for an owner into the store and the
-    /// channel-key vault the core was made with. Nothing else here touches
+    /// group-key vault the core was made with. Nothing else here touches
     /// the vault: the core holds the keys.
     let writeStagedSeed: (@Sendable (String) async throws -> Void)?
     #endif
@@ -413,6 +420,9 @@ final class AppRuntime {
            Set(addresses) != forwardSecretConversations {
             forwardSecretConversations = Set(addresses)
         }
+        if let sessions = changes.pfsSessions {
+            pfsSessions = Self.byAddress(sessions)
+        }
         if changes.meetChanged {
             applyMeet(changes.meet)
         }
@@ -427,12 +437,13 @@ final class AppRuntime {
             // transcript costs one bounded query; not refreshing the right
             // one leaves it showing something that is no longer true.
             transcripts.formUnion(conversations.map(\.conversationAddress))
-            transcripts.formUnion(channelConversations.map(\.conversationAddress))
+            transcripts.formUnion(groupConversations.map(\.conversationAddress))
+            transcripts.formUnion(messageRequests.map(\.record.conversationAddress))
         }
         if !transcripts.isEmpty {
             coordinator.bumpChatRevisions(transcripts)
         }
-        if changes.peersChanged || changes.channelsChanged || changes.exchangedPeer != nil {
+        if changes.peersChanged || changes.groupsChanged || changes.exchangedPeer != nil {
             await reloadApplicationState()
         } else if changes.conversationsChanged || !transcripts.isEmpty {
             await reloadConversationState()
@@ -458,8 +469,13 @@ final class AppRuntime {
         apply(status.lifecycle)
         apply(status.radio.map(RadioSnapshot.init) ?? .idle)
         forwardSecretConversations = Set(status.forwardSecretConversations)
+        pfsSessions = Self.byAddress(status.pfsSessions)
         applyMeet(status.meet)
         isRevokingClaimedRadios = status.revokingClaimedRadios
+    }
+
+    private static func byAddress(_ sessions: [MobilePfsSessionRecord]) -> [String: MobilePfsSessionRecord] {
+        Dictionary(sessions.map { ($0.address, $0) }, uniquingKeysWith: { _, last in last })
     }
 
     private func apply(_ lifecycle: MobileAppLifecycle) {

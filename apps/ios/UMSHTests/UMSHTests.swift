@@ -267,7 +267,7 @@ struct BoundaryTests {
         let locked = MobileAppError.message(for: MobileAppError.Vault(error: .Unavailable))
         let unreadable = MobileAppError.message(for: MobileAppError.Vault(error: .Failed))
         let gone = MobileAppError.message(for: MobileAppError.NotFound)
-        let full = MobileAppError.message(for: MobileAppError.ChannelTableFull)
+        let full = MobileAppError.message(for: MobileAppError.GroupTableFull)
         let messages = [locked, unreadable, gone, full, MobileAppError.NoRadio.message]
         #expect(Set(messages).count == messages.count)
         #expect(!messages.contains { $0.isEmpty })
@@ -276,28 +276,28 @@ struct BoundaryTests {
         #expect(FailureNotice("Title", MobileAppError.NotFound).message == gone)
     }
 
-    @Test func theProtocolsOwnChannelsFollowTheCoresRule() {
-        func channel(_ kind: StoredChannelKind, _ canonicalName: String?) -> ChannelSummary {
-            ChannelSummary(
+    @Test func theProtocolsOwnGroupsFollowTheCoresRule() {
+        func group(_ kind: StoredGroupKind, _ canonicalName: String?) -> GroupSummary {
+            GroupSummary(
                 id: UUID(), kind: kind, canonicalName: canonicalName, name: nil, alias: nil,
-                channelIDHex: "0000", tint: Data([0, 0, 0]), regionCode: nil, maxFloodHops: nil,
+                groupHintHex: "0000", tint: Data([0, 0, 0]), regionCode: nil, maxFloodHops: nil,
                 joinedPhone: true, notificationsEnabled: false, joinedAt: nil
             )
         }
-        let publicChannel = channel(.builtin, "public")
-        let emergency = channel(.builtin, "emergency")
-        let named = channel(.named, "trail crew")
-        let secret = channel(.privateKey, nil)
-        #expect(publicChannel.protocolMaxFloodHops != nil && !publicChannel.isEmergency)
+        let publicGroup = group(.builtin, "public")
+        let emergency = group(.builtin, "emergency")
+        let byName = group(.public, "trail crew")
+        let secret = group(.privateKey, nil)
+        #expect(publicGroup.protocolMaxFloodHops != nil && !publicGroup.isEmergency)
         #expect(emergency.protocolMaxFloodHops != nil && emergency.isEmergency)
-        #expect(named.protocolMaxFloodHops == nil && !named.isEmergency && named.protocolBehavior.isEmpty)
-        #expect(!publicChannel.protocolBehavior.isEmpty && !emergency.protocolBehavior.isEmpty)
-        // Joining `public` by hand reaches the same channel, with the same rules.
-        #expect(channel(.named, "public").protocolMaxFloodHops == publicChannel.protocolMaxFloodHops)
-        // A named channel can be joined again by its name; a private one
+        #expect(byName.protocolMaxFloodHops == nil && !byName.isEmergency && byName.protocolRules.isEmpty)
+        #expect(!publicGroup.protocolRules.isEmpty && !emergency.protocolRules.isEmpty)
+        // Joining `public` by hand reaches the same group, with the same rules.
+        #expect(group(.public, "public").protocolMaxFloodHops == publicGroup.protocolMaxFloodHops)
+        // A public group can be joined again by its name; a private one
         // needs a new invitation.
-        #expect(secret.leaveMessage != named.leaveMessage)
-        #expect(named.leaveMessage == publicChannel.leaveMessage)
+        #expect(secret.leaveMessage != byName.leaveMessage)
+        #expect(byName.leaveMessage == publicGroup.leaveMessage)
     }
 
     @Test func aRefusedConfigurationThrowsTheSessionsOwnCause() {
@@ -373,10 +373,39 @@ struct BoundaryTests {
         #expect(ReactionEmoji.kind(for: "👋🏽") == .other(cluster: "👋🏽"))
         #expect(ReactionEmoji.glyph(for: nil) == "")
     }
+
+    @Test func onlyEmojiCanBePickedToReact() {
+        for emoji: Character in ["🔥", "❤️", "👋🏽", "🇫🇷", "1️⃣", "👩‍💻", "🏴‍☠️", "‼️"] {
+            #expect(emoji.isEmoji, "\(emoji)")
+        }
+        for text: Character in ["1", "a", "#", " ", "é", "\n"] {
+            #expect(!text.isEmoji, "\(text)")
+        }
+    }
+
+    @Test func recentReactionsAreTheNewestFivePicked() {
+        var stored = ""
+        for emoji in ["🔥", "👍", "❤️", "🎉", "🔥", "👀", "🙏", "🚀"] {
+            stored = ReactionEmoji.recent(stored, picking: emoji)
+        }
+        let recent = ReactionEmoji.recent(from: stored)
+        #expect(recent == ["🚀", "🙏", "👀", "🔥", "🎉"])
+        #expect(ReactionEmoji.recentChoices(recent, mine: nil, filled: true) == recent)
+        #expect(ReactionEmoji.recentChoices(recent, mine: "👍", filled: true) == recent)
+        #expect(ReactionEmoji.recentChoices(recent, mine: "🎉", filled: true) == recent)
+        #expect(ReactionEmoji.recentChoices(recent, mine: "🐟", filled: true) == ["🐟", "🚀", "🙏", "👀", "🔥"])
+
+        // Until five are picked, suggestions make up the row, none twice.
+        #expect(ReactionEmoji.recentChoices([], mine: nil, filled: true).count == 5)
+        #expect(ReactionEmoji.recentChoices(["🔥", "🐟"], mine: nil, filled: true) == ["🔥", "🐟", "🎉", "🙏", "👀"])
+        #expect(ReactionEmoji.recentChoices(["🔥"], mine: "🐟", filled: true) == ["🐟", "🔥", "🎉", "🙏", "👀"])
+        #expect(ReactionEmoji.recentChoices(["🔥"], mine: nil, filled: false) == ["🔥"])
+    }
+
     @Test func coreErrorsAreNotAllInvalidAddresses() {
         #expect(RustMeshEngine.inputError(.InvalidSecretKeyLength) == .coreFailure)
         #expect(RustMeshEngine.inputError(.InvalidIdentityData) == .invalidIdentityData)
-        #expect(RustMeshEngine.inputError(.InvalidUri, invalidURI: .invalidChannelURI) == .invalidChannelURI)
+        #expect(RustMeshEngine.inputError(.InvalidUri, invalidURI: .invalidGroupURI) == .invalidGroupURI)
         #expect(RustMeshEngine.inputError(.AddressOverflow) == .invalidAddress)
     }
 
@@ -619,7 +648,7 @@ struct PeerAvatarTests {
     }
 
     /// The goldens Android's `AvatarStyleTest` reads too, so both apps draw a
-    /// node and a channel the same.
+    /// node and a group the same.
     @Test func sharedGoldensMatch() throws {
         let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -659,8 +688,8 @@ struct PeerAvatarTests {
                 let shape = PeerAvatarShape(role: PeerRole(roleCode: UInt8(row[2])!), capabilities: capabilities)
                 #expect("\(shape)" == row[6], "shape \(row[1])")
                 #expect(style.lines == [String(row[7].prefix(2)), String(row[7].dropFirst(2))])
-            case "channel":
-                let style = AvatarStyle.channel(canonicalName: nil, title: "X", identifierHex: "00", tint: bytes(row[1]))
+            case "group":
+                let style = AvatarStyle.group(canonicalName: nil, title: "X", groupHintHex: "00", tint: bytes(row[1]))
                 let got = octets(style.fill)
                 // UIKit keeps components as floats; the golden rounds them.
                 #expect(zip(got, want).allSatisfy { abs($0 - Int($1)) <= 1 }, "fill \(row[1]): \(got)")
@@ -689,6 +718,16 @@ struct RepeatCaptionTests {
 
 @Suite
 struct RadioBatteryTests {
+    @Test func theSymbolIsTheNearestQuarter() {
+        #expect(RadioToolbarItem.batterySymbol(for: 0) == "battery.0percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 12) == "battery.0percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 13) == "battery.25percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 55) == "battery.50percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 63) == "battery.75percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 87) == "battery.75percent")
+        #expect(RadioToolbarItem.batterySymbol(for: 88) == "battery.100percent")
+    }
+
     private func record(cached: Bool, phase: MobileRadioPhase) -> MobileRadioStateRecord {
         MobileRadioStateRecord(
             phase: phase, name: "T1000-E", linkId: UUID().uuidString, host: .ours, deviceKey: nil,
@@ -718,6 +757,15 @@ struct RadioBatteryTests {
         #expect(!snapshot.accessibleSummary(now: later).contains(AgePresentation.text(since: readAt, now: later)))
     }
 
+    @Test func theSettingsStatusLineCarriesOnlyALiveLevel() {
+        let level = (0.78).formatted(.percent)
+        let live = RadioSnapshot(record(cached: false, phase: .attached))
+        #expect(live.statusLine.contains(level))
+        #expect(live.statusLine.contains(live.linkState.statusLabel))
+        let cached = RadioSnapshot(record(cached: true, phase: .reconnecting))
+        #expect(cached.statusLine == cached.linkState.statusLabel)
+    }
+
     @Test func anAdministeredDeviceShowsOnlyItsLiveReading() {
         #expect(AdministeredDeviceSnapshot(record(cached: true, phase: .reconnecting)).batteryPercentage == nil)
         #expect(AdministeredDeviceSnapshot(record(cached: false, phase: .attached)).batteryPercentage == 78)
@@ -728,8 +776,8 @@ struct RadioBatteryTests {
 struct TranscriptActionExpiryTests {
     private static func message(
         _ row: Int64,
-        reviseUntil: Int64?,
-        actions: MessageActions
+        reviseUntil: Int64? = nil,
+        actions: MessageActions = MessageActions()
     ) -> ChatMessageSummary {
         ChatMessageSummary(
             id: "s:\(row)", body: "m\(row)", isOutbound: true, deliveryState: nil,
@@ -758,62 +806,94 @@ struct TranscriptActionExpiryTests {
             Self.message(1, reviseUntil: 500, actions: MessageActions(delete: true)),
         ]), revision: 2)
         #expect(window.nextActionExpiry == nil)
+
+        window.replace(with: TranscriptPage(messages: [
+            Self.message(1, reviseUntil: 1_500, actions: MessageActions(requestParts: true)),
+        ]), revision: 3)
+        #expect(window.nextActionExpiry == Date(storeMilliseconds: 1_500))
+    }
+
+    @MainActor
+    @Test func anOpenTranscriptIsReadThroughTheNewestMessageAtTheLiveEdge() {
+        let scroll = TranscriptScrollState()
+        var window = TranscriptWindow()
+        // Nothing loaded: nothing has been seen.
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == nil)
+
+        window.replace(with: TranscriptPage(messages: [Self.message(1)]), revision: 1)
+        let first = window.newestCursor?.createdAtMilliseconds
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 0) == nil)
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == first)
+        // Once for each arrival, however often it is asked.
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == nil)
+
+        // Arriving while the reader is up in the history waits for them.
+        window.replace(with: TranscriptPage(messages: [Self.message(1), Self.message(2)]), revision: 2)
+        scroll.followsLatestMessage = false
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == nil)
+        scroll.followsLatestMessage = true
+        window.hasNewer = true
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == nil)
+        window.hasNewer = false
+        let second = window.newestCursor?.createdAtMilliseconds
+        #expect(second != first)
+        #expect(scroll.takeReadThrough(in: window, unreadCount: 1) == second)
     }
 }
 
 /// The Join sheet's alias field (DP3-112): what is filled in for a held
-/// channel stays with that channel, and emptying it clears that channel's
+/// group stays with that group, and emptying it clears that group's
 /// alias and no other.
 @Suite
-struct ChannelAliasDraftTests {
-    private func held(_ alias: String?) -> ChannelSummary {
-        ChannelSummary(
-            id: UUID(), kind: .named, canonicalName: "trail crew", name: "trail crew", alias: alias,
-            channelIDHex: "0000", tint: Data([0, 0, 0]), regionCode: nil, maxFloodHops: nil,
+struct GroupAliasDraftTests {
+    private func held(_ alias: String?) -> GroupSummary {
+        GroupSummary(
+            id: UUID(), kind: .public, canonicalName: "trail crew", name: "trail crew", alias: alias,
+            groupHintHex: "0000", tint: Data([0, 0, 0]), regionCode: nil, maxFloodHops: nil,
             joinedPhone: true, notificationsEnabled: true, joinedAt: nil
         )
     }
 
-    @Test func aHeldChannelsAliasIsFilledInAndKeptAsIs() {
+    @Test func aHeldGroupsAliasIsFilledInAndKeptAsIs() {
         let hikers = held("Hikers")
-        var draft = ChannelAliasDraft()
+        var draft = GroupAliasDraft()
         draft.previewed(hikers)
         #expect(draft.text == "Hikers")
         let outcome = draft.outcome(for: hikers)
         #expect(outcome.alias == "Hikers" && !outcome.clears)
     }
 
-    @Test func emptyingTheFilledInAliasClearsItsChannel() {
+    @Test func emptyingTheFilledInAliasClearsItsGroup() {
         let hikers = held("Hikers")
-        var draft = ChannelAliasDraft()
+        var draft = GroupAliasDraft()
         draft.previewed(hikers)
         draft.type("  ")
         let outcome = draft.outcome(for: hikers)
         #expect(outcome.alias == nil && outcome.clears)
-        // Looking the same channel up again keeps the emptied field.
+        // Looking the same group up again keeps the emptied field.
         draft.previewed(hikers)
         #expect(draft.outcome(for: hikers).clears)
     }
 
-    @Test func aFilledInAliasNeverReachesAnotherChannel() {
+    @Test func aFilledInAliasNeverReachesAnotherGroup() {
         let hikers = held("Hikers")
         let bikers = held(nil)
-        var draft = ChannelAliasDraft()
+        var draft = GroupAliasDraft()
         draft.previewed(hikers)
         draft.previewed(bikers)
         #expect(draft.text.isEmpty)
         let outcome = draft.outcome(for: bikers)
         #expect(outcome.alias == nil && !outcome.clears)
-        // A channel the phone does not hold starts unnamed too.
+        // A group the phone does not hold starts unnamed too.
         draft.previewed(hikers)
         draft.previewed(nil)
         #expect(draft.text.isEmpty && draft.outcome(for: nil) == (nil, false))
     }
 
-    @Test func anEmptiedFieldShowsTheNextChannelsOwnAlias() {
+    @Test func anEmptiedFieldShowsTheNextGroupsOwnAlias() {
         let hikers = held("Hikers")
         let bikers = held("Bikers")
-        var draft = ChannelAliasDraft()
+        var draft = GroupAliasDraft()
         draft.previewed(hikers)
         draft.type("")
         draft.previewed(bikers)
@@ -822,7 +902,7 @@ struct ChannelAliasDraftTests {
 
     @Test func aTypedAliasStaysAcrossLookups() {
         let bikers = held("Bikers")
-        var draft = ChannelAliasDraft()
+        var draft = GroupAliasDraft()
         draft.type("Crew")
         draft.previewed(held("Hikers"))
         draft.previewed(bikers)
@@ -830,17 +910,47 @@ struct ChannelAliasDraftTests {
         #expect(outcome.alias == "Crew" && !outcome.clears)
     }
 
-    @Test func aNewChannelWithAnEmptyFieldJoinsUnnamed() {
-        let draft = ChannelAliasDraft()
+    @Test func aNewGroupWithAnEmptyFieldJoinsUnnamed() {
+        let draft = GroupAliasDraft()
         #expect(draft.outcome(for: nil) == (nil, false))
     }
 }
 
-/// Join through the runtime to a started, radio-less core: emptying a held
-/// channel's filled-in alias and joining again clears it in the store.
+/// What an open request redraws on: a gap that stops waiting, or a change
+/// to an older message, moves nothing else the list of requests reads.
 @Suite @MainActor
-struct ChannelJoinAliasRuntimeTests {
-    @Test func emptyingAHeldChannelsAliasClearsIt() async throws {
+struct MessageRequestRevisionTests {
+    @Test func aChangedMessageMovesTheRequestsRevision() async throws {
+        let fixture = try await StoreFixture()
+        defer { fixture.remove() }
+        let vault = MemorySecretVault()
+        try await seedStaging(
+            store: fixture.store.coreStore,
+            vault: vault,
+            ownerIdentityId: fixture.identity.id,
+            nowMs: Date.now.storeMilliseconds
+        )
+        let runtime = AppRuntime(
+            radioConnection: NoRadioConnection(),
+            opened: .success(try AppCoreHost.radioLess(over: fixture.store, vault: vault))
+        )
+        runtime.localIdentity = fixture.identity
+        await runtime.reloadApplicationState()
+        let before = try #require(runtime.messageRequests.first)
+
+        runtime.coordinator.bumpChatRevisions([before.record.conversationAddress])
+        await runtime.reloadConversationState()
+        let after = try #require(runtime.messageRequests.first)
+        #expect(after.record == before.record)
+        #expect(after.messageRevision == before.messageRevision + 1)
+    }
+}
+
+/// Join through the runtime to a started, radio-less core: emptying a held
+/// group's filled-in alias and joining again clears it in the store.
+@Suite @MainActor
+struct GroupJoinAliasRuntimeTests {
+    @Test func emptyingAHeldGroupsAliasClearsIt() async throws {
         let fixture = try await StoreFixture()
         defer { fixture.remove() }
         let runtime = AppRuntime(
@@ -851,24 +961,24 @@ struct ChannelJoinAliasRuntimeTests {
         let core = try #require(runtime.core)
         try await core.start(identity: MobileIdentity.unlock(secretKey: Data(repeating: 7, count: 32)))
         do {
-            let join = try #require(runtime.channelActions(enterConversation: { _ in }).join)
-            var typed = ChannelAliasDraft()
+            let join = try #require(runtime.groupActions(enterConversation: { _ in }).join)
+            var typed = GroupAliasDraft()
             typed.type("Hikers")
             _ = try await typed.join("Ridge", existing: nil, openConversation: false, through: join)
-            let held = try #require(runtime.channels.first { $0.kind != .builtin })
+            let held = try #require(runtime.groups.first { $0.kind != .builtin })
             #expect(held.alias == "Hikers")
 
             // Joining again with the filled-in alias untouched keeps it.
-            var kept = ChannelAliasDraft()
+            var kept = GroupAliasDraft()
             kept.previewed(held)
             _ = try await kept.join("Ridge", existing: held, openConversation: false, through: join)
-            #expect(runtime.channels.first { $0.id == held.id }?.alias == "Hikers")
+            #expect(runtime.groups.first { $0.id == held.id }?.alias == "Hikers")
 
-            var emptied = ChannelAliasDraft()
+            var emptied = GroupAliasDraft()
             emptied.previewed(held)
             emptied.type("")
             _ = try await emptied.join("Ridge", existing: held, openConversation: false, through: join)
-            let cleared = try #require(runtime.channels.first { $0.id == held.id })
+            let cleared = try #require(runtime.groups.first { $0.id == held.id })
             #expect(cleared.alias == nil && cleared.joinedPhone)
         } catch {
             await core.stop()

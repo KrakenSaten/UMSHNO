@@ -36,6 +36,8 @@ pub fn web_sim_config() -> umsh_ulcp_simdev::SessionConfig {
         // The simulator is not a board, and saying so exercises the
         // absent-model path a host has to tolerate.
         dev_model: None,
+        reset_detail: None,
+        panic_message: None,
         default_device_name: "Browser simulated device",
         mtu: 255,
         tx_preamble_symbols: 32,
@@ -532,9 +534,9 @@ const PROPERTY_SPECS: &[PropertySpec] = &[
         Some(umsh_ulcp::ids::cap::DEV_IDENTITY),
     ),
     spec(
-        prop::DEV_CHANNEL_KEYS,
+        prop::DEV_GROUP_KEYS,
         "Device",
-        "Device channel identifiers",
+        "Device short group IDs",
         true,
         false,
         "none",
@@ -882,9 +884,9 @@ const PROPERTY_SPECS: &[PropertySpec] = &[
         Some(umsh_ulcp::ids::cap::HOST_FILTER),
     ),
     spec(
-        prop::HOST_CHANNEL_KEYS,
+        prop::HOST_GROUP_KEYS,
         "Host",
-        "Host channel identifiers",
+        "Host short group IDs",
         true,
         false,
         "none",
@@ -1033,6 +1035,9 @@ pub struct RxMetadata {
     pub buffered: bool,
     pub acknowledged: bool,
     pub age_s: u32,
+    /// `RX_END`: when the frame finished arriving, in milliseconds on the
+    /// device's reception clock. `None` when the device gave no time.
+    pub rx_end_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1040,7 +1045,7 @@ pub struct PacketSummary {
     pub packet_type: String,
     pub source: Option<String>,
     pub destination: Option<String>,
-    pub channel_hex: Option<String>,
+    pub group_hint_hex: Option<String>,
     pub frame_counter: Option<u32>,
     /// The counter the frame's signature signs; `None` for an unsigned frame.
     pub signature_counter: Option<u32>,
@@ -1062,12 +1067,13 @@ pub struct PacketSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PacketOptionsSummary {
-    pub region_code: Option<String>,
+    pub region: Option<String>,
     pub source_route_len: Option<usize>,
     pub trace_route_len: Option<usize>,
     pub min_rssi_dbm: Option<i16>,
     pub min_snr_db: Option<i8>,
-    pub route_retry: bool,
+    /// The Route Retry count: zero for a packet without the option.
+    pub route_retry: u8,
     /// An unrecognized option a repeater must not forward the frame over.
     pub unknown_forwarding_critical: bool,
     /// An unrecognized option an endpoint must not deliver the frame over.
@@ -1583,6 +1589,7 @@ impl DebuggerEngine {
                         buffered: false,
                         acknowledged: meta.acked,
                         age_s: 0,
+                        rx_end_ms: None,
                     }),
                     None,
                 ),
@@ -1621,6 +1628,7 @@ impl DebuggerEngine {
                     buffered: meta.flags & RX_FLAG_BUFFERED != 0,
                     acknowledged: meta.flags & RX_FLAG_ACKED != 0,
                     age_s: meta.age_s,
+                    rx_end_ms: meta.rx_end_ms,
                 }),
                 None,
             ),
@@ -1976,10 +1984,12 @@ fn decode_property(key: u32, value: &[u8]) -> Option<DecodedValue> {
             let key = PublicKey(value.try_into().ok()?);
             ("public_key", key.to_string())
         }
-        prop::DEV_CHANNEL_KEYS | prop::HOST_CHANNEL_KEYS => {
-            let items = items::fixed_items::<2>(value).ok()?;
+        // A device reports each key it holds as its short group ID, never
+        // as the key a host writes.
+        prop::DEV_GROUP_KEYS | prop::HOST_GROUP_KEYS => {
+            let items = items::fixed_items::<{ items::SHORT_GROUP_ID_LEN }>(value).ok()?;
             let values = items.map(|item| hex(item)).collect::<Vec<_>>();
-            ("channel_list", display_list(values))
+            ("group_list", display_list(values))
         }
         prop::DEV_PEERS | prop::HOST_PEER_KEYS => {
             let items = items::fixed_items::<32>(value).ok()?;
@@ -2148,6 +2158,19 @@ fn parse_u16(value: &str) -> Result<u16, String> {
     }
 }
 
+/// A Region option as UEP-0023 § Display shows it: each listed code, or the
+/// intent's value.
+fn describe_region(region: umsh_core::RegionOption) -> String {
+    match region {
+        umsh_core::RegionOption::List(list) => list
+            .iter()
+            .map(|code| umsh_core::RegionCode::from_bytes(code).to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
+        umsh_core::RegionOption::Intent(intent) => format!("intent {intent}"),
+    }
+}
+
 fn display_list(values: Vec<String>) -> String {
     if values.is_empty() {
         "none".into()
@@ -2159,7 +2182,7 @@ fn display_list(values: Vec<String>) -> String {
 fn format_filter(filter: Filter) -> String {
     match filter {
         Filter::DestHint(bytes) => format!("destination {}", umsh_core::NodeHint(bytes)),
-        Filter::ChannelId(bytes) => format!("channel {}", hex(&bytes)),
+        Filter::GroupHint(bytes) => format!("group hint {}", hex(&bytes)),
         Filter::PktType(packet_type) => format!("packet type {packet_type}"),
     }
 }
@@ -2189,14 +2212,12 @@ fn summarize_packet(bytes: &[u8], header: &PacketHeader) -> PacketSummary {
     {
         Ok(options) => (
             Some(PacketOptionsSummary {
-                region_code: options
-                    .region_code
-                    .map(|region| String::from_utf8_lossy(&region).into_owned()),
+                region: options.region.map(describe_region),
                 source_route_len: options.source_route.map(|route| route.len()),
                 trace_route_len: options.trace.map(|route| route.len()),
                 min_rssi_dbm: options.min_rssi,
                 min_snr_db: options.min_snr,
-                route_retry: options.route_retry,
+                route_retry: options.route_retry_count,
                 unknown_forwarding_critical: options.has_unknown_forwarding_critical,
                 unknown_delivery_critical: options.has_unknown_delivery_critical,
             }),
@@ -2208,7 +2229,7 @@ fn summarize_packet(bytes: &[u8], header: &PacketHeader) -> PacketSummary {
         packet_type: format!("{:?}", header.packet_type()),
         source,
         destination: header.dst.map(|hint| hint.to_string()),
-        channel_hex: header.channel.map(|channel| hex(&channel.0)),
+        group_hint_hex: header.group.map(|hint| hex(&hint.0)),
         frame_counter: header.sec_info.map(|info| info.frame_counter),
         signature_counter: header.signature().map(|signature| signature.counter),
         signature_hex: header
@@ -2243,10 +2264,11 @@ fn secret_bearing_write(bytes: &[u8]) -> bool {
     matches!(
         payload.key,
         prop::DEV_PRIVATE_KEY
-            | prop::DEV_CHANNEL_KEYS
-            | prop::HOST_CHANNEL_KEYS
+            | prop::DEV_GROUP_KEYS
+            | prop::HOST_GROUP_KEYS
             | prop::HOST_PEER_KEYS
             | prop::BLE_PAIRING_PIN
+            | prop::LIMITS_PIN
     )
 }
 
@@ -2576,12 +2598,15 @@ mod tests {
         );
         assert!(decode_property(prop::PHY_ENABLED, &[2]).is_none());
         assert!(decode_property(2_000, &[1, 2, 3]).is_none());
-        assert_eq!(
-            decode_property(prop::HOST_CHANNEL_KEYS, &[0x12, 0x34, 0x56, 0x78])
-                .unwrap()
-                .display,
-            "1234, 5678"
-        );
+        let short_ids = [[0x12; 16], [0x34; 16]].concat();
+        for key in [prop::DEV_GROUP_KEYS, prop::HOST_GROUP_KEYS] {
+            assert_eq!(
+                decode_property(key, &short_ids).unwrap().display,
+                format!("{}, {}", "12".repeat(16), "34".repeat(16))
+            );
+            assert_eq!(decode_property(key, &[]).unwrap().display, "none");
+            assert!(decode_property(key, &short_ids[..4]).is_none());
+        }
         assert_eq!(
             decode_property(prop::HOST_RX_FILTERS, &[2, 2, 0])
                 .unwrap()
@@ -2808,7 +2833,7 @@ mod tests {
 
         let mut buf = [0u8; 256];
         let mut packet = PacketBuilder::new(&mut buf)
-            .multicast(umsh_core::ChannelId([0x7E, 0x5F]))
+            .multicast(umsh_core::GroupHint([0x7E, 0x5F]))
             .source_hint(NodeHint([0xA1, 0xB2, 0x03]))
             .frame_counter(7)
             .signed()
@@ -2882,6 +2907,7 @@ mod tests {
                 buffered: true,
                 acknowledged: true,
                 age_s: 7,
+                rx_end_ms: None,
             }),
             packet: Some(PacketSummary {
                 packet_type,
@@ -2895,6 +2921,43 @@ mod tests {
             packet_error: None,
             ..
         }) if packet_type == "Broadcast"));
+    }
+
+    #[test]
+    fn stream_receive_decodes_the_reception_time() {
+        let mut ulcp_frame = [0; FRAME_CAPACITY];
+        let packet = [0xC0, 0xA1, 0xB2, 0x03];
+        let mut metadata = [0; BufferedRxMeta::MAX_WIRE_LEN];
+        let len = BufferedRxMeta {
+            rx: umsh_ulcp::RxMeta {
+                rssi_dbm: Some(-91),
+                lqi: None,
+                snr_cb: Some(-53),
+            },
+            flags: 0,
+            age_s: 0,
+            rx_end_ms: Some(0x8765_4321),
+        }
+        .encode(&mut metadata)
+        .unwrap();
+        let len =
+            frame::str_recv(&mut ulcp_frame, stream::PHY_RAW, &packet, &metadata[..len]).unwrap();
+        let mut engine = DebuggerEngine::default();
+        ingest_serial_frame(&mut engine, &ulcp_frame[..len]);
+
+        assert!(matches!(engine.take_event(), Some(Event::Trace { .. })));
+        assert!(matches!(
+            engine.take_event(),
+            Some(Event::StreamRx {
+                metadata: Some(RxMetadata {
+                    buffered: false,
+                    rx_end_ms: Some(0x8765_4321),
+                    ..
+                }),
+                metadata_error: None,
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "sim-device")]
@@ -2946,5 +3009,45 @@ mod tests {
                 .count()
                 > 10
         );
+    }
+
+    #[cfg(feature = "sim-device")]
+    #[test]
+    fn a_simulated_reception_shows_its_end_time() {
+        let mut engine = DebuggerEngine::default();
+        let mut device = SimulatedDevice::new(crate::web_sim_config());
+        device.attach();
+        engine.tick(1_000);
+        engine.attach().unwrap();
+        let exchange = |engine: &mut DebuggerEngine, device: &mut SimulatedDevice| {
+            while let Some(wire) = engine.take_outbound() {
+                device.ingest(&wire, 1_000).unwrap();
+                while let Some(response) = device.take_outbound() {
+                    engine.ingest(&response);
+                }
+            }
+        };
+        exchange(&mut engine, &mut device);
+        engine.prop_set(prop::PHY_ENABLED, &[1]).unwrap();
+        exchange(&mut engine, &mut device);
+        while engine.take_event().is_some() {}
+
+        device.inject_demo_rx(2_000);
+        while let Some(response) = device.take_outbound() {
+            engine.ingest(&response);
+        }
+
+        let events: Vec<_> = std::iter::from_fn(|| engine.take_event()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::StreamRx {
+                stream: stream::PHY_RAW,
+                metadata: Some(RxMetadata {
+                    rx_end_ms: Some(2_000),
+                    ..
+                }),
+                ..
+            }
+        )));
     }
 }

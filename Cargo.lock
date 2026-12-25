@@ -4335,7 +4335,7 @@ dependencies = [
 [[package]]
 name = "trouble-host"
 version = "0.7.0"
-source = "git+https://github.com/KrakenSaten/trouble.git?rev=993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f#993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f"
+source = "git+https://github.com/darconeous/trouble.git?rev=bd44f6ec51ed022546338ebbe0293267e453b68b#bd44f6ec51ed022546338ebbe0293267e453b68b"
 dependencies = [
  "aes",
  "bt-hci",
@@ -4359,7 +4359,7 @@ dependencies = [
 [[package]]
 name = "trouble-host-macros"
 version = "0.5.0"
-source = "git+https://github.com/KrakenSaten/trouble.git?rev=993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f#993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f"
+source = "git+https://github.com/darconeous/trouble.git?rev=bd44f6ec51ed022546338ebbe0293267e453b68b#bd44f6ec51ed022546338ebbe0293267e453b68b"
 dependencies = [
  "convert_case",
  "darling",
@@ -4374,6 +4374,15 @@ name = "typenum"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "562d481066bde0658276a35467c4af00bdc6ee726305698a55b86e61d7ad82bb"
+
+[[package]]
+name = "u8g2-fonts"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ce3199e4c7d98a0a47ddd5ae9cde5a4e944d316319e3208527de504f4e76032"
+dependencies = [
+ "embedded-graphics-core",
+]
 
 [[package]]
 name = "umsh"
@@ -5041,6 +5050,7 @@ dependencies = [
  "ed25519-dalek",
  "embassy-sync",
  "heapless 0.8.0",
+ "sha2",
  "umsh-core",
  "umsh-crypto",
  "umsh-hal",
@@ -5145,6 +5155,7 @@ dependencies = [
  "umsh-hal",
  "umsh-map-tiles",
  "umsh-sound",
+ "umsh-text",
  "umsh-ulcp",
  "umsh-ux-communicator",
  "umsh-ux-display-tracker",
@@ -5156,6 +5167,7 @@ version = "0.1.0"
 dependencies = [
  "embedded-graphics",
  "heapless 0.8.0",
+ "u8g2-fonts",
  "umsh-grapheme",
  "umsh-ux-tracker",
 ]

@@ -19,22 +19,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -92,9 +86,14 @@ import com.voria.umsh.designsystem.ageText
 import com.voria.umsh.designsystem.peerRoleLine
 import com.voria.umsh.designsystem.rememberListEnvironment
 import com.voria.umsh.designsystem.selectionBackground
+import com.voria.umsh.designsystem.secondaryClick
 import com.voria.umsh.models.DisplayNames
 import com.voria.umsh.models.PeerSummary
 import java.time.Instant
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.reflowLines
+import com.voria.umsh.designsystem.RowTrailing
+import com.voria.umsh.designsystem.CenteredScrolling
 
 /**
  * The Peers root (`peers-list.svg`): Search, the sort and role chips,
@@ -166,7 +165,7 @@ fun PeersScreen(
                 is PeersContent.List -> !shown.sections.nothingKnown
                 is PeersContent.Search -> true
             }
-            if (arrangeable) Chips(sort, filter, onSort = viewModel::setSort, onFilter = viewModel::toggleFilter)
+            if (arrangeable) ArrangementChips(sort, PeerSort.entries, filter, onSort = viewModel::setSort, onFilter = viewModel::toggleFilter)
             val names = environment.names
             val rowActions = RowActions(
                 onOpen = onOpen,
@@ -323,87 +322,6 @@ private fun SearchTopBar(query: String, onQueryChange: (String) -> Unit, onClose
     )
 }
 
-/**
- * The sort chip, which opens its menu (`peers-list.svg` 2), and the role
- * filters: one at a time, none shows all. Scrolls sideways when the
- * labels outgrow the screen.
- */
-@Composable
-private fun Chips(sort: PeerSort, filter: PeerFilter?, onSort: (PeerSort) -> Unit, onFilter: (PeerFilter) -> Unit) {
-    var menuOpen by remember { mutableStateOf(false) }
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Box {
-            val change = stringResource(R.string.peers_sort_change)
-            // An assist chip, drawn as the unselected filters beside it: it
-            // opens a menu, so it is a button, never a checkbox left unchecked.
-            val muted = MaterialTheme.colorScheme.onSurfaceVariant
-            AssistChip(
-                onClick = { menuOpen = true },
-                label = { Text(stringResource(sort.label)) },
-                leadingIcon = { Icon(painterResource(R.drawable.ic_sort), contentDescription = null, Modifier.size(18.dp)) },
-                trailingIcon = { Icon(painterResource(R.drawable.ic_arrow_drop_down), contentDescription = null, Modifier.size(18.dp)) },
-                colors = AssistChipDefaults.assistChipColors(
-                    labelColor = muted,
-                    leadingIconContentColor = muted,
-                    trailingIconContentColor = muted,
-                ),
-                modifier = Modifier
-                    .semantics {
-                        onClick(label = change) {
-                            menuOpen = true
-                            true
-                        }
-                    }
-                    .testTag(Tags.PEERS_SORT),
-            )
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                PeerSort.entries.forEach { option ->
-                    DropdownMenuItem(
-                        text = { Text(stringResource(option.label)) },
-                        leadingIcon = {
-                            if (option == sort) Icon(painterResource(R.drawable.ic_check), contentDescription = null) else Box(Modifier.size(24.dp))
-                        },
-                        onClick = {
-                            menuOpen = false
-                            onSort(option)
-                        },
-                        modifier = Modifier
-                            .semantics { selected = option == sort }
-                            .testTag(Tags.peersSortOption(option.name)),
-                    )
-                }
-            }
-        }
-        PeerFilter.entries.forEach { option ->
-            FilterChip(
-                selected = option == filter,
-                onClick = { onFilter(option) },
-                label = { Text(stringResource(option.label)) },
-                modifier = Modifier.testTag(Tags.peersFilter(option.name)),
-            )
-        }
-    }
-}
-
-@get:StringRes
-private val PeerSort.label: Int
-    get() = when (this) {
-        PeerSort.Alphabetical -> R.string.peers_sort_alphabetical
-        PeerSort.RecentlyHeard -> R.string.peers_sort_recently_heard
-        PeerSort.LatestMessage -> R.string.peers_sort_latest_message
-    }
-
-@get:StringRes
-private val PeerFilter.label: Int
-    get() = when (this) {
-        PeerFilter.People -> R.string.peers_filter_people
-        PeerFilter.Sensors -> R.string.peers_filter_sensors
-        PeerFilter.Repeaters -> R.string.peers_filter_repeaters
-    }
-
 private fun LazyListScope.section(
     @StringRes title: Int,
     tag: String,
@@ -448,10 +366,11 @@ private fun PeerRow(
     val favoriteState = stringResource(R.string.search_favorite_state)
     val colors = MaterialTheme.colorScheme
     Box {
-        ListItem(
-            headlineContent = { Text(names.peer(peer), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        ReflowingRow(
+            headlineContent = { Text(names.peer(peer), maxLines = reflowLines(1), overflow = TextOverflow.Ellipsis) },
             supportingContent = second?.let { { Text(it) } },
             leadingContent = { PeerAvatar(peer, favorite = peer.isFavorite, describe = false) },
+            trailing = RowTrailing.Beside,
             trailingContent = if (discovered) {
                 {
                     IconButton(onClick = { actions.onSave(peer) }, modifier = Modifier.testTag(Tags.peerSave(peer.address))) {
@@ -464,6 +383,7 @@ private fun PeerRow(
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             modifier = Modifier
                 .selectionBackground(selected, Color.Transparent, colors.secondaryContainer, MaterialTheme.shapes.large)
+                .secondaryClick(if (peer.isCompanionRadio) null else ({ menuOpen = true }))
                 .combinedClickable(
                     onLongClickLabel = if (peer.isCompanionRadio) null else stringResource(R.string.peer_actions),
                     onLongClick = if (peer.isCompanionRadio) null else ({ menuOpen = true }),
@@ -512,11 +432,7 @@ private fun MenuItem(@StringRes text: Int, tag: String, onClick: () -> Unit) {
 /** No node known at all (`peers-list.svg` 6): Discover peers is the one action in the body. */
 @Composable
 private fun PeersEmpty(onDiscover: () -> Unit) {
-    Column(
-        Modifier.fillMaxSize().padding(horizontal = 32.dp).testTag(Tags.PEERS_EMPTY),
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    CenteredScrolling(Modifier.padding(horizontal = 32.dp).testTag(Tags.PEERS_EMPTY), spacing = 8.dp) {
         Text(
             stringResource(R.string.peers_empty_title),
             style = MaterialTheme.typography.titleLarge,

@@ -69,12 +69,12 @@ a two-message handshake exchanges ephemeral node addresses, whose private keys a
 when the session ends. Session packets are smaller than ordinary unicast, since keys that
 will be erased justify a 4-byte MIC.
 
-### Channel keys serve two roles
+### Group keys serve two roles
 
-A shared channel key enables symmetric-key multicast. It also enables *blind unicast*: a
+A shared group key enables symmetric-key multicast. It also enables *group unicast*: a
 unicast packet that resembles multicast traffic on the wire, concealing sender and recipient
 identities from anyone without the key. The payload is protected by a key derived from both
-the channel key and the pairwise shared secret, so only the intended recipient can read it.
+the group key and the pairwise shared secret, so only the intended recipient can read it.
 
 ### Composable routing
 
@@ -85,7 +85,7 @@ exchange when the trace-route option is present.
 
 ### Minimal mandatory state
 
-Basic operation requires only a node's own keypair and configured channel keys—no path
+Basic operation requires only a node's own keypair and configured group keys—no path
 tables, no clock synchronization. The Rust implementation is `no_std` (although `alloc` is
 still required at this point), and every packet fits in a single LoRa frame.
 
@@ -113,7 +113,8 @@ traffic.
 | [`firmware-esp32/`](firmware-esp32/) | Separate workspace for Espressif boards, which need the Xtensa toolchain |
 | [`apps/android/`](apps/android/) | Native Android application (Kotlin, Jetpack Compose) |
 | [`apps/ios/`](apps/ios/) | SwiftUI iOS application |
-| [`packages/UMSHMobileCore`](packages/) | UniFFI Swift package wrapping the Rust core for the app |
+| [`apps/android/`](apps/android/) | Kotlin and Jetpack Compose Android application |
+| [`packages/UMSHMobileCore`](packages/) | UniFFI Swift package wrapping the Rust core for the iOS app |
 | [`tools/`](tools/) | Host tools—the `umshctl` radio tool, the browser-based ULCP debugger, the region-database compiler, and the UniFFI binding generator |
 | [`regions/`](regions/) | Source data for the geographic region database |
 | [`dissectors/`](dissectors/) | Wireshark Lua dissector, fixtures, and dissector-specific tests |
@@ -300,7 +301,7 @@ capture is a double-click; from a terminal it is `tshark -i umsh`. Beside it, **
 [UMSH over IP multicast](https://darconeous.github.io/umsh/docs/protocol/ip-multicast.html).
 `install-colorfilters` adds a rule that highlights protocol violations in the packet list.
 
-With keys configured, the dissector verifies MICs and decrypts unicast, multicast, and blind
+With keys configured, the dissector verifies MICs and decrypts unicast, multicast, and group
 unicast payloads. Key preferences, capture options, and the pcap formats are in
 [dissectors/README.md](dissectors/README.md).
 
@@ -327,6 +328,16 @@ on real hardware, are recorded in
 for direct messaging, chat rooms, mapping, and network inspection. It talks to the same Rust
 implementation through [`packages/UMSHMobileCore`](packages/), a UniFFI-generated Swift
 package that `make ios-mobile-core` builds. See [apps/ios/README.md](apps/ios/README.md).
+
+### Run the Android app
+
+[`apps/android/`](apps/android/) is the same app for Android, in Kotlin and Jetpack Compose. It
+uses the same Rust core: its Gradle build compiles the core with `cargo-ndk` for arm64-v8a and
+x86_64 and generates the Kotlin bindings from it. It needs a JDK 17, the Android SDK and NDK,
+`cargo-ndk`, and the `aarch64-linux-android` and `x86_64-linux-android` Rust targets; the
+Android section of the [Makefile](Makefile) has the details. `make android-debug` builds it,
+`make android-install` installs it on a connected phone or emulator, and `make android-emulator`
+starts one. Signing and publishing are in [docs/android-releases.md](docs/android-releases.md).
 
 ### Build the documentation
 
@@ -377,7 +388,7 @@ lua dissectors/tests/run_tests.lua
 ## Region database
 
 A repeater can be told which regions it accepts traffic for. The region database turns a
-latitude and longitude into that list, so the iOS app can configure a repeater from where it
+latitude and longitude into that list, so the app can configure a repeater from where it
 stands. Its sources live in [`regions/`](regions/) (see [regions/README.md](regions/README.md)),
 and [umsh.dev/regions](https://umsh.dev/regions/) shows the compiled database on a map.
 

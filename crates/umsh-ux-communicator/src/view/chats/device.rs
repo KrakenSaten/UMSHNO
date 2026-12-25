@@ -3,7 +3,9 @@
 
 use umsh_embedded_gui::prelude::*;
 
-use crate::model::{BatteryReading, Bluetooth, ChannelChats, Section, State, WifiStatus};
+use crate::model::{
+    BatteryReading, Bluetooth, GroupChats, LimitsLevel, Section, State, WifiStatus,
+};
 use crate::nav::{DeviceConfirm, keys};
 use crate::theme;
 use crate::view::setting::{End, ROW, Row, Value, card_beside, choice};
@@ -17,10 +19,10 @@ const CONFIRM_WIDTH: u32 = 220;
 #[inline(never)]
 pub(super) fn view(state: &State, ui: &mut Ui) {
     let m = state.metrics();
-    let mut channels = ChannelChats::new();
-    state.node.channel_chats(&mut channels);
+    let mut groups = GroupChats::new();
+    state.node.group_chats(&mut groups);
     let mut joined: heapless::String<24> = heapless::String::new();
-    _ = core::fmt::write(&mut joined, format_args!("{} joined", channels.len()));
+    _ = core::fmt::write(&mut joined, format_args!("{} joined", groups.len()));
     let battery = state
         .battery
         .percent
@@ -34,29 +36,43 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
     };
     let profile = state.profile_name(&state.node.radio());
     let clock = crate::settings_text::clock_summary(state);
-    let category = |ui: &mut Ui, name: &'static str, key, act: fn(&mut State), value: End<'_>| {
+    // What the limits cover wears a padlock, and asks for the PIN.
+    let locked = state.limited(LimitsLevel::Settings);
+    let row = |ui: &mut Ui,
+               name: &'static str,
+               key,
+               act: fn(&mut State),
+               value: End<'_>,
+               limited: bool| {
         Row::new(name, key)
             .end(value)
+            .limited(limited)
             .show(ui, m)
             .on_press(super::in_section(Section::Device, act));
     };
+    let category = |ui: &mut Ui, name: &'static str, key, act: fn(&mut State), value: End<'_>| {
+        row(ui, name, key, act, value, false);
+    };
+    let covered = |ui: &mut Ui, name: &'static str, key, act: fn(&mut State), value: End<'_>| {
+        row(ui, name, key, act, value, locked);
+    };
     list(ui, |ui| {
         let name = &state.status.device_name;
-        category(
+        covered(
             ui,
             "Identity",
             keys::IDENTITY,
             State::open_identity,
             valued(Value::of(name)),
         );
-        category(
+        covered(
             ui,
-            "Channels",
-            keys::CHANNELS,
-            State::open_channels,
+            "Groups",
+            keys::GROUPS,
+            State::open_groups,
             End::ValueChevron(Value::Shown(&joined)),
         );
-        category(
+        covered(
             ui,
             "Radio",
             keys::RADIO,
@@ -98,7 +114,7 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
         }
         if state.node.bluetooth_enabled().is_some() {
             let connected = state.status.bluetooth == Some(Bluetooth::Connected);
-            category(
+            covered(
                 ui,
                 "Bluetooth",
                 keys::BLUETOOTH,
@@ -107,7 +123,7 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
             );
         }
         if state.wifi.enabled.is_some() {
-            category(
+            covered(
                 ui,
                 "Wi-Fi",
                 keys::WIFI,
@@ -116,7 +132,7 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
             );
         }
         if state.node.gnss_enabled().is_some() {
-            category(ui, "GNSS", keys::GNSS, State::open_gnss, End::Chevron);
+            covered(ui, "GNSS", keys::GNSS, State::open_gnss, End::Chevron);
         }
         if state.battery != BatteryReading::default() {
             category(
@@ -125,6 +141,17 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
                 keys::BATTERY,
                 State::open_battery,
                 valued(Value::of(&battery)),
+            );
+        }
+        #[cfg(feature = "limits")]
+        if let Some(limits) = state.limits() {
+            let level = crate::limits::level_name(limits.level);
+            covered(
+                ui,
+                "Limits",
+                keys::LIMITS,
+                State::open_limits,
+                End::ValueChevron(Value::Text(level)),
             );
         }
         category(
@@ -143,7 +170,7 @@ pub(super) fn view(state: &State, ui: &mut Ui) {
             End::Nothing,
         );
         if state.node.can_factory_reset() {
-            category(
+            covered(
                 ui,
                 "Factory reset",
                 keys::FACTORY_RESET,

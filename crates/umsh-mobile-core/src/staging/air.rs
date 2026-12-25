@@ -36,6 +36,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use umsh_core::{PayloadType, PublicKey};
+use umsh_crypto::NodeIdentity;
+use umsh_crypto::software::SoftwareIdentity;
 use umsh_node::location::NodeLocation;
 use umsh_node_mgmt::{Admission, Admitted, Answer, Responder, admit, authorize};
 use umsh_ulcp::battery::{BatteryChargeState, BatteryStatus};
@@ -52,10 +54,10 @@ use umsh_ulcp_simdev::{
     SimulatedPlatform, TimeConfig, WifiConfig,
 };
 
-use super::{CHANNEL_NAME, NODES, Node, PRIVATE_CHANNEL_KEY, Role};
+use super::{GROUP_NAME, NODES, Node, PRIVATE_GROUP_KEY, Role};
 use crate::mobile_chat::MobileChatRegardingRef;
 use crate::mobile_mesh::{
-    MobileChannelRegistrationRecord, MobileChatSendRequest, MobileMeshRxRecord,
+    MobileChatSendRequest, MobileGroupRegistrationRecord, MobileMeshRxRecord,
     MobileMeshSharedLocationRecord, MobileMeshWakeListener, MobilePeerRegistrationRecord, NodeKind,
     NodeOptions, ReceiveTap,
 };
@@ -64,7 +66,7 @@ use crate::radio_driver::{
 };
 use crate::{
     MobileAppStore, MobileChatDirection, MobileCounterStore, MobileIdentity, MobileMeetExchange,
-    MobileMeetStateRecord, MobileMeshSession, channel_conversation_address, public_identity_record,
+    MobileMeetStateRecord, MobileMeshSession, group_conversation_address, public_identity_record,
 };
 
 /// What the staged radio reports itself as.
@@ -133,6 +135,9 @@ const _: () = assert!(matches!(NODES[SPEAKER].role, Role::Chat));
 const MANAGED_SEED: u8 = 0x22;
 const MANAGED: usize = place(MANAGED_SEED);
 const _: () = assert!(matches!(NODES[MANAGED].role, Role::Repeater));
+/// Whose companion radio the managed repeater is: Jules Whitaker, who is
+/// never connected to it.
+const MANAGED_HOST_SEED: u8 = 0x44;
 
 /// The place in [`NODES`] of the node with `seed`. A seed no node has
 /// fails the build.
@@ -163,8 +168,38 @@ const RADIO_LONGITUDE_E7: i32 = -1_201_020_000;
 /// The identity each staged peer's store keeps its chat under.
 const PEER_OWNER: &str = "staged-peer";
 
-/// The model the speaking peer opens Add Peer as: a T-LoRa Pager.
-const MEET_MODEL: u16 = 9;
+/// A staged peer that opens Add Peer: its place in [`NODES`], and the
+/// model it opens as.
+struct MeetPeer {
+    index: usize,
+    model: u16,
+}
+
+/// The staged peers that open Add Peer: the speaking peer as a T-LoRa
+/// Pager, then Jules Whitaker as a T-Deck. Both are in range of the radio
+/// and out of range of each other, so each lists only the phone.
+const MEET_PEERS: [MeetPeer; 2] = [
+    MeetPeer {
+        index: SPEAKER,
+        model: 9,
+    },
+    MeetPeer {
+        index: place(0x44),
+        model: 11,
+    },
+];
+const _: () = assert!(matches!(NODES[MEET_PEERS[1].index].role, Role::Chat));
+
+/// What a staged peer in Add Peer is doing.
+#[derive(Clone, Copy, Default)]
+struct MeetPart {
+    /// It asks the first device Add Peer lists.
+    asks_when_listed: bool,
+    /// The device whose ask it accepted.
+    accepted: Option<u32>,
+    /// It has pressed Same on the code now showing.
+    pressed_same: bool,
+}
 
 /// How long a control waits for the speaking peer to transmit what it was
 /// told to say.
@@ -347,17 +382,17 @@ impl MobileStagingAir {
         self.remote_reachable.store(reachable, Ordering::Relaxed);
     }
 
-    /// The speaking peer says `body` to the phone, or with `on_channel` to
-    /// the staged named channel. Returns once it has transmitted.
+    /// The speaking peer says `body` to the phone, or with `on_group` to
+    /// the staged Public Group. Returns once it has transmitted.
     pub async fn peer_says(
         &self,
         body: String,
-        on_channel: bool,
+        on_group: bool,
     ) -> Result<(), MobileStagingAirError> {
-        self.control(Order::Say { body, on_channel }).await
+        self.control(Order::Say { body, on_group }).await
     }
 
-    /// The speaking peer says three things on the staged named channel, the
+    /// The speaking peer says three things on the staged Public Group, the
     /// second of which the phone never hears. The third opens a gap for
     /// it, which a resend request from the phone fills; the first lets the
     /// phone know where the peer's messages stand.
@@ -388,7 +423,17 @@ impl MobileStagingAir {
     /// once it lists it. It agrees when asked, presses Same a moment after
     /// the code shows, and closes Add Peer once the attempt is over.
     pub async fn peer_opens_add_peer(&self, asking: bool) -> Result<(), MobileStagingAirError> {
-        self.control(Order::OpenAddPeer { asking }).await
+        self.control(Order::OpenAddPeer { peer: 0, asking }).await
+    }
+
+    /// A second staged peer opens Add Peer as a T-Deck would, and plays
+    /// its part as [`peer_opens_add_peer`](Self::peer_opens_add_peer)
+    /// describes.
+    pub async fn second_peer_opens_add_peer(
+        &self,
+        asking: bool,
+    ) -> Result<(), MobileStagingAirError> {
+        self.control(Order::OpenAddPeer { peer: 1, asking }).await
     }
 
     /// The staged radio's link identifier, which its snapshot reports.
@@ -492,8 +537,8 @@ impl MobileStagingAir {
         self.control(Order::Reset).await
     }
 
-    /// As [`Self::peer_says_losing_one`], on the channel conversation at
-    /// `address`: one of the well-known channels every staged node holds
+    /// As [`Self::peer_says_losing_one`], on the group conversation at
+    /// `address`: one of the well-known groups every staged node holds
     /// in tests.
     #[cfg(test)]
     pub(crate) async fn peer_says_losing_one_on(
@@ -629,6 +674,8 @@ fn radio_config() -> SessionConfig {
     SessionConfig {
         dev_version: DEV_VERSION,
         dev_model: None,
+        reset_detail: None,
+        panic_message: None,
         default_device_name: RADIO_NAME,
         mtu: 255,
         tx_preamble_symbols: 32,
@@ -1052,9 +1099,9 @@ impl Managed {
         config.illuminance = false;
         config.mac_node = true;
         // Carried over IP as well as the air: a bridge client and the local
-        // network's group, so Network and Bridge have every section to show.
-        // Nothing here runs either; staging needs the screens, not the
-        // behavior.
+        // network's IP multicast group, so Network and Bridge have every
+        // section to show. Nothing here runs either; staging needs the
+        // screens, not the behavior.
         config.bridge_client = true;
         config.lan_bearer = umsh_ulcp_device::LanBearerRole::Forwarding;
         // A repeater that also forwards MeshCore, so Repeater has its
@@ -1073,8 +1120,8 @@ impl Managed {
     /// The repeater's receive tap: admit Node Management Requests against
     /// the device's administrators, as the firmware's responder does, and
     /// hand them to the air. It claims nothing, so every other observer
-    /// still sees the packet. The repeater is never tethered, so it has no
-    /// host to hear beside its administrators.
+    /// still sees the packet. The repeater's host is never connected and
+    /// never asks it anything, so only its administrators are heard.
     fn tap(&self, requests: mpsc::UnboundedSender<Management>) -> ReceiveTap {
         let admins = self.admins.clone();
         Box::new(move |packet| {
@@ -1108,18 +1155,22 @@ impl Managed {
             self.device.session().dev_admins().collect();
     }
 
-    /// List `phone` as an administrator and save, as the repeater's owner
-    /// would over USB before going up the ridge.
+    /// Make the repeater its host's companion radio, list `phone` as an
+    /// administrator and save, as the repeater's owner would over USB
+    /// before going up the ridge.
     fn administer(&mut self, phone: [u8; 32], now_ms: u64) {
         if self.device.session().dev_admins().any(|key| key == phone) {
             return;
         }
         self.device.attach();
+        let host = SoftwareIdentity::from_secret_bytes(&[MANAGED_HOST_SEED; 32]);
         let mut frame = [0u8; 64];
-        let inserted = ulcp_frame::prop_insert(&mut frame, 1, prop::DEV_ADMINS, &phone);
+        let hosted = ulcp_frame::prop_set(&mut frame, 1, prop::HOST_KEY, &host.public_key().0);
+        self.ingest(hosted.map(|len| &frame[..len]), now_ms);
+        let inserted = ulcp_frame::prop_insert(&mut frame, 2, prop::DEV_ADMINS, &phone);
         self.ingest(inserted.map(|len| &frame[..len]), now_ms);
         let mut frame = [0u8; 8];
-        let saved = ulcp_frame::save(&mut frame, 2);
+        let saved = ulcp_frame::save(&mut frame, 3);
         self.ingest(saved.map(|len| &frame[..len]), now_ms);
         while self.device.take_outbound().is_some() {}
         self.device.detach();
@@ -1183,7 +1234,7 @@ struct Control {
 enum Order {
     Say {
         body: String,
-        on_channel: bool,
+        on_group: bool,
     },
     SayLosingOne {
         bodies: [String; 3],
@@ -1195,6 +1246,8 @@ enum Order {
         body: String,
     },
     OpenAddPeer {
+        /// Its place in [`MEET_PEERS`].
+        peer: usize,
         asking: bool,
     },
     #[cfg(test)]
@@ -1238,10 +1291,8 @@ struct Air {
     remote_reachable: Arc<AtomicBool>,
     /// The managed repeater's Wi-Fi scans and never joins.
     wifi_scan_only: bool,
-    /// The speaking peer asks the first device Add Peer lists.
-    asks_when_listed: bool,
-    /// The speaking peer has pressed Same on the code now showing.
-    pressed_same: bool,
+    /// What each of [`MEET_PEERS`] is doing in Add Peer.
+    meet_parts: [MeetPart; MEET_PEERS.len()],
     /// The next frame the speaking peer originates never reaches the
     /// radio. Its immediate acknowledgments still do.
     losing: bool,
@@ -1277,8 +1328,7 @@ impl Air {
             wake_queue,
             remote_reachable,
             wifi_scan_only,
-            asks_when_listed: false,
-            pressed_same: false,
+            meet_parts: Default::default(),
             losing: false,
             spoken: 0,
         }
@@ -1401,12 +1451,13 @@ impl Air {
                     .attach_chat_store(store.clone(), PEER_OWNER.to_owned(), None)?;
                 session.set_chat_display_name(node.name.to_owned()).await?;
                 session
-                    .register_channels(
-                        channel_keys()
+                    .register_groups(
+                        group_keys()
                             .into_iter()
-                            .map(|key| MobileChannelRegistrationRecord {
+                            .map(|key| MobileGroupRegistrationRecord {
                                 key,
                                 max_flood_hops: None,
+                                region_code: None,
                             })
                             .collect(),
                     )
@@ -1517,6 +1568,10 @@ impl Air {
         if !self.in_reach(seed) {
             return;
         }
+        // The staged air's clock stands in for each radio's reception
+        // clock; nothing here senses the channel, so a bound on NOCCA is
+        // never read.
+        let now_ms = self.now_ms();
         for link in LINKS {
             let Some(to) = link.across(seed).filter(|&to| self.in_reach(to)) else {
                 continue;
@@ -1544,6 +1599,7 @@ impl Air {
                 was_buffered: false,
                 was_acknowledged: false,
                 age_seconds: 0,
+                rx_end_ms: Some(now_ms as u32),
             });
         }
     }
@@ -1570,10 +1626,10 @@ impl Air {
         }
         let seed = station.node.seed;
         let session = station.session.clone();
-        if index == SPEAKER
-            && let Some(meet) = update.meet
+        if let Some(meet) = update.meet
+            && let Some(peer) = MEET_PEERS.iter().position(|peer| peer.index == index)
         {
-            self.follow_meet(meet, session);
+            self.follow_meet(peer, meet, session);
         }
         let mut originated = 0;
         for frame in update.outbound_frames {
@@ -1619,7 +1675,7 @@ impl Air {
             let sent = session
                 .send_response(
                     PublicKey(admitted.from),
-                    admitted.channel,
+                    admitted.group,
                     admitted.ack_mic,
                     response,
                 )
@@ -1673,7 +1729,7 @@ impl Air {
 
     async fn obey(&mut self, order: Order) -> Result<(), MobileStagingAirError> {
         match order {
-            Order::Say { body, on_channel } => self.say(body, on_channel, false).await,
+            Order::Say { body, on_group } => self.say(body, on_group, false).await,
             Order::SayLosingOne {
                 bodies: [first, lost, last],
             } => {
@@ -1705,12 +1761,21 @@ impl Air {
                 )
                 .await
             }
-            Order::OpenAddPeer { asking } => {
-                let session = self.speaker()?.session.clone();
-                self.pressed_same = false;
-                self.asks_when_listed = asking;
-                session.open_meet(MEET_MODEL).await.map_err(refused)?;
-                self.pump(SPEAKER);
+            Order::OpenAddPeer { peer, asking } => {
+                let MeetPeer { index, model } = MEET_PEERS[peer];
+                let session = self
+                    .stations
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or(MobileStagingAirError::PeerUnavailable)?
+                    .session
+                    .clone();
+                self.meet_parts[peer] = MeetPart {
+                    asks_when_listed: asking,
+                    ..MeetPart::default()
+                };
+                session.open_meet(model).await.map_err(refused)?;
+                self.pump(index);
                 Ok(())
             }
             #[cfg(test)]
@@ -1749,11 +1814,11 @@ impl Air {
     async fn say(
         &mut self,
         body: String,
-        on_channel: bool,
+        on_group: bool,
         lose: bool,
     ) -> Result<(), MobileStagingAirError> {
-        let address = match on_channel {
-            true => channel_address(),
+        let address = match on_group {
+            true => group_address(),
             false => self.phone()?,
         };
         self.speak(address, MobileChatSendRequest::Text { body }, lose)
@@ -1820,17 +1885,36 @@ impl Air {
         })
     }
 
-    /// Play the speaking peer's part in an exchange it opened.
-    fn follow_meet(&mut self, meet: MobileMeetStateRecord, session: Arc<MobileMeshSession>) {
+    /// Play the part of the staged peer at `peer` in [`MEET_PEERS`] in an
+    /// exchange it opened.
+    fn follow_meet(
+        &mut self,
+        peer: usize,
+        meet: MobileMeetStateRecord,
+        session: Arc<MobileMeshSession>,
+    ) {
+        let part = &mut self.meet_parts[peer];
+        if let MobileMeetExchange::Idle | MobileMeetExchange::Asking { .. } = meet.exchange
+            && let Some(&asker) = meet.askers.first()
+        {
+            // It agrees when asked: asking back accepts.
+            if part.accepted != Some(asker) {
+                part.accepted = Some(asker);
+                tokio::spawn(async move {
+                    let _ = session.ask_to_exchange(asker).await;
+                });
+            }
+            return;
+        }
         match meet.exchange {
             MobileMeetExchange::Idle => {
-                if !self.asks_when_listed {
+                if !part.asks_when_listed {
                     return;
                 }
                 let Some(device) = meet.devices.first().map(|device| device.id) else {
                     return;
                 };
-                self.asks_when_listed = false;
+                part.asks_when_listed = false;
                 // As long as a holder takes to pick a row, which is time
                 // enough for the phone to hear this peer's answering Hello
                 // and list it by model.
@@ -1839,13 +1923,8 @@ impl Air {
                     let _ = session.ask_to_exchange(device).await;
                 });
             }
-            MobileMeetExchange::Asked { .. } => {
-                tokio::spawn(async move {
-                    let _ = session.answer_exchange(true).await;
-                });
-            }
-            MobileMeetExchange::Comparing { sent: false, .. } if !self.pressed_same => {
-                self.pressed_same = true;
+            MobileMeetExchange::Comparing { sent: false, .. } if !part.pressed_same => {
+                part.pressed_same = true;
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let _ = session.confirm_code(true).await;
@@ -1868,8 +1947,7 @@ impl Air {
         self.managed = None;
         // What the old repeater's tap queued is for a responder that is gone.
         while self.management_queue.try_recv().is_ok() {}
-        self.asks_when_listed = false;
-        self.pressed_same = false;
+        self.meet_parts = Default::default();
         self.losing = false;
         self.generation = self.generation.wrapping_add(1);
         self.retire_generations();
@@ -1900,16 +1978,15 @@ fn phone_record(key: &[u8; 32]) -> MobilePeerRegistrationRecord {
     }
 }
 
-/// Both staged channels' keys, so every peer can read and speak on both;
+/// Both staged groups' keys, so every peer can read and speak on both;
 /// in tests, `EMERGENCY`'s too.
-fn channel_keys() -> Vec<Vec<u8>> {
-    let named =
-        umsh_node::Channel::named(CHANNEL_NAME).expect("the staged channel name derives a key");
+fn group_keys() -> Vec<Vec<u8>> {
+    let public = umsh_node::Group::public(GROUP_NAME).expect("the staged group name derives a key");
     #[allow(unused_mut)]
-    let mut keys = vec![PRIVATE_CHANNEL_KEY.to_vec(), named.key().0.to_vec()];
+    let mut keys = vec![PRIVATE_GROUP_KEY.to_vec(), public.key().0.to_vec()];
     #[cfg(test)]
     keys.push(
-        umsh_node::Channel::named("emergency")
+        umsh_node::Group::public("emergency")
             .expect("a well-known name derives a key")
             .key()
             .0
@@ -1918,12 +1995,10 @@ fn channel_keys() -> Vec<Vec<u8>> {
     keys
 }
 
-/// The named staged channel's conversation address.
-fn channel_address() -> String {
-    let named =
-        umsh_node::Channel::named(CHANNEL_NAME).expect("the staged channel name derives a key");
-    channel_conversation_address(named.key().0.to_vec())
-        .expect("a channel key names a conversation")
+/// The staged Public Group's conversation address.
+fn group_address() -> String {
+    let public = umsh_node::Group::public(GROUP_NAME).expect("the staged group name derives a key");
+    group_conversation_address(public.key().0.to_vec()).expect("a group key names a conversation")
 }
 
 #[cfg(test)]

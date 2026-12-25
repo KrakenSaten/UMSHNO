@@ -6,7 +6,7 @@ import UMSHMobileCore
 /// no reads or writes. The same examples can be previewed without an app runtime.
 struct ComponentGalleryView: View {
     enum Page: String, CaseIterable, Identifiable {
-        case peers = "Peers", radios = "Radios", headers = "Headers", fields = "Fields"
+        case peers = "Peers", radios = "Radios", headers = "Headers", fields = "Fields", radar = "Radar"
         var id: Self { self }
     }
 
@@ -43,10 +43,10 @@ struct ComponentGalleryExamples: View {
 
     static let hint = MeshNodeHint(bytes: Data([0xA1, 0xB2, 0x03]), text: "BtC5")
     static let purpleHint = MeshNodeHint(bytes: Data([0x8B, 0x60, 0xF5]), text: "AP5R")
-    static let channel = ChannelSummary(
+    static let group = GroupSummary(
         id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
         kind: .privateKey, canonicalName: nil, name: "Trail Crew", alias: nil,
-        channelIDHex: "0a3c", tint: Data([0x3A, 0x8F, 0xD2]), regionCode: nil,
+        groupHintHex: "0a3c", tint: Data([0x3A, 0x8F, 0xD2]), regionCode: nil,
         maxFloodHops: nil, joinedPhone: true,
         notificationsEnabled: false, joinedAt: nil
     )
@@ -57,6 +57,65 @@ struct ComponentGalleryExamples: View {
         case .radios: radioExamples
         case .headers: headerExamples
         case .fields: fieldExamples
+        case .radar: radarExamples
+        }
+    }
+
+    private static func meetDevice(_ id: UInt32, model: UInt16, color: UInt32, nearness: UInt8?) -> MobileMeetDeviceRecord {
+        MobileMeetDeviceRecord(id: id, model: model, colorRgb: color, nearness: nearness, asks: false)
+    }
+
+    private static let meetDevices = [
+        meetDevice(1, model: 0, color: 0x6FA8E8, nearness: 2),
+        meetDevice(2, model: 9, color: 0x7CCB8A, nearness: 1),
+        meetDevice(3, model: 11, color: 0xD98FD0, nearness: 3),
+    ]
+
+    private func meetRadar(_ roles: [MeetRadarRole]) -> some View {
+        MeetRadar(
+            ownColor: 0xE9A06A,
+            ownModel: AppCoreHost.platformModel,
+            active: true,
+            entries: zip(Self.meetDevices, roles).map { MeetRadarEntry(device: $0, role: $1) }
+        )
+    }
+
+    private var radarExamples: some View {
+        Group {
+            Section("Idle, nobody nearby") {
+                MeetRadar(ownColor: 0xE9A06A, ownModel: AppCoreHost.platformModel, active: true, entries: [])
+            }
+            Section("Idle, two nearby") {
+                meetRadar([.listed, .listed])
+            }
+            Section("Bounce: asking this phone") {
+                meetRadar([.listed, .asking])
+            }
+            Section("Two asking this phone") {
+                meetRadar([.asking, .asking, .listed])
+            }
+            Section("Asked, and waiting for another") {
+                meetRadar([.awaited, .asking, .asking])
+            }
+            Section("Glow: asking, Reduce Motion") {
+                meetRadar([.listed, .asking])
+                    .environment(\.meetRadarReducesMotion, true)
+            }
+            Section("Waiting for an answer") {
+                meetRadar([.awaited, .listed])
+            }
+            Section("Waiting, Reduce Motion") {
+                meetRadar([.awaited, .listed])
+                    .environment(\.meetRadarReducesMotion, true)
+            }
+            Section("No radio") {
+                MeetRadar(ownColor: nil, ownModel: AppCoreHost.platformModel, active: false, entries: [])
+            }
+            Section("Crowd list") {
+                MeetDeviceList(entries: zip(Self.meetDevices, [MeetRadarRole.asking, .awaited, .asking]).map {
+                    MeetRadarEntry(device: $0, role: $1)
+                })
+            }
         }
     }
 
@@ -95,9 +154,9 @@ struct ComponentGalleryExamples: View {
                     .padding(.vertical, 8)
                 }
             }
-            Section("Channels") {
-                ChannelRow(channel: Self.channel)
-                ChannelIdentityRow(channel: Self.channel) { Text("Private · 0a3c") }
+            Section("Groups") {
+                GroupRow(group: Self.group)
+                GroupIdentityRow(group: Self.group) { Text("Private · 0a3c") }
             }
         }
     }
@@ -121,9 +180,9 @@ struct ComponentGalleryExamples: View {
                     IdentityHeaderText(title: "North Ridge Search and Rescue", subtitle: "Companion radio identity")
                 }
                 IdentityHeader { diameter in
-                    ChannelAvatar(channel: Self.channel, size: diameter)
+                    GroupAvatar(group: Self.group, size: diameter)
                 } content: {
-                    IdentityHeaderText(title: Self.channel.title, subtitle: Self.channel.kindLabel)
+                    IdentityHeaderText(title: Self.group.title, subtitle: Self.group.kindLabel)
                 }
             }
             Section("Editable profile") {
@@ -180,7 +239,7 @@ struct ComponentGalleryExamples: View {
     }
 
     private func radio(_ name: String?, rssi: Int, migration: Bool = false) -> DiscoveredRadio {
-        DiscoveredRadio(id: Self.channel.id, name: name, rssiDBm: rssi, isRemembered: true, requiresMigration: migration)
+        DiscoveredRadio(id: Self.group.id, name: name, rssiDBm: rssi, isRemembered: true, requiresMigration: migration)
     }
 }
 

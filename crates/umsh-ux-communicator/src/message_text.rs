@@ -5,7 +5,7 @@
 
 use embedded_graphics::pixelcolor::Rgb565;
 use heapless::{String, Vec};
-use umsh_embedded_gui::FocusState;
+use umsh_embedded_gui::{FocusState, Font};
 
 use crate::board::Metrics;
 use crate::clock::{Local, MONTHS, WEEKDAYS, civil};
@@ -29,7 +29,7 @@ pub(crate) fn reading(actions: Option<MessageId>, focus: &FocusState) -> bool {
             .is_some_and(keys::is_message)
 }
 
-/// An action in the actions menu, which can name a channel.
+/// An action in the actions menu, which can name a group.
 pub(crate) type MenuText = String<40>;
 
 /// What opens over the conversation.
@@ -41,6 +41,8 @@ pub(crate) enum Over {
         mine: Option<Reaction>,
         member: bool,
         card: Option<CardItem>,
+        /// The device's limits cover what the card offers.
+        card_limited: bool,
         /// The message is mine, and what can still be done to it.
         outbound: bool,
         revisable: model::Revisable,
@@ -67,7 +69,7 @@ pub(crate) enum Over {
 /// A card's own item, first in its message's actions menu.
 #[derive(Clone)]
 pub(crate) enum CardItem {
-    /// Join the channel it invites to.
+    /// Join the group it invites to.
     Join(MenuText),
     /// Show the node it introduces.
     Show(MenuText),
@@ -105,7 +107,7 @@ pub(crate) fn over(state: &State, chat: ChatId) -> Option<Over> {
                 text
             };
             let card = match &m.card {
-                Some(model::Card::Channel(invite)) => {
+                Some(model::Card::Group(invite)) => {
                     Some(CardItem::Join(item("Join", &invite.name)))
                 }
                 Some(model::Card::Contact(contact)) => {
@@ -113,10 +115,16 @@ pub(crate) fn over(state: &State, chat: ChatId) -> Option<Over> {
                 }
                 None => None,
             };
+            let card_limited = match card {
+                Some(CardItem::Join(_)) => state.limited(model::LimitsLevel::Settings),
+                Some(CardItem::Show(_)) => state.limited(model::LimitsLevel::Supervised),
+                None => false,
+            };
             Over::Actions {
                 mine: m.my_reaction(),
                 member: m.sender.is_some(),
                 card,
+                card_limited,
                 outbound: m.direction == Direction::Outbound,
                 revisable,
                 repairable: m.direction == Direction::Inbound
@@ -149,7 +157,7 @@ pub(crate) const EMERGENCY_USE: &str = "EMERGENCY is only for reporting or respo
     genuine emergencies involving potential loss of life or significant imminent property \
     damage.";
 pub(crate) const EMERGENCY_PUBLIC: &str =
-    "This channel is not encrypted and your identity will be made public.";
+    "This group is not encrypted and your identity will be made public.";
 
 /// When the conversation picked up again after a lull: the local day and
 /// time of the message after it.
@@ -225,13 +233,13 @@ pub(crate) fn clock_text(stamp: &Stamp) -> String<8> {
 
 /// Whether a sent message says how its delivery went. One that is settled
 /// says so only as the newest sent, since every row would repeat it: a
-/// delivered one, or a channel's once sent, as nobody acknowledges those.
+/// delivered one, or a group's once sent, as nobody acknowledges those.
 /// One still under way, left unconfirmed, or carried only by a flood,
 /// which says the route may be failing, always says.
-pub(crate) fn delivery_shows(delivery: Delivery, newest: bool, channel: bool) -> bool {
+pub(crate) fn delivery_shows(delivery: Delivery, newest: bool, group: bool) -> bool {
     let settled = match delivery {
         Delivery::Delivered => true,
-        Delivery::Sent => channel,
+        Delivery::Sent => group,
         Delivery::Sending
         | Delivery::Flooded
         | Delivery::Confirming
@@ -405,9 +413,8 @@ pub(crate) fn chip_order(reactions: &[Reacted]) -> Vec<Reacted, REACTIONS> {
 
 /// How wide `text` is set in `face` at `size`, in pixels.
 pub(crate) fn advance(text: &str, face: &'static Typeface, size: u32) -> u32 {
-    let glyphs = face.face(size);
-    text.chars()
-        .map(|c| glyphs.glyph(c).map_or(0, |g| u32::from(g.advance)))
+    umsh_grapheme::clusters(text)
+        .map(|cluster| Font::advance(face, cluster, size))
         .sum()
 }
 
@@ -510,7 +517,7 @@ mod tests {
         ] {
             assert!(delivery_shows(delivery, false, false));
         }
-        // Nobody acknowledges a channel's message, so sent is as far as it
+        // Nobody acknowledges a group's message, so sent is as far as it
         // goes.
         assert!(delivery_shows(Delivery::Sent, true, true));
         assert!(!delivery_shows(Delivery::Sent, false, true));

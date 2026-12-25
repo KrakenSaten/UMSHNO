@@ -62,7 +62,7 @@ fn identity_is_renamed_by_leaving_it_mid_edit() {
     assert_eq!(focus(app.state()), Some(keys::IDENTITY));
 }
 
-/// Taps the back arrow at the head of a saved peer's or a channel's page,
+/// Taps the back arrow at the head of a saved peer's or a group's page,
 /// scrolled to its top.
 fn tap_detail_arrow(app: &mut impl Interface) {
     use input::TouchPhase::{Ended, Started};
@@ -93,13 +93,13 @@ fn a_peer_is_aliased_by_leaving_their_page_mid_edit() {
     assert_eq!(focus(app.state()), Some(keys::peer(peer)));
 }
 
-/// The back arrow, tapped while a channel's name is being edited, leaves
-/// its page with the channel renamed as typed.
+/// The back arrow, tapped while a group's name is being edited, leaves
+/// its page with the group renamed as typed.
 #[test]
-fn a_channel_is_renamed_by_leaving_its_page_mid_edit() {
+fn a_group_is_renamed_by_leaving_its_page_mid_edit() {
     let mut app = app!();
     show_trail_crew(&mut app);
-    turn_to(&mut app, keys::CHANNEL_NAME);
+    turn_to(&mut app, keys::GROUP_NAME);
     run(&mut app, &[Input::Press]);
     run(&mut app, &[Input::Backspace; 10]);
     run(&mut app, &typed("Crew"));
@@ -108,7 +108,7 @@ fn a_channel_is_renamed_by_leaving_its_page_mid_edit() {
     assert!(matches!(
         app.state().screen(),
         Screen::Device {
-            page: DevicePage::Channels,
+            page: DevicePage::Groups,
             ..
         }
     ));
@@ -193,8 +193,8 @@ fn landing<I: Interface>(
         input::expire(&mut app, now);
         app.finalize_view();
     }
-    apply_touch(&mut app, Started, (160, 100), now + 20);
-    apply_touch(&mut app, Ended, (160, 100), now + 40);
+    apply_touch(&mut app, Started, (160, 180), now + 20);
+    apply_touch(&mut app, Ended, (160, 180), now + 40);
     focus(app.state())
 }
 
@@ -260,6 +260,25 @@ fn tapping_transmit_power_opens_it_being_edited() {
     apply_touch(&mut app, Ended, row, tick(50));
     assert_eq!(focus(app.state()), Some(keys::POWER_FIELD));
     assert!(app.state().keyboard.active());
+}
+
+#[test]
+fn a_let_go_cancels_a_touch_whose_end_was_lost() {
+    use input::TouchPhase::{Ended, Started};
+    let mut app = app!();
+    open_lora(&mut app);
+    turn_to(&mut app, keys::TRANSMIT_POWER);
+    let row = middle_of(&mut app, keys::TRANSMIT_POWER);
+    apply_touch(&mut app, Started, row, tick(100));
+    input::apply(&mut app, Input::LetGo, tick(10));
+    assert_eq!(app.state().touch, None);
+    // Held past its hold time, it presses nothing; its end, coming late,
+    // taps nothing.
+    let now = tick(2000);
+    expire(&mut app, now);
+    apply_touch(&mut app, Ended, row, tick(10));
+    assert_eq!(focus(app.state()), Some(keys::TRANSMIT_POWER));
+    assert!(!app.state().keyboard.active());
 }
 
 #[test]
@@ -917,4 +936,180 @@ fn pinching_zooms_the_map_about_the_fingers() {
             "{steps} at ({dx}, {dy})"
         );
     }
+}
+
+/// Each device on the radar takes a touch of a finger's size.
+#[test]
+fn touching_a_disc_asks_it() {
+    use input::TouchPhase::{Ended, Started};
+    let mut app = app!();
+    open_nearby(&mut app);
+    for id in [1, 2] {
+        app.focus(keys::nearby(id));
+        let area = app.focus_bounds().expect("on screen");
+        assert!(
+            area.size.width >= 44 && area.size.height >= 44,
+            "{id}: {area:?}"
+        );
+    }
+    let at = middle_of(&mut app, keys::nearby(2));
+    apply_touch(&mut app, Started, at, tick(1000));
+    apply_touch(&mut app, Ended, at, tick(100));
+    input::events(&mut app, tick(0));
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 2));
+}
+
+#[test]
+fn a_touch_dismisses_the_notice_and_is_not_passed_on() {
+    use input::TouchPhase::{Ended, Started};
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let at = middle_of(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Busy);
+    assert!(app.state().meet_view.notice.is_some());
+    apply_touch(&mut app, Started, at, tick(1000));
+    apply_touch(&mut app, Ended, at, tick(100));
+    input::events(&mut app, tick(0));
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+}
+
+/// A finger resting on one device when another asks neither taps nor
+/// holds it: focus jumped from under it.
+#[test]
+fn a_finger_resting_on_a_disc_when_another_asks_does_nothing() {
+    use input::TouchPhase::{Ended, Started};
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let at = middle_of(&mut app, keys::nearby(2));
+    apply_touch(&mut app, Started, at, tick(1000));
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    assert!(app.state().meet.devices.iter().any(|d| d.id == 1 && d.asks));
+    // Past the engine's own hold, then lifted.
+    for _ in 0..10 {
+        expire(&mut app, tick(100));
+    }
+    apply_touch(&mut app, Ended, at, tick(100));
+    input::events(&mut app, tick(0));
+    assert!(app.state().meet.devices.iter().any(|d| d.id == 1 && d.asks));
+}
+
+/// The header's back arrow is Backspace: it declines an ask and stays,
+/// and a second tap right after stays too; it lets go of a notice before
+/// it leaves; the code's goes back to the radar.
+#[test]
+fn the_back_arrow_on_add_peer_acts_as_backspace() {
+    use input::TouchPhase::{Ended, Started};
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let m = &BOARD.metrics;
+    let arrow = (10, (m.strip + m.header / 2) as i16);
+    let tap = |app: &mut App, ms| {
+        apply_touch(app, Started, arrow, tick(ms));
+        apply_touch(app, Ended, arrow, tick(50));
+        input::events(app, tick(0));
+    };
+    // Within the guard after focus jumped to the device that asks.
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    tap(&mut app, 50);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(!app.state().meet.devices.iter().any(|d| d.asks));
+    tap(&mut app, 100);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    // Our ask ends: the first tap lets go of the notice, and stays.
+    app.focus(keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Busy);
+    assert!(app.state().meet_view.notice.is_some());
+    tap(&mut app, 1000);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    // From the code, back to the radar.
+    app.focus(keys::nearby(1));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
+    tap(&mut app, 1000);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    // With nothing under way, it leaves.
+    let screens = app.state().screens.len();
+    tap(&mut app, 1000);
+    assert_eq!(app.state().screens.len(), screens - 1);
+}
+
+/// A touch on the header's title, or the status strip, lets go of a
+/// notice as any touch does: only the arrow acts as Backspace.
+#[test]
+fn a_header_touch_off_the_arrow_lets_go_of_a_notice() {
+    use input::TouchPhase::{Ended, Started};
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let m = &BOARD.metrics;
+    let screens = app.state().screens.len();
+    for (device, at) in [
+        (1, ((m.width / 2) as i16, (m.strip + m.header / 2) as i16)),
+        (2, ((m.width / 2) as i16, (m.strip / 2) as i16)),
+    ] {
+        app.focus(keys::nearby(device));
+        run(&mut app, &[Input::Press]);
+        other_holder(&mut app, store, fixture::MeetStep::TimesOut);
+        assert!(app.state().meet_view.notice.is_some());
+        apply_touch(&mut app, Started, at, tick(1000));
+        apply_touch(&mut app, Ended, at, tick(50));
+        input::events(&mut app, tick(0));
+        assert_eq!(app.state().meet_view.notice, None);
+        assert_eq!(app.state().screens.len(), screens);
+    }
+}
+
+#[test]
+fn trackball_arrows_move_between_discs_and_reach_the_other_ways() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    // 2 upper right, 3 east, 1 lower left.
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    let rolled = |app: &mut App, arrow| {
+        click(app, Input::Move(arrow), tick(100));
+        focus(app.state())
+    };
+    assert_eq!(rolled(&mut app, Arrow::Right), Some(keys::nearby(3)));
+    assert!(app.state().meet_view.turned);
+    assert_eq!(rolled(&mut app, Arrow::Up), Some(keys::nearby(2)));
+    assert_eq!(rolled(&mut app, Arrow::Down), Some(keys::nearby(3)));
+    // Past the rightmost device, the other ways; and back to the nearest.
+    let way = rolled(&mut app, Arrow::Right);
+    assert!(
+        way == Some(keys::SHOW_MY_CODE) || way == Some(keys::ENTER_ADDRESS),
+        "{way:?}"
+    );
+    assert_eq!(rolled(&mut app, Arrow::Left), Some(keys::nearby(3)));
+}
+
+#[test]
+fn holding_a_finger_on_a_heard_node_opens_its_menu() {
+    use input::TouchPhase::{Ended, Started};
+    let mut app = app!();
+    open_peers(&mut app);
+    let riverbend = heard_called(app.state(), "Riverbend Camp");
+    turn_to(&mut app, keys::peer(riverbend));
+    let at = middle_of(&mut app, keys::peer(riverbend));
+    apply_touch(&mut app, Started, at, tick(1000));
+    let due = app
+        .state()
+        .next_deadline()
+        .expect("a touch held has a deadline");
+    expire(&mut app, tick(due - tick(0)));
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Heard(riverbend)));
+    apply_touch(&mut app, Ended, at, tick(100));
+    assert!(matches!(app.state().screen(), Screen::Chats { .. }));
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Heard(riverbend)));
 }

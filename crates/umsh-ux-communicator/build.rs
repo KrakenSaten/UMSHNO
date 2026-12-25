@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use swash::scale::{Render, ScaleContext, Source};
+use swash::scale::{Render, ScaleContext, Scaler, Source};
 use swash::zeno::Format;
 use swash::{FontRef, Setting};
 
@@ -46,11 +46,13 @@ const SPECS: &[Spec] = &[
         tdeck: TDECK_UI,
         only: None,
     },
+    // Beside the text sizes, the Pager's 13 for a ping's SNR under its
+    // reading.
     Spec {
         name: "MEDIUM",
         file: SANS,
         weight: 500.0,
-        pager: PAGER_UI,
+        pager: &[13, 16, 17, 20],
         tdeck: TDECK_UI,
         only: None,
     },
@@ -730,8 +732,30 @@ const ICONS: &[(&str, u32, f32, &[Layer])] = &[
             ),
         ],
     ),
+    // The strip's while the device's limits are unlocked: the shackle
+    // lifted clear of the body on its right, and a keyhole.
+    (
+        "PADLOCK_STRIP",
+        18,
+        1.0,
+        &[
+            stroke("M-3 0 V-4.2 A3 3 0 0 1 3 -4.2 V-2.6", 1.7),
+            fill(
+                "M-3.6 -0.6 H3.6 Q5.4 -0.6 5.4 1.2 V5.6 Q5.4 7.4 3.6 7.4 H-3.6 Q-5.4 7.4 -5.4 5.6 V1.2 Q-5.4 -0.6 -3.6 -0.6 Z",
+            ),
+            cut("M-1.2 2.6 A1.2 1.2 0 1 0 1.2 2.6 A1.2 1.2 0 1 0 -1.2 2.6 Z"),
+            cut("M-0.55 2.6 H0.55 V5 H-0.55 Z"),
+        ],
+    ),
     // Under the unlock bar: which way to turn.
     ("DOWN", 12, 1.0, &[stroke("M-4 -2 L0 2 L4 -2", 1.6)]),
+    // Beside Part missing, where the part can be asked for.
+    (
+        "ARROW_DOWN",
+        12,
+        1.0,
+        &[stroke("M0 -4.5 V4 M-3.6 0.5 L0 4.2 L3.6 0.5", 1.6)],
+    ),
     // Over and under a part of the date and time being changed.
     ("UP", 12, 1.0, &[stroke("M-4 2 L0 -2 L4 2", 1.6)]),
     // A hop of a route being edited, which can be moved.
@@ -754,6 +778,17 @@ const ICONS: &[(&str, u32, f32, &[Layer])] = &[
             stroke("M-6 0 H6 M0 -6 V6", 2.2),
         ],
     ),
+    // The Peers list's Discover nearby: a dot sending waves to the right.
+    (
+        "DISCOVER",
+        32,
+        1.0,
+        &[
+            fill("M-7.2 0 A3.2 3.2 0 1 0 -0.8 0 A3.2 3.2 0 1 0 -7.2 0 Z"),
+            stroke("M-0.4 -4.8 A6 6 0 0 1 -0.4 4.8", 2.2),
+            stroke("M2.6 -8.8 A11 11 0 0 1 2.6 8.8", 2.2),
+        ],
+    ),
     // The route editor's Add hop, on the rail where a hop's avatar sits.
     (
         "ADD_HOP",
@@ -774,22 +809,91 @@ const ICONS: &[(&str, u32, f32, &[Layer])] = &[
             fill("M-1.2 4.6 A1.2 1.2 0 1 0 1.2 4.6 A1.2 1.2 0 1 0 -1.2 4.6 Z"),
         ],
     ),
-    // The same, over an exchange whose codes differ.
+    // A ping answered only on its retry: a clockwise arrow coming around
+    // again, drawn over a disc as the check is. The head is solid and
+    // tangent to the arc, filling the gap it leaves at the top right.
     (
-        "WARNING_LARGE",
-        36,
-        1.8,
+        "RETRY",
+        16,
+        1.0,
         &[
-            stroke("M0 -8 L9 7 H-9 Z", 1.8),
-            stroke("M0 -2.5 V2", 2.0),
-            fill("M-1.2 4.6 A1.2 1.2 0 1 0 1.2 4.6 A1.2 1.2 0 1 0 -1.2 4.6 Z"),
+            stroke("M4.98 0.26 A5.0 5.0 0 1 1 -0.87 -4.22", 2.0),
+            fill("M-1.42 -7.38 L3.66 -5.02 L-0.31 -1.07 Z"),
         ],
     ),
+    // A way out a ping's answer did not report: a question mark in a ring.
+    (
+        "UNREPORTED",
+        18,
+        1.0,
+        &[
+            stroke("M-7.8 0 A7.8 7.8 0 1 0 7.8 0 A7.8 7.8 0 1 0 -7.8 0 Z", 1.6),
+            stroke("M-2.6 -2.2 A2.7 2.7 0 1 1 1.4 0.2 Q0 1 0 2.4", 1.8),
+            fill("M-1.1 4.8 A1.1 1.1 0 1 0 1.1 4.8 A1.1 1.1 0 1 0 -1.1 4.8 Z"),
+        ],
+    ),
+    // A hop of a ping, pointing the way it was sent: down the way out, up
+    // the way back. The Pager's, the T-Deck's, and the one set in text.
+    ("HOP_DOWN_24", 24, 1.0, &[fill(HOP_DOWN)]),
+    ("HOP_UP_24", 24, 1.0, &[fill(HOP_UP)]),
+    ("HOP_DOWN_20", 20, 0.833, &[fill(HOP_DOWN)]),
+    ("HOP_UP_20", 20, 0.833, &[fill(HOP_UP)]),
+    ("HOP_DOWN_10", 12, 0.42, &[fill(HOP_DOWN)]),
+    ("HOP_UP_10", 12, 0.42, &[fill(HOP_UP)]),
     // A device on Add peer before anything is exchanged: the outline of
     // its kind of hardware, drawn over its session color. At the size of
-    // a row's avatar and of a header's.
+    // the radar's disc and of a header's.
     ("HANDHELD_34", 34, 1.0, HANDHELD),
     ("HANDHELD_26", 26, 0.765, HANDHELD),
+    ("PHONE_34", 34, 1.0, PHONE),
+    ("PHONE_26", 26, 0.765, PHONE),
+    // Add peer's other ways: My code's QR code, and Enter address's
+    // keyboard.
+    (
+        "QR_16",
+        16,
+        1.0,
+        &[
+            stroke(
+                "M-7.3 -7.3 H-1.3 V-1.3 H-7.3 Z M1.3 -7.3 H7.3 V-1.3 H1.3 Z \
+                 M-7.3 1.3 H-1.3 V7.3 H-7.3 Z",
+                1.4,
+            ),
+            fill(
+                "M1.9 1.9 H4.1 V4.1 H1.9 Z M5.1 1.9 H7.3 V4.1 H5.1 Z \
+                 M1.9 5.1 H4.1 V7.3 H1.9 Z M5.1 5.1 H7.3 V7.3 H5.1 Z",
+            ),
+        ],
+    ),
+    (
+        "KEYS_16",
+        16,
+        1.0,
+        &[
+            stroke(
+                "M-5.3 -5 H5.3 A2 2 0 0 1 7.3 -3 V3 A2 2 0 0 1 5.3 5 H-5.3 \
+                 A2 2 0 0 1 -7.3 3 V-3 A2 2 0 0 1 -5.3 -5 Z",
+                1.4,
+            ),
+            fill(
+                "M-5.7 -2.8 H-3.9 V-1.2 H-5.7 Z M-2.5 -2.8 H-0.7 V-1.2 H-2.5 Z \
+                 M0.7 -2.8 H2.5 V-1.2 H0.7 Z M3.9 -2.8 H5.7 V-1.2 H3.9 Z \
+                 M-5.7 -0.2 H-3.9 V1.4 H-5.7 Z M-2.5 -0.2 H-0.7 V1.4 H-2.5 Z \
+                 M0.7 -0.2 H2.5 V1.4 H0.7 Z M3.9 -0.2 H5.7 V1.4 H3.9 Z \
+                 M-3.5 2.4 H3.5 V3.6 H-3.5 Z",
+            ),
+        ],
+    ),
+    // Between the two devices comparing codes: contacts cross both ways.
+    (
+        "SWAP_16",
+        16,
+        1.0,
+        &[stroke(
+            "M-7.5 -3 H7.5 M4.5 -6 L7.5 -3 L4.5 0 M7.5 3 H-7.5 M-4.5 0 L-7.5 3 L-4.5 6",
+            1.6,
+        )],
+    ),
     // How near a device on Add peer seems: the dot, and the arcs lit from
     // the inside out.
     (
@@ -820,6 +924,10 @@ const ICONS: &[(&str, u32, f32, &[Layer])] = &[
     ),
 ];
 
+/// A hop's triangle, 24 across.
+const HOP_DOWN: &str = "M-12 -10.5 H12 L0 10.5 Z";
+const HOP_UP: &str = "M-12 10.5 H12 L0 -10.5 Z";
+
 /// A handheld with a screen over a row of keys, landscape.
 const HANDHELD: &[Layer] = &[
     stroke(
@@ -838,6 +946,13 @@ const HANDHELD: &[Layer] = &[
          M4.5 3.5 A0.9 0.9 0 1 0 6.3 3.5 A0.9 0.9 0 1 0 4.5 3.5 Z",
     ),
 ];
+
+/// A phone or tablet: a slab, upright.
+const PHONE: &[Layer] = &[stroke(
+    "M-3.1 -9 H3.1 A2.5 2.5 0 0 1 5.6 -6.5 V6.5 A2.5 2.5 0 0 1 3.1 9 H-3.1 \
+     A2.5 2.5 0 0 1 -5.6 6.5 V-6.5 A2.5 2.5 0 0 1 -3.1 -9 Z",
+    1.8,
+)];
 
 /// The strip's link glyphs, in parts. Wi-Fi's arcs span 45 degrees either
 /// side of upright, about the dot.
@@ -1205,6 +1320,49 @@ fn replacement(
     (side as u32, rise, coverage)
 }
 
+const INFINITY: char = '\u{221E}';
+
+/// The infinity sign at `size`, which the bundled fonts lack: a lemniscate
+/// stroked as heavily as the minus sign, and centered on it.
+fn infinity(scaler: &mut Scaler, font: FontRef, size: u16, ascent: i32) -> Glyph {
+    const STEPS: u16 = 96;
+    let minus = scaler
+        .scale_outline(font.charmap().map('\u{2212}'))
+        .expect("a minus sign")
+        .bounds();
+    let stroke = minus.max.y - minus.min.y;
+    // Half its width and height, to the middle of the stroke.
+    let (across, up) = (f32::from(size) * 0.42, f32::from(size) * 0.2);
+    let left = (f32::from(size) * 0.06).round() as i32;
+    let width = (2.0 * across + stroke).ceil() as i32;
+    let center = left as f32 + width as f32 / 2.0;
+    let middle = ascent as f32 - (minus.max.y + minus.min.y) / 2.0;
+    let mut path = String::new();
+    for i in 0..STEPS {
+        let (sin, cos) = (f32::from(i) / f32::from(STEPS) * std::f32::consts::TAU).sin_cos();
+        let scale = 1.0 + sin * sin;
+        // A lemniscate's lobes stand 1/(2√2) of its half width high.
+        let (x, y) = (across * cos / scale, up * 8f32.sqrt() * sin * cos / scale);
+        let step = if i == 0 { 'M' } else { 'L' };
+        write!(path, "{step}{:.3} {:.3}", center + x, middle + y).unwrap();
+    }
+    path.push('Z');
+    let (alpha, placement) = swash::zeno::Mask::new(path.as_str())
+        .style(swash::zeno::Stroke::new(stroke))
+        .render();
+    Glyph {
+        advance: width + 2 * left,
+        left: placement.left,
+        top: placement.top,
+        width: placement.width,
+        height: placement.height,
+        pixels: alpha
+            .iter()
+            .map(|&a| ((u16::from(a) * 15 + 127) / 255) as u8)
+            .collect(),
+    }
+}
+
 /// Writes one face's tables and returns its `Face` expression.
 /// One face, rasterized: its line metrics, and each glyph in character
 /// order, the replacement glyph last, which is also the fallback.
@@ -1324,6 +1482,17 @@ fn face(context: &mut ScaleContext, font: FontRef, spec: &Spec, size: u16) -> Ra
             },
         });
         characters.push(c);
+    }
+    if spec.only.is_none() && font.charmap().map(INFINITY) == 0 {
+        let mut scaler = context
+            .builder(font)
+            .size(f32::from(size))
+            .hint(false)
+            .variations(settings.iter().copied())
+            .build();
+        let at = characters.partition_point(|&c| c < INFINITY);
+        glyphs.insert(at, infinity(&mut scaler, font, size, ascent));
+        characters.insert(at, INFINITY);
     }
     let (side, rise, coverage) = replacement(context, font, spec, size, cap, ascent, descent);
     let left = (f32::from(size) * 0.06).round() as i32;

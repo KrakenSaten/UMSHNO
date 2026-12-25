@@ -42,17 +42,15 @@ both panes. It stays app-level and never looks like part of a pane. See
 [Reconciling the shared chapters](#reconciling-the-shared-chapters) for the
 guideline wording.
 
-### Rail width and the Conversations label
+### Rail width {#rail-width-and-the-conversations-label}
 
-The standard 80 dp `NavigationRail` cannot fit **Conversations** at 12 sp
-without clipping. Shortening the label to "Chats" would break the shared
-destination names.
+The standard 80 dp `NavigationRail` clips **Settings** at large text sizes.
 
 **Recommendation:** use Material 3's `WideNavigationRail` in its collapsed
-form, 96 dp wide, which fits the full name. Phones keep the standard 80 dp
+form, 96 dp wide. Phones keep the standard 80 dp
 `NavigationBar`, whose items are wide enough.
 
-### The unread badge on Conversations
+### The unread badge on Chats {#the-unread-badge-on-conversations}
 
 The guidelines and the iOS product structure specify a badge counting unread
 conversations, but the iOS app as built shows no tab badge.
@@ -98,7 +96,7 @@ destinations as usual.
 ### The QR scanner's place
 
 **Recommendation:** **Scan** (`qr_code_scanner`) is a top app bar action on the
-Conversations and Peers roots, beside Search. Both open the same app-level
+Chats and Peers roots, beside Search. Both open the same app-level
 scanner, which hands a recognized code back to the screen the scan started
 from, handled there as typed text (an unsaved node's in the import preview, as
 a bottom sheet; see product-structure, "QR scanner"). When iOS gets an in-app scanner it takes
@@ -107,7 +105,7 @@ the same place, in the same two toolbars.
 ### Settings on tablets opens a page
 
 **Recommendation:** Settings opens with Your identity in the detail pane, since
-an empty pane beside a settings list reads as a missing page. Conversations and
+an empty pane beside a settings list reads as a missing page. Chats and
 Peers show a quiet placeholder until something is opened.
 
 ## Visual language
@@ -149,7 +147,7 @@ Compose.
 ### Sent-bubble colors
 
 A sent message and the send button are blue, green, or violet by who can read
-the message: encrypted, an open channel, or forward secret. These are fixed
+the message: encrypted, an open group, or forward secret. These are fixed
 colors, not theme roles, and the same in light, dark, and dynamic color. iOS
 uses `systemBlue` (`accentColor`, since the app sets no accent), `systemGreen`,
 and `#7045CC`; the communicator uses `#2A62C9`, `#1E7B45`, and `#7045CC`. White
@@ -182,9 +180,9 @@ iOS draws them with `systemBlue` and `systemRed`, which change between light
 and dark appearance (`#007AFF`/`#0A84FF` and `#FF3B30`/`#FF453A`); the
 communicator, dark only, uses the dark pair. White text reaches only 3.4:1 to
 4.0:1 on these, below the 4.5:1 that derived badges are moved to clear.
-`channel-badges.md` names the colors but gives no values.
+`group-badges.md` names the colors but gives no values.
 
-**Recommendation:** give the two badges sRGB values in `channel-badges.md`,
+**Recommendation:** give the two badges sRGB values in `group-badges.md`,
 shared by every platform, that clear 4.5:1 against white: for example
 `#0062CC` (5.8:1) and `#D70015` (5.4:1). Until then Android draws iOS's pair
 for each appearance, so all three match.
@@ -202,13 +200,13 @@ different across apps. If it proves a problem in practice, add a rule to
 surface's outline-variant color whenever the fill's contrast against the
 surface falls below a threshold.
 
-### Emoji-only channel titles
+### Emoji-only group titles
 
-A channel named only an emoji needs a title. iOS shows the name as written.
+A group named only an emoji needs a title. iOS shows the name as written.
 Naming the emoji ("🔥" as **Fire**) needs CLDR's emoji annotations, which
 `android.icu` does not expose.
 
-**Recommendation:** a flag's title is its region code, as `channel-badges.md`
+**Recommendation:** a flag's title is its region code, as `group-badges.md`
 gives it (🇫🇷 is **FR**), which reads the same in every locale. Any other
 emoji-only name is its own title, as on iOS. Short names come later, on both
 platforms at once, if the annotations are bundled.
@@ -255,9 +253,9 @@ shows only the avatar and title, and tapping either opens the info page.
 evidence; it belongs on the peer page, worded as such, not as a standing claim
 in every thread.
 
-### How an unnamed channel sender is labeled
+### How an unnamed Group Chat sender is labeled
 
-iOS names a channel sender by saved name, then the name they gave, then the
+iOS names a Group Chat sender by saved name, then the name they gave, then the
 first 10 characters of their address, then "Member" and the node hint. The
 conversation list uses the first 6 characters of the address. Neither prefix
 is a form the shared presentation rules define, and the hint already is the
@@ -338,17 +336,17 @@ where it would appear.
 release. The notifications carry the shortcut and metadata Bubbles need, so
 they can be added later without redesign.
 
-### Channel routing on the conversation page
+### Group routing on the conversation page
 
-iOS edits a channel's region and hop limit on the channel page, under Local
+iOS edits a group's region and hop limit on the group page, under Local
 Details, beside its alias. The conversation page has neither.
 
-**Recommendation:** a Routing section on the channel conversation page, right
-after Notifications, because it governs what this phone sends there. This is
-the only place routing is edited: the channel page in batch 4 holds the
-channel's details, alias, sharing and leaving, and no routing. iOS adds the
-section to its conversation page as well. The section waits on
-[several regions on a channel](#several-regions-on-a-channel).
+**Recommendation:** a Routing section on the Group Chat page, right after
+Notifications, because it governs what this phone sends there. This is the
+only place routing is edited: the group page in batch 4 holds the group's
+details, alias, sharing and leaving, and no routing. iOS adds the section to
+its conversation page as well. The section waits on
+[several regions on a group](#several-regions-on-a-group).
 
 Regions are input chips plus an **Add region** chip that opens a dialog. The
 dialog takes the same text as iOS and the repeater settings: a short code, an
@@ -356,12 +354,12 @@ agreed name, or a raw `0x` code. The hop limit is an exposed dropdown with
 Default and 1 to 15. On public and EMERGENCY, where the protocol fixes it, the
 limit is a plain value.
 
-### Region suggestions for a channel
+### Region suggestions for a group
 
-Repeater settings can propose regions from a position. A channel could do the
+Repeater settings can propose regions from a position. A group could do the
 same from the phone's location.
 
-**Recommendation:** not in v1. A channel's regions describe how far its
+**Recommendation:** not in v1. A group's regions describe how far its
 messages should reach, which is the members' agreement, not where this phone
 happens to be.
 
@@ -374,7 +372,7 @@ ready. They come from `ios/product-structure.md`, which also describes a
 Learn How It Works page, a restore choice, and a host takeover sheet. The iOS
 app as built has two steps. Welcome names the identity, which already exists,
 and asks for a name. Connect a Radio pairs one radio or is skipped. Then the
-app opens on Conversations. The radio's preset belongs to the radio and is set
+app opens on Chats. The radio's preset belongs to the radio and is set
 in device setup and Radio Detail (batch 5).
 
 **Recommendation:** match the built app. A preset step would ask a new user a
@@ -523,7 +521,7 @@ Afterwards it closes back to the system page. Unlike erasing from inside the
 app, it makes no new identity: the next launch starts from Welcome, as it
 would after Clear storage.
 
-## Peers and channels
+## Peers and groups
 
 ### Sort and filter as chips
 
@@ -565,7 +563,7 @@ Android 12 and earlier it shows a snackbar: "Address copied" or "Link copied".
 
 ### Full-screen dialogs keep the radio control
 
-The manual path editor and channel creation are full-screen dialogs. Material
+The manual path editor and group creation are full-screen dialogs. Material
 puts the confirming action, such as Save, at the end of the top app bar, which
 is where the radio control always sits.
 
@@ -575,62 +573,66 @@ and the dialog hides only the navigation bar.
 
 ### Add peer and Discover are pages
 
-iOS presents Add Peer and Discover Peers as sheets. The exchange is pushed
-inside the Add Peer sheet.
+iOS presents Add Peer and Discover Peers as sheets. Comparing codes is
+pushed inside the Add Peer sheet.
 
 **Recommendation:** both are pages in the Peers stack.
-- Their rows open peer pages, and the exchange pushes onto Add peer, so Back
-  and predictive back work through them.
-- A completed exchange replaces Add peer and the exchange with the new peer's
-  page, so Back leads to the Peers list.
-- Being asked to exchange stays a sheet, over Add peer.
+- Their rows open peer pages, and comparing codes and Enter address push onto
+  Add peer, so Back and predictive back work through them.
+- A completed exchange replaces Add peer and the code page with the new
+  peer's page, so Back leads to the Peers list.
+- Asking and being asked stay on Add peer's radar, with no sheet, as
+  [Exchanging contacts in person](../import-discovery-sharing.md#exchanging-contacts-in-person)
+  specifies.
 
 ### More ways into the scanner
 
-Batch 1 placed **Scan** on the Conversations and Peers roots.
+Batch 1 placed **Scan** on the Chats and Peers roots.
 
-**Recommendation:** the Add peer and Join channel fields also get a scan
-button, opening the same scanner. What a code opens, and where, does not
-change. These are the two places where the person is already holding
-something to scan. The Global actions table in the product structure lists
-them.
+**Recommendation:** the Enter address and Join group fields also get a
+scan button, opening the same scanner. These are the two places where the
+person is already holding something to scan. Add peer's **Scan code** tile
+opens it too, and routes a code as the
+[shared spec](../import-discovery-sharing.md#other-ways) says; elsewhere,
+what a code opens does not change. The Global actions table in the product
+structure lists them.
 
-### The channel page and Conversation info
+### The group page and Conversation info
 
-iOS has one channel page, holding the routing and the membership. Batch 2
+iOS has one group page, holding the routing and the membership. Batch 2
 approved Conversation info with Routing and a header row that "leads to the
-channel itself".
+group itself".
 
 **Recommendation:** keep two pages.
 - **Conversation info** is about what this phone sends and keeps. It holds
   Notifications, Routing, and the message history.
-- **The channel page** is the channel itself: its details, alias, Share, and
-  Leave channel. It is reached from that header row and from Settings ›
-  Channels.
+- **The group page** is the group itself: its details, alias, Share, and
+  Leave group. It is reached from that header row and from Settings ›
+  Groups.
 
 There is no member list, so the header row's caption in Conversation info
-reads "Alias, sharing, and leaving the channel".
+reads "Alias, sharing, and leaving the group".
 
-### The radio's own channels are left out
+### The radio's own groups are left out
 
-iOS lists the channels the radio's own identity has joined and lets each
-channel page switch membership for the phone and the radio separately.
+iOS lists the groups the radio's own identity has joined and lets each
+group page switch membership for the phone and the radio separately.
 
-**Recommendation:** the channel screens cover only this phone's channels. They
+**Recommendation:** the group screens cover only this phone's groups. They
 show no radio-only list, no "Joined by" switches, and no phone or radio scope
-on rows. The radio's channels will be managed separately, later.
+on rows. The radio's groups will be managed separately, later.
 
 ### A name already in use is a suggestion
 
-**Recommendation:** joining a channel whose name matches a different channel
-shows a note, not a warning. It says the two are different channels and
+**Recommendation:** joining a group whose name matches a different group
+shows a note, not a warning. It says the two are different groups and
 suggests another name. Join works as it is, and the alias stays optional.
 
-### Creating a channel opens it
+### Creating a group opens it
 
-iOS closes the sheet after creating a channel and shows no invitation.
+iOS closes the sheet after creating a group and shows no invitation.
 
-**Recommendation:** Create opens the new channel's page, so Share is one tap
+**Recommendation:** Create opens the new group's page, so Share is one tap
 away. The invitation sheet puts its warning before the code, which is the
 disclosure the [sharing chapter](../import-discovery-sharing.md) asks for
 before an invitation is shared.
@@ -638,8 +640,8 @@ before an invitation is shared.
 ### iOS copy shortened
 
 **Recommendation:** these iOS lines are cut to what the reader needs:
-- the private-channel disclosure before Create;
-- the footer for channels only the radio holds;
+- the private-group disclosure before Create;
+- the footer for groups only the radio holds;
 - the public and private notes in the join preview;
 - Discover's footers.
 
@@ -744,14 +746,14 @@ for several devices in different stacks.
 The built iOS Settings tab has Identity, Radio, Devices, and Region database.
 
 **Recommendation:** the spec's order, under four headers: Identity (Your
-identity, Channels), Radios (Companion radio, Set up a device), Mesh (Routing,
+identity, Groups), Radios (Companion radio, Set up a device), Mesh (Routing,
 Region database), and This app (Notifications, Storage, Diagnostics, About
 UMSH). Region database is a row of information, as on iOS, with no page.
 
 ### Notifications in Settings
 
 **Recommendation:** one row per Android notification channel (Direct
-messages, Channels, EMERGENCY, Radio connection, and Problems), each opening
+messages, Groups, EMERGENCY, Radio connection, and Problems), each opening
 the system page for its channel, where sound and importance are set. The page
 also holds **Hide contents on the lock screen** (batch 2) and a link to all of
 UMSH's notification settings. With notifications off for the app, a card at
@@ -788,8 +790,9 @@ titled "More than 10 hops?" instead of "Warning".
 
 ## Large screens
 
-Batch 6a. The phone boards stay the specification for each screen's content;
-these questions are about where a screen sits on a wide window.
+Batch 6a, approved 2026-11-29 and built in Phase 5. The phone boards stay
+the specification for each screen's content; these questions are about where
+a screen sits on a wide window.
 
 ### Short dialogs in a surface, flows beside the rail
 
@@ -798,7 +801,7 @@ it, and a short form stretched across 1,280 dp reads poorly.
 
 **Recommendation:** from 840 dp wide and 480 dp tall, the short forms open in
 a dialog surface at most 640 dp wide, over a scrim on the content area only:
-Join channel, New channel, a device's Wi-Fi network, Regions for this place,
+Join group, New group, a device's Wi-Fi network, Regions for this place,
 and Choose a radio. Flows and long-running work (Device setup, DFU, and
 Manual path with the pages it pushes) draw beside the rail in a 600 dp column
 instead, since several pages and a long wait fit a page better than a box.
@@ -859,9 +862,100 @@ Tabletop posture and a map that avoids the hinge wait for real devices.
 like every other page beside a list. On the app stack, beside the rail, they
 draw without one.
 
+## Large text
+
+Batch 6b, approved 2026-11-30 and built in Phase 5. The audits at 200% font
+size on a 320 dp phone found row titles collapsing to a character or two
+beside their values, buttons running off sheets, and a banner taking 40% of
+the screen.
+
+### One reflow rule for every row
+
+Material's list rows keep their trailing content at its full width, so a
+long value or a large time squeezes the title instead.
+
+**Recommendation:** one rule for every list row, from the row's own width:
+it reflows when its width in dp divided by the font scale is under 250. That
+starts near 1.65× on a 412 dp phone (close to iOS's first accessibility
+size) and near 1.45× on a 360 dp phone, and it also covers Display size,
+split screen, and a narrow list pane, which a font-scale rule alone would
+miss. Reflowed, a title takes every line it needs, as iOS does at
+accessibility sizes; a value or a time moves under the text at the start; a
+switch moves under the text at the end; a conversation's preview keeps two
+lines. Below the threshold, a value takes at most half the row and wraps
+there, so it never squeezes the title.
+
+A rule keyed to the content (reflow whenever trailing content would leave
+the title less than half the row) would need no threshold, but it would
+change approved layouts at default size, such as Time's drift row.
+
+### The title on its own rows
+
+At 200% on a phone, a long title beside Search, Scan, and the radio control
+ends after a few letters.
+
+**Recommendation:** when rows reflow, a top bar whose title would be cut, or
+that has a subtitle, moves the title to its own rows under the bar's first
+row, which keeps Back, the actions, and the radio control. The title rows
+scroll away with the content. Threads keep one line at every size, since the
+thread needs the height and the full name is one tap away in Conversation
+info.
+
+### A short banner at large text
+
+At 200% the problem banner's title, detail, and action took about 40% of a
+320 dp phone, leaving a thread's empty state and the map almost no room.
+
+**Recommendation:** when rows reflow, the banner shows its title and its
+action only. The detail is on the page the action opens. At any size, the
+action moves under the text when keeping it beside would leave the text less
+than half the row, which is what the app already does.
+
+### Paired buttons stack, main action first
+
+**Recommendation:** two buttons that cannot sit side by side at the label's
+size stack full width, the main action on top: Same in contact exchange. They stay at the bottom of the sheet or page and the
+content above them scrolls. Dialog buttons stack the same way, at the end.
+Segmented buttons whose labels would wrap become one full-width option per
+line, in the same order.
+
+### Map furniture keeps its size
+
+At 200% the attribution covered a third of the map and overlapped the scale
+bar.
+
+**Recommendation:** the scale bar and the attribution keep their size at
+every font size, like the map's own place labels. TalkBack still reads them,
+and the attribution keeps every credit in full. Collapsing the attribution
+behind a button instead would need a new control and a check against the
+map data's attribution terms.
+
+### Names in right-to-left layouts
+
+In a right-to-left layout, a name written in a left-to-right script aligns
+left when its text fills the row, while names in a right-to-left script
+align right: Android aligns text by its content's direction.
+
+**Recommendation:** names and titles in rows, top bars, and pages align to
+the layout's start, whatever script they are in; each name's own characters
+keep their direction. Message bodies keep following their content, as they
+do now. Nothing is drawn for this: it is the layout every board already
+shows.
+
+### Sender names on received bubbles
+
+In light mode, a Group Chat sender's name in its hint color on a received bubble
+is 3.65:1 (#1E7B45 on #D2D7DE), and the quote's "You" in the sent blue is
+3.93:1, under the 4.5:1 that small text needs.
+
+**Decision:** hint colors are a shared canonical rule, so the fix is a
+shared-chapter change that moves a name's tone, keeping its hue, until it
+reaches 4.5:1 on its bubble, on both platforms. Until then it is a recorded
+exception (Android ADR 0011).
+
 ## Protocol and core changes
 
-Batch 4 and batch 6a add no protocol or core changes. Batch 5 adds no
+Batches 4, 6a, and 6b add no protocol or core changes. Batch 5 adds no
 protocol changes, and proposed one core change, since superseded:
 
 ### A diagnostics log
@@ -883,14 +977,14 @@ it with chosen kinds of detail left out. Neither app keeps one today.
    kinds of detail to include. Keys are never in the ring.
 3. **Both apps:** the Diagnostics page and its share preview.
 
-### Several regions on a channel
+### Several regions on a group
 
-A channel today holds at most one region, and in practice none reaches the
-air: a channel's region is stored, but the core's channel registration carries
-only the hop limit, so no channel send is tagged. Supporting any number of
+A group today holds at most one region, and in practice none reaches the
+air: a group's region is stored, but the core's group registration carries
+only the hop limit, so no group send is tagged. Supporting any number of
 regions, including none, is decided and deferred (2026-11-21). It gates the
-Routing section of the channel conversation page on both apps; until it
-lands, Android builds that page without the section.
+Routing section of the Group Chat page on both apps; until it lands, Android
+builds that page without the section.
 
 It is a protocol change and gets its own review when picked up:
 
@@ -912,11 +1006,11 @@ Then, in order:
 1. **The spec change** above.
 2. **MAC send options** (`umsh-mac` `SendOptions`): `region_code` becomes a
    list, written into one Region Code option, with the matchers to read it.
-3. **Mobile core:** a channel's registration carries its region list beside
-   its hop limit, and every send in the channel applies both.
-4. **Store:** a channel's regions become a list, a step on the store's
+3. **Mobile core:** a group's registration carries its region list beside
+   its hop limit, and every send in the group applies both.
+4. **Store:** a group's regions become a list, a step on the store's
    migration ladder. A stored single region becomes a one-item list.
-5. **Channel URIs** (`uri-formats.md`): one `r` parameter whose regions are
+5. **Group URIs** (`uri-formats.md`): one `r` parameter whose regions are
    separated by `:`. A `:` inside a region name needs an escape that survives
    percent-decoding (for example a doubled `::`, since a region name is never
    empty), settled when the work starts.
@@ -943,10 +1037,10 @@ yet.
    >
    > | Destination | Contains | Does not contain |
    > |---|---|---|
-   > | **Conversations** | Direct messages, multicast channels, chat rooms, drafts, unread state | Node administration and raw packet logs |
+   > | **Conversations** | Direct messages, Group Chats, chat rooms, drafts, unread state | Node administration and raw packet logs |
    > | **Peers** | Known nodes, contacts, repeaters, sensors, rooms, discovery | A second copy of active conversations |
    > | **Map** | Nodes with usable location, with their reported precision and age | Nodes without a location |
-   > | **Settings** | User identity and its channels, radios, regions and radio presets, notifications, storage, diagnostics | Frequently used send or discovery actions |
+   > | **Settings** | User identity and its groups, radios, regions and radio presets, notifications, storage, diagnostics | Frequently used send or discovery actions |
 
 2. **Done. Same section:** replace "Network is broader than Contacts." with
    "Peers is broader than Contacts.", and replace the paragraph beginning "Map is a
@@ -972,7 +1066,7 @@ yet.
    > every pane.
 
 6. **`ios/product-structure.md`, "App-wide shell":** replace the three-item
-   tab list with four: Conversations (`bubble.left.and.bubble.right`; badge is
+   tab list with four: Chats (`bubble.left.and.bubble.right`; badge is
    unread conversations, not raw packets), Peers
    (`point.3.connected.trianglepath.dotted`; no badge for routine discovery),
    Map (`map`; no badge), Settings (`gearshape`; a badge only for an actionable
@@ -982,28 +1076,21 @@ yet.
    Peers tab into its own "Map tab" section, and drop the List/Map choice in
    the Peers toolbar, which the app no longer has.
 8. **`ios/mockups.md`, "Review legend":** the note on the tab strip should say
-   the shipping tab bar is **Conversations · Peers · Map · Settings**, not
-   Conversations · Peers · Channels · Settings.
-9. **`peer-identity-and-sessions.md`, "Avatar shape":** "Anything drawn around
-   the avatar, such as a state ring or a map marker's border" becomes
+   the shipping tab bar is **Chats · Peers · Map · Settings**, not
+   Chats · Peers · Groups · Settings.
+9. **Done. `peer-identity-and-sessions.md`, "Avatar shape":** "Anything drawn
+   around the avatar, such as a state ring or a map marker's border" became
    "Anything drawn around the avatar, such as a map marker's border".
-10. **`peer-identity-and-sessions.md`, "PFS status on peer avatars":** retitle
-    it "PFS status" and replace the paragraph, table, and the paragraph after
-    it with:
-
-    > PFS belongs only to a direct relationship with a peer. It never changes
-    > the peer's avatar, which looks the same with or without a session. A
-    > message sent under a PFS session is drawn in the forward-secrecy bubble
-    > color, distinct from ordinary encrypted messages and from open channels,
-    > and its message details may record it. No header, badge, or page
-    > states whether a session is held; text names PFS only where a choice
-    > depends on it, such as resending a message first sent under one.
-
+10. **Done, superseded. `peer-identity-and-sessions.md`, "PFS status on peer
+    avatars":** replaced by "PFS on Peer Detail". Avatars, rows, and headers
+    carry no PFS cue, as proposed here, but Peer Detail now states it: an
+    **Automatic PFS** switch and a **PFS session** row that opens a page
+    with the live state and its one action.
 11. **`ios/product-structure.md`, "First launch and onboarding":** replace
     the four steps with what the app does. Welcome shows the identity
     already created, named by its hint, and asks for an optional name.
     Connect a Radio pairs a radio or is skipped with Set Up Later. Then the
-    app opens on Conversations, with `public` and `EMERGENCY` joined and
+    app opens on Chats, with `public` and `EMERGENCY` joined and
     muted. Replace the Learn How It Works action with a Learn more about UMSH
     link to umsh.dev. Remove the restore choice until
     identity export is implemented, the host takeover sheet, and step 4

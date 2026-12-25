@@ -6,9 +6,9 @@ struct RadioToolbarItem: View {
 
     var body: some View {
         // Each minute, so a past battery reading's age in the label stays
-        // true.
-        TimelineView(.everyMinute) { context in
-            button(now: context.date)
+        // true. A clock, not a timeline: this sits in a navigation bar.
+        LiveClock(.everyMinute) { now in
+            button(now: now)
         }
     }
 
@@ -23,7 +23,7 @@ struct RadioToolbarItem: View {
                 if let batteryPercentage = snapshot.batteryPercentage {
                     // A reading from an earlier connection is dimmed; its
                     // age is in the label.
-                    Image(systemName: batterySymbol(for: batteryPercentage))
+                    Image(systemName: Self.batterySymbol(for: batteryPercentage))
                         .foregroundStyle(snapshot.batteryCached ? .tertiary : .primary)
                 }
                 if let symbol = snapshot.chargeState?.externalPowerSymbol {
@@ -39,12 +39,13 @@ struct RadioToolbarItem: View {
         .accessibilityHint("Shows radio details")
     }
 
-    private func batterySymbol(for percentage: Int) -> String {
+    /// The battery symbol nearest the level, in quarters: 55% draws half full.
+    static func batterySymbol(for percentage: Int) -> String {
         switch percentage {
-        case 76...: "battery.100percent"
-        case 51...: "battery.75percent"
-        case 26...: "battery.50percent"
-        case 1...: "battery.25percent"
+        case 88...: "battery.100percent"
+        case 63...: "battery.75percent"
+        case 38...: "battery.50percent"
+        case 13...: "battery.25percent"
         default: "battery.0percent"
         }
     }
@@ -65,9 +66,11 @@ struct RadioProblemBanner: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(problemDescription)
                         .font(.subheadline.weight(.semibold))
-                    // Each minute, so a past battery reading's age stays true.
-                    TimelineView(.everyMinute) { context in
-                        Text(snapshot.accessibleSummary(now: context.date))
+                    // Each minute, so a past battery reading's age stays
+                    // true. A clock, not a timeline: this sits along the
+                    // navigation bar.
+                    LiveClock(.everyMinute) { now in
+                        Text(snapshot.accessibleSummary(now: now))
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)

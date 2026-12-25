@@ -356,6 +356,10 @@ const _: () = assert!(
 
 use journals::ProtoStore;
 
+/// The limits record as the journal held it at boot.
+#[cfg(feature = "communicator")]
+type LimitsRecord = heapless::Vec<u8, { umsh_ulcp_device::LIMITS_RECORD_MAX }>;
+
 #[cfg(not(feature = "rift-ui"))]
 esp_bootloader_esp_idf::esp_app_desc!();
 // RIFT's MeshCore engine recognizes its partner by this project name.
@@ -374,11 +378,13 @@ esp_bootloader_esp_idf::esp_app_desc!(
 
 // ─── Configuration ───────────────────────────────────────────────────────
 
-/// RWDT timeout. The PMIC board runs a longer leash: its heartbeat's
-/// feed cadence is the ceiling on light-sleep residency (the RWDT runs
-/// through light sleep and the feed is a timer wake), so the pair is
-/// 20 s feeds under a 30 s timeout there, against the status LED's 4 s
-/// heartbeat under the original 8 s.
+/// RWDT timeout. The RWDT counts only time awake: esp-hal sets
+/// `WDT_PAUSE_IN_SLP`, so it stops in light sleep. A board that never
+/// sleeps (on USB, or holding a wake lock) still has to be fed inside it,
+/// and each feed is a timer wake that ends a light sleep, so the PMIC
+/// board runs a longer leash to wake less: 20 s feeds under a 30 s
+/// timeout there, against the status LED's 4 s heartbeat under the
+/// original 8 s.
 #[cfg(not(feature = "pmic-axp2101"))]
 const WDT_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(8);
 #[cfg(feature = "pmic-axp2101")]
@@ -452,7 +458,7 @@ fn base_mac_bytes() -> [u8; 6] {
 
 const TX_PREAMBLE_SYMBOLS: u16 = 32;
 
-fn session_config() -> SessionConfig {
+fn session_config(boot: BootRecord) -> SessionConfig {
     let radio = radio_profile();
     // What the PHY starts on after a reset. RIFT's dual T-Deck starts on a
     // European profile rather than UMSH's North American default.
@@ -463,6 +469,10 @@ fn session_config() -> SessionConfig {
     SessionConfig {
         dev_version: DEV_VERSION,
         dev_model: Some(radio.model),
+        reset_detail: Some(boot.detail),
+        // Every image installs the capturing panic handler, so an empty
+        // message is a real "nothing recorded".
+        panic_message: Some(boot.panic),
         default_device_name: default_device_name(),
         mtu: MAX_PAYLOAD as u16,
         tx_preamble_symbols: TX_PREAMBLE_SYMBOLS,
@@ -579,13 +589,15 @@ fn session_config() -> SessionConfig {
         messaging: cfg!(feature = "communicator"),
         // A real MAC runs behind this session.
         mac_node: true,
-        meshcore_forwarder: cfg!(feature = "meshcore-forwarder"),
+        #[cfg(feature = "meshcore-forwarder")]
+        meshcore_forwarder: true,
+        #[cfg(not(feature = "meshcore-forwarder"))]
+        meshcore_forwarder: Default::default(),
         // The device node above is what the bearer forwards through.
-        lan_bearer: if cfg!(feature = "lan-bearer") {
-            umsh_ulcp_device::LanBearerRole::Forwarding
-        } else {
-            umsh_ulcp_device::LanBearerRole::None
-        },
+        #[cfg(feature = "lan-bearer")]
+        lan_bearer: umsh_ulcp_device::LanBearerRole::Forwarding,
+        #[cfg(not(feature = "lan-bearer"))]
+        lan_bearer: Default::default(),
         // These chips have the radio, but nothing here drives it yet:
         // the capability is a promise about the property surface, and
         // claiming it before there is a station to serve it would be a
@@ -598,9 +610,9 @@ fn session_config() -> SessionConfig {
             ..umsh_ulcp_device::net::IpConfig::V4_ONLY
         }),
         #[cfg(not(feature = "wifi"))]
-        wifi: None,
+        wifi: Default::default(),
         #[cfg(not(feature = "wifi"))]
-        ip: None,
+        ip: Default::default(),
         bridge_client: cfg!(feature = "bridge-client"),
         stats: Some(&STATS),
         #[cfg(feature = "ulcp-i2c")]
@@ -1053,8 +1065,44 @@ async fn rtc_writeback(rtc: &'static RtcMutex, epoch: u32) {
     RTC_BEHIND.store(refused, Ordering::Relaxed);
     if refused {
         debug_log(format_args!("rtc: writeback FAILED"));
+    } else {
+        RTC_LOST.store(false, Ordering::Relaxed);
     }
 }
+
+/// Asks [`rtc_writer_task`] to write the running clock to the RTC.
+#[cfg(feature = "external-rtc")]
+static RTC_WRITE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Writes the running clock to the RTC each time [`RTC_WRITE`] asks,
+/// for a clock a receiver stepped.
+///
+/// A task of its own, so that nothing drops a write halfway. The session
+/// learns of a step in [`BoardDeviceEnv::sensor_event`], which the
+/// driver's select drops whenever another arm wins: a write awaited there
+/// would be lost, and with it the only time a seek found, since the steps
+/// after it are too small to write. Held there across selects instead, a
+/// paused write would keep the RTC and its I2C bus locked while the
+/// driver ran arms that wait on them. The time written is the clock's
+/// when the write begins, not the step's, so a write that waited is not
+/// stale. A clock gone back to unknown in the meantime is not written:
+/// the RTC keeps its time, as on a host's clear.
+#[cfg(feature = "external-rtc")]
+#[embassy_executor::task]
+async fn rtc_writer_task(rtc: &'static RtcMutex) -> ! {
+    loop {
+        RTC_WRITE.wait().await;
+        if let Some(now) = umsh_hal::wall_clock::now() {
+            rtc_writeback(rtc, now).await;
+        }
+    }
+}
+
+/// The RTC holds no time: the boot read found none (its backup cell ran
+/// down while the board was off) or the chip did not answer, and nothing
+/// has been written to it since. The GNSS task seeks the time only then.
+#[cfg(feature = "external-rtc")]
+static RTC_LOST: AtomicBool = AtomicBool::new(true);
 
 /// The last writeback failed, so the running clock knows something the
 /// RTC does not, and the RTC must not correct it.
@@ -1578,6 +1626,12 @@ struct BoardDeviceEnv {
     /// factory reset to erase.
     flash: &'static flash_store::Flash,
     partition: core::ops::Range<u32>,
+    /// The limits journal, and the record it held at boot until the
+    /// driver takes it.
+    #[cfg(feature = "communicator")]
+    limits_store: ProtoStore,
+    #[cfg(feature = "communicator")]
+    boot_limits: Option<LimitsRecord>,
     /// The chats, whose store keeps the device lists (spec §Lists Held by
     /// the Device's Store), and their partition.
     #[cfg(feature = "communicator")]
@@ -1642,10 +1696,11 @@ impl BoardDeviceEnv {
                 // carry the step into the RTC so it survives power-off.
                 // Sub-notable re-syncs never reach this arm, which is
                 // what keeps the writeback off the every-second fix
-                // cadence.
+                // cadence. Handed off rather than awaited, so that this
+                // arm has nothing for the driver's select to cancel.
                 #[cfg(feature = "external-rtc")]
-                if let (Some(seconds), Some(rtc)) = (epoch, self.rtc) {
-                    rtc_writeback(rtc, seconds).await;
+                if epoch.is_some() && self.rtc.is_some() {
+                    RTC_WRITE.signal(());
                 }
                 driver::PublishEvent::Time(epoch)
             }
@@ -1786,6 +1841,23 @@ impl DeviceEnv for BoardDeviceEnv {
     #[cfg(feature = "communicator")]
     async fn persist_lists(&mut self, record: Option<&[u8]>) -> Result<(), ()> {
         heap::in_psram(|| self.chats.keep_device_lists(record)).map_err(|_| ())
+    }
+
+    #[cfg(feature = "communicator")]
+    async fn load_limits(&mut self, out: &mut [u8]) -> Option<usize> {
+        let record = self.boot_limits.take()?;
+        out.get_mut(..record.len())?.copy_from_slice(&record);
+        Some(record.len())
+    }
+
+    /// Kept in a journal of its own, as the identity is: only a factory
+    /// reset, which erases the whole partition, ever takes it away.
+    #[cfg(feature = "communicator")]
+    async fn persist_limits(&mut self, record: Option<&[u8]>) -> Result<(), ()> {
+        match record {
+            Some(record) => self.limits_store.persist(record).await,
+            None => self.limits_store.clear().await,
+        }
     }
 
     async fn clear_counters(&mut self) {
@@ -2203,44 +2275,33 @@ async fn gnss_task(
         slot: &slot,
     };
 
-    // The receiver's backup domain is the only clock that survived being
-    // switched off: read it back before the pump takes over. A clock
-    // operation, so gated on trust rather than `PROP_GNSS_ENABLED`, and
-    // after the device domain so that trust is the saved setting.
-    #[cfg(feature = "gnss-holds-the-clock")]
+    // With no clock that survived being switched off, the pump asks the
+    // receiver for the time at boot, and again on request while the clock
+    // is unset. On a T-Deck the receiver's backup domain is that clock; on
+    // a board with an RTC, the receiver stands in for one that lost the
+    // time. A clock operation, so gated on trust rather than
+    // `PROP_GNSS_ENABLED`, and after the device domain so that trust is
+    // the saved setting.
+    #[cfg(feature = "gnss-seeks-time")]
     {
         umsh_ulcp_runtime::gnss::wait_configured().await;
-        if !umsh_hal::wall_clock::is_set() && umsh_ulcp_runtime::gnss::policy().trust_time {
-            // Light sleep stops the UART, and the read is bounded.
-            let _awake = esp_hal::rtc_cntl::WakeLock::new();
+        umsh_gnss::pump::run_seeking_time(
+            GnssPort { slot: &slot },
             // A u-blox is asked for the time on the port it answers on.
-            let reading = umsh_gnss::pump::rtc_read_once(
-                GnssPort { slot: &slot },
-                GnssPort { slot: &slot },
-                &mut power,
-                Delay,
-            )
-            .await;
-            if let Some(answer) = reading.answer {
-                debug_log(format_args!(
-                    "gnss: NAV-TIMEUTC valid {:#04x}, tAcc {} ns",
-                    answer.valid, answer.accuracy_ns
-                ));
-            }
-            match reading.time.and_then(|at| at.to_unix()) {
-                Some(epoch) => {
-                    umsh_hal::wall_clock::apply(
-                        epoch,
-                        umsh_hal::wall_clock::TimeSource::GnssRtc,
-                        true,
-                    );
-                    debug_log(format_args!("gnss: clock restored from receiver RTC"));
-                }
-                None => debug_log(format_args!("gnss: receiver RTC had no time")),
-            }
-        }
+            GnssPort { slot: &slot },
+            power,
+            enable,
+            umsh_ulcp_runtime::gnss::FixSink,
+            Delay,
+            GnssAwake(core::cell::RefCell::new(None)),
+            GnssClock {
+                schedule: umsh_gnss::pump::SeekSchedule::new(),
+            },
+        )
+        .await
     }
 
+    #[cfg(not(feature = "gnss-seeks-time"))]
     umsh_gnss::pump::run(
         GnssPort { slot: &slot },
         power,
@@ -2250,6 +2311,81 @@ async fn gnss_task(
         GnssAwake(core::cell::RefCell::new(None)),
     )
     .await
+}
+
+/// Asks for the time to be sought again: the interface was unlocked,
+/// so whoever holds the device may have taken it under open sky.
+#[cfg(feature = "gnss-seeks-time")]
+static SEEK_TIME: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
+    embassy_sync::signal::Signal::new();
+
+/// Ask the GNSS task to seek the time, if the clock is unset and
+/// positioning, whose fixes would set it, is off. [`GnssClock`] decides
+/// whether the ask is worth a seek.
+#[cfg(feature = "gnss-seeks-time")]
+#[cfg_attr(not(feature = "communicator"), allow(dead_code))]
+fn seek_time() {
+    if !umsh_hal::wall_clock::is_set() && !umsh_ulcp_runtime::gnss::enabled() {
+        SEEK_TIME.signal(());
+    }
+}
+
+/// When the GNSS task seeks the time: while the clock is unset, the
+/// receiver's time is trusted, and any RTC has lost the time, at boot and
+/// on [`seek_time`], no sooner than the backoff after a seek that found
+/// nothing allows.
+#[cfg(feature = "gnss-seeks-time")]
+struct GnssClock {
+    schedule: umsh_gnss::pump::SeekSchedule,
+}
+
+#[cfg(feature = "gnss-seeks-time")]
+impl umsh_gnss::pump::Clock for GnssClock {
+    fn wanted(&mut self) -> bool {
+        // An RTC that holds the time restores the clock at boot, and one
+        // that holds it while the clock is unset was cleared by a host,
+        // which is not a time worth powering a receiver up to replace.
+        #[cfg(feature = "external-rtc")]
+        let lost = RTC_LOST.load(Ordering::Relaxed);
+        #[cfg(not(feature = "external-rtc"))]
+        let lost = true;
+        lost && !umsh_hal::wall_clock::is_set()
+            && umsh_ulcp_runtime::gnss::policy().trust_time
+            && self.schedule.allows(Instant::now().as_millis())
+    }
+
+    async fn requested(&mut self) {
+        SEEK_TIME.wait().await;
+    }
+
+    fn forget_requests(&mut self) {
+        SEEK_TIME.reset();
+    }
+
+    fn found(&mut self, reading: &umsh_gnss::pump::RtcReading) {
+        if let Some(answer) = reading.answer {
+            debug_log(format_args!(
+                "gnss: NAV-TIMEUTC valid {:#04x}, tAcc {} ns",
+                answer.valid, answer.accuracy_ns
+            ));
+        }
+        let epoch = reading.time.and_then(|at| at.to_unix());
+        match epoch {
+            // Announced like a fix's time, which carries it to a host
+            // and writes it back to any RTC.
+            Some(epoch) => {
+                let update = umsh_ulcp_runtime::gnss::offer_time(
+                    epoch,
+                    umsh_hal::wall_clock::TimeSource::GnssRtc,
+                    umsh_ulcp_runtime::gnss::policy().trust_time,
+                );
+                debug_log(format_args!("gnss: receiver time {:?}", update));
+            }
+            None => debug_log(format_args!("gnss: receiver had no time")),
+        }
+        self.schedule
+            .record(epoch.is_some(), Instant::now().as_millis());
+    }
 }
 
 /// The wake lock the pump holds when it has gone too long without a fix
@@ -2386,7 +2522,7 @@ impl embedded_io_async::Read for GnssPort<'_> {
 }
 
 /// The boot read's questions, asked between its reads.
-#[cfg(feature = "gnss-holds-the-clock")]
+#[cfg(feature = "gnss-seeks-time")]
 impl umsh_gnss::pump::Ask for GnssPort<'_> {
     async fn ask(&mut self, query: &[u8]) {
         gnss_send(self.slot, query).await;
@@ -2456,7 +2592,7 @@ impl GnssPower<'_> {
 ///
 /// The `RefMut` is held across the writes, sound for the reason
 /// [`GnssPort`] gives.
-#[cfg(any(feature = "gnss-uart-standby", feature = "gnss-holds-the-clock"))]
+#[cfg(any(feature = "gnss-uart-standby", feature = "gnss-seeks-time"))]
 #[allow(clippy::await_holding_refcell_ref)]
 async fn gnss_send(slot: &core::cell::RefCell<GnssUartSlot>, bytes: &[u8]) {
     // Light sleep stops the UART mid-frame.
@@ -3163,7 +3299,7 @@ fn internal_session(config: SessionConfig, boot_reason: Status) -> &'static mut 
     inline(never)
 )]
 async fn device_task(
-    boot_reason: Status,
+    boot: BootRecord,
     proto_store: SnapshotStore,
     boot_snapshot: Option<BootSnapshot>,
     identity_store: ProtoStore,
@@ -3172,6 +3308,8 @@ async fn device_task(
     node_counters: &'static NodeCountersMutex,
     flash: &'static flash_store::Flash,
     partition: core::ops::Range<u32>,
+    #[cfg(feature = "communicator")] limits_store: ProtoStore,
+    #[cfg(feature = "communicator")] boot_limits: Option<LimitsRecord>,
     #[cfg(feature = "communicator")] chats: &'static communicator::Node,
     #[cfg(feature = "communicator")] chat_partition: core::ops::Range<u32>,
     #[cfg(feature = "external-rtc")] rtc: Option<&'static RtcMutex>,
@@ -3181,7 +3319,8 @@ async fn device_task(
 ) {
     // The retained hardware reset cause answers the first
     // PROP_LAST_STATUS query; attach itself never modifies it.
-    let config = session_config();
+    let boot_reason = boot.status;
+    let config = session_config(boot);
     #[cfg(feature = "ulcp-i2c")]
     let config = SessionConfig {
         i2c_devices: i2c.devices(),
@@ -3207,12 +3346,12 @@ async fn device_task(
     let (session, snapshot_storage) =
         (external::session(config, boot_reason), external::snapshot());
     // The chat store keeps the device lists, out of the snapshot; with
-    // none kept, the channels are the ones a communicator starts out on.
+    // none kept, the groups are the ones a communicator starts out on.
     #[cfg(feature = "communicator")]
     {
         static STARTING_KEYS: StaticCell<[[u8; 32]; 2]> = StaticCell::new();
         let defaults =
-            STARTING_KEYS.init(umsh_communicator::ChannelCrypto::software().starting_keys());
+            STARTING_KEYS.init(umsh_communicator::GroupCrypto::software().starting_keys());
         let kept = heap::in_psram(|| chats.device_lists(&mut snapshot_storage[..]))
             .ok()
             .flatten();
@@ -3261,6 +3400,10 @@ async fn device_task(
             rtc,
             flash,
             partition,
+            #[cfg(feature = "communicator")]
+            limits_store,
+            #[cfg(feature = "communicator")]
+            boot_limits,
             #[cfg(feature = "communicator")]
             chats,
             #[cfg(feature = "communicator")]
@@ -3368,7 +3511,8 @@ async fn button_task(mut button: Input<'static>) {
 }
 
 /// Longest the deep-sleep heartbeat parks between RWDT feeds: half of
-/// [`WDT_TIMEOUT`], leaving the other half as the margin for a late wake.
+/// [`WDT_TIMEOUT`], leaving the other half as the margin for a heartbeat
+/// that runs late behind other work.
 #[cfg(feature = "power-off-deep-sleep")]
 const HEARTBEAT_FEED: Duration = Duration::from_secs(4);
 
@@ -3449,7 +3593,7 @@ async fn shutdown(
             InputConfig::default().with_pull(Pull::Up),
         );
         // Feed the watchdog across the release wait: a user may lean on
-        // the button for longer than the 8 s timeout, and rebooting the
+        // the button for longer than its timeout, and rebooting the
         // board they just asked to switch off is the one outcome worse
         // than a slow shutdown.
         while button.is_low() {
@@ -3481,9 +3625,9 @@ async fn shutdown(
 async fn heartbeat_task(mut rtc: Rtc<'static>, pmic: &'static SharedPmic) -> ! {
     loop {
         rtc.rwdt.feed();
-        // The feed cadence caps light-sleep residency (each feed is a
-        // timer wake), so it runs as slow as the watchdog allows; the
-        // shutdown signal still lands instantly through the timeout.
+        // Each feed is a timer wake that ends a light sleep, so it runs
+        // as slow as the watchdog allows an awake board; the shutdown
+        // signal still lands instantly through the timeout.
         if let Ok(cause) = with_timeout(
             Duration::from_secs(HEARTBEAT_FEED_SECS),
             SHUTDOWN_REQUEST.wait(),
@@ -3533,7 +3677,7 @@ async fn shutdown(cause: ShutdownCause, rtc: &mut Rtc<'static>, pmic: &'static S
             InputConfig::default().with_pull(Pull::Up),
         );
         // Feed the watchdog across the release wait: a user may lean on
-        // the button for longer than the 8 s timeout, and rebooting the
+        // the button for longer than its timeout, and rebooting the
         // board they just asked to switch off is the one outcome worse
         // than a slow shutdown.
         while button.is_low() {
@@ -3557,6 +3701,48 @@ async fn shutdown(cause: ShutdownCause, rtc: &mut Rtc<'static>, pmic: &'static S
 }
 
 // ─── Boot ────────────────────────────────────────────────────────────────
+
+/// How long the RTC watchdog's second stage waits after the first: room
+/// for the first stage's capture, nothing more.
+const WDT_CAPTURE_GRACE: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(2);
+
+/// The RTC watchdog's first stage: record where the CPU was, then mask
+/// this interrupt (it is level-triggered and stays raised) and let the
+/// second stage reset the system.
+fn watchdog_stage0(frame: &mut esp_hal::trapframe::TrapFrame) {
+    umsh_bsp_esp32::panic_capture::record_watchdog(frame);
+    esp_hal::interrupt::disable(
+        esp_hal::system::Cpu::current(),
+        esp_hal::peripherals::Interrupt::RTC_CORE,
+    );
+}
+
+/// Why this boot started, as the session reports it: the classified code
+/// for `PROP_LAST_STATUS` and `PROP_RESET_REASON`, the hardware's own
+/// account for the text after it, and the previous boot's panic message
+/// for `PROP_PANIC_MESSAGE` (empty when it recorded none).
+#[derive(Clone, Copy)]
+struct BootRecord {
+    status: Status,
+    detail: &'static str,
+    panic: &'static str,
+}
+
+/// The raw reset cause as text, `CoreMwdt0 (0x07)`: the classification
+/// in [`boot_reason`] folds several causes into one code, and the one a
+/// person diagnosing the device needs is often the one it folded away.
+fn reset_detail() -> &'static str {
+    static DETAIL: StaticCell<heapless::String<32>> = StaticCell::new();
+    let detail = DETAIL.init(heapless::String::new());
+    // The ROM's own number, read directly so that a code esp-hal has no
+    // name for still reaches the host.
+    let raw = esp_hal::rom::rtc_get_reset_reason(esp_hal::system::Cpu::current() as u32);
+    let _ = match esp_hal::system::reset_reason() {
+        Some(reason) => write!(detail, "{reason:?} ({raw:#04x})"),
+        None => write!(detail, "unrecognized ({raw:#04x})"),
+    };
+    detail.as_str()
+}
 
 /// Map the retained hardware reset cause (plus a captured panic
 /// message) onto the CRP `PROP_LAST_STATUS` reset statuses.
@@ -3605,6 +3791,22 @@ fn boot_reason(panicked: bool) -> Status {
         )
     {
         return Status::RESET_SOFTWARE;
+    }
+
+    // Both parts report a supply brownout as its own cause. The S3 can
+    // also report one as a plain power-on, which reads as one here.
+    if matches!(reason, Some(SocResetReason::SysBrownOut)) {
+        return Status::RESET_BROWNOUT;
+    }
+
+    // The S3's USB-Serial-JTAG peripheral lets the host reset the chip, as
+    // a flasher does after writing an image: an external reset.
+    #[cfg(feature = "chip-esp32s3")]
+    if matches!(
+        reason,
+        Some(SocResetReason::CoreUsbUart | SocResetReason::CoreUsbJtag)
+    ) {
+        return Status::RESET_EXTERNAL;
     }
 
     Status::RESET_POWER_ON
@@ -3752,6 +3954,26 @@ async fn main(spawner: Spawner) {
     let mut rtc = Rtc::new(peripherals.RTC_TIMER);
     rtc.rwdt.set_timeout(RwdtStage::Stage0, WDT_TIMEOUT);
     rtc.rwdt.enable();
+    // Two stages: the first interrupts, so the handler can record where
+    // the CPU was stuck; the second resets the system shortly after, and
+    // the reset cause stays the RTC watchdog's.
+    rtc.rwdt.set_stage_action(
+        RwdtStage::Stage1,
+        esp_hal::rtc_cntl::RwdtStageAction::ResetSystem,
+    );
+    rtc.rwdt.set_timeout(RwdtStage::Stage1, WDT_CAPTURE_GRACE);
+    rtc.set_interrupt_handler(esp_hal::interrupt::InterruptHandler::new(
+        // SAFETY: esp-hal calls every peripheral handler as
+        // `fn(&mut TrapFrame)` with the interrupted context; the
+        // argument-less type is only how it stores them.
+        unsafe {
+            core::mem::transmute::<fn(&mut esp_hal::trapframe::TrapFrame), extern "C" fn()>(
+                watchdog_stage0,
+            )
+        },
+        esp_hal::interrupt::Priority::max(),
+    ));
+    rtc.rwdt.listen();
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     // Automatic light sleep: when the scheduler runs out of ready
@@ -3774,9 +3996,22 @@ async fn main(spawner: Spawner) {
     );
 
     let mut panic_buf = [0u8; umsh_bsp_esp32::panic_capture::MSG_CAPACITY];
-    let panic_report =
-        umsh_bsp_esp32::panic_capture::take_panic_message(&mut panic_buf).map(|msg| {
-            println!("previous boot panicked: {msg}");
+    let captured = umsh_bsp_esp32::panic_capture::take(&mut panic_buf);
+    let panicked = captured
+        .as_ref()
+        .is_some_and(|record| record.kind == umsh_bsp_esp32::panic_capture::Kind::Panic);
+    // An RTC watchdog reset with no record means its first stage never
+    // ran: whatever held the CPU had interrupts masked.
+    let uncaptured_watchdog = captured.is_none()
+        && matches!(
+            esp_hal::system::reset_reason(),
+            Some(SocResetReason::SysRtcWdt)
+        );
+    let panic_report = captured
+        .map(|record| record.message)
+        .or(uncaptured_watchdog.then_some("watchdog: no capture (interrupts were masked)"))
+        .map(|msg| {
+            println!("previous boot ended: {msg}");
             // Copied out char-by-char: the capture buffer is borrowed from
             // the stack and the message may be longer than the report slot,
             // so truncation has to stay on a char boundary.
@@ -3788,7 +4023,17 @@ async fn main(spawner: Spawner) {
             }
             owned
         });
-    let boot_reason = boot_reason(panic_report.is_some());
+    let boot_reason = boot_reason(panicked);
+    let boot = {
+        static PANIC_MESSAGE: StaticCell<heapless::String<128>> = StaticCell::new();
+        BootRecord {
+            status: boot_reason,
+            detail: reset_detail(),
+            panic: PANIC_MESSAGE
+                .init(panic_report.clone().unwrap_or_default())
+                .as_str(),
+        }
+    };
 
     // ── PMU first: nothing else is powered until its rails are up ────────
     // Hardware doc §5.3: the radio, panel, and receiver sit behind
@@ -3811,8 +4056,12 @@ async fn main(spawner: Spawner) {
         let mut pmic = Axp2101::new(I2cDevice::new(pmu_bus));
         // The rail-settle cycle is for supplies that were genuinely
         // down; a warm restart's rails were under firmware control the
-        // whole time.
-        let cold_boot = boot_reason == Status::RESET_POWER_ON;
+        // whole time. A host's reset over USB (the external code here)
+        // keeps the cycle it has always had.
+        let cold_boot = matches!(
+            boot_reason,
+            Status::RESET_POWER_ON | Status::RESET_BROWNOUT | Status::RESET_EXTERNAL
+        );
         let unconfigured = board_power::bring_up(&mut pmic, &mut Delay, cold_boot)
             .await
             .unwrap_or_else(|e| panic!("pmu bring-up failed: {e:?}"));
@@ -3974,6 +4223,7 @@ async fn main(spawner: Spawner) {
                     umsh_hal::wall_clock::TimeSource::ExternalRtc,
                     false,
                 );
+                RTC_LOST.store(false, Ordering::Relaxed);
                 println!("rtc: clock restored");
                 Some(RTC_CELL.init(Mutex::new(rtc_chip)))
             }
@@ -3989,6 +4239,10 @@ async fn main(spawner: Spawner) {
             }
         }
     };
+    #[cfg(feature = "external-rtc")]
+    if let Some(rtc) = wall_clock_rtc {
+        spawner.spawn(rtc_writer_task(rtc).unwrap());
+    }
 
     #[cfg(feature = "pmic-axp2101")]
     {
@@ -4140,6 +4394,14 @@ async fn main(spawner: Spawner) {
             ProtoStore::mount(shared, journals::identity_page0(&partition)).await;
         let stored = driver::stored_device_identity(payload.as_deref());
         (store, stored, payload.map_or(0, |payload| payload.len()))
+    };
+    // The limits record is small, and copied out of the payload here for
+    // the same reason.
+    #[cfg(feature = "communicator")]
+    let (limits_store, boot_limits) = {
+        let (store, payload) = ProtoStore::mount(shared, journals::limits_page0(&partition)).await;
+        let kept = payload.and_then(|payload| LimitsRecord::from_slice(&payload).ok());
+        (store, kept)
     };
     let node_counters = init_node_counters();
     mount_node_counters(node_counters, shared, journals::counter_page0(&partition)).await;
@@ -4622,7 +4884,7 @@ async fn main(spawner: Spawner) {
     // ── The ULCP session ─────────────────────────────────────────────────
     spawner.spawn(
         device_task(
-            boot_reason,
+            boot,
             proto_store,
             boot_snapshot,
             identity_store,
@@ -4631,6 +4893,10 @@ async fn main(spawner: Spawner) {
             node_counters,
             flash,
             partition,
+            #[cfg(feature = "communicator")]
+            limits_store,
+            #[cfg(feature = "communicator")]
+            boot_limits,
             #[cfg(feature = "communicator")]
             chat_node,
             #[cfg(feature = "communicator")]

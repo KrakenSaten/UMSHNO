@@ -370,8 +370,8 @@ impl Storer {
             let Some(held) = self.held.as_mut() else {
                 return true;
             };
-            let channel_digests = session
-                .channel_digests
+            let group_digests = session
+                .group_digests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
@@ -382,7 +382,7 @@ impl Storer {
                 .clone();
             let context = ChatBatchContext {
                 owner_identity_id: &self.owner_identity_id,
-                channel_digests: &channel_digests,
+                group_digests: &group_digests,
                 silent_tests_in: silent_tests_in.as_deref(),
                 now_ms: unix_ms(),
             };
@@ -559,6 +559,7 @@ pub(super) fn effects(events: Vec<MobileChatWorkerEvent>) -> ChatBatchEffects {
             MobileChatWorkerEvent::Mutation(record) => effects.mutations.push(record),
             MobileChatWorkerEvent::Resent(record) => effects.resends.push(record),
             MobileChatWorkerEvent::Aliased(record) => effects.aliases.push(record),
+            MobileChatWorkerEvent::PartsRequest(record) => effects.parts_requests.push(record),
             MobileChatWorkerEvent::Delivery(record) => effects.deliveries.push(record),
             MobileChatWorkerEvent::Repeats(record) => effects.repeats.push(record),
             MobileChatWorkerEvent::ArchiveLookup(record) => effects.archive_lookups.push(record),
@@ -692,6 +693,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         }
     }
 

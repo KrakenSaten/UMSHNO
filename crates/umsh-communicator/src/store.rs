@@ -1,13 +1,13 @@
 //! The interface every back end implements.
 
-use umsh_core::{ChannelTag, NodeHint, PublicKey, RepeaterHint};
+use umsh_core::{NodeHint, PublicKey, RepeaterHint, ShortGroupId};
 use umsh_text::ConversationKey;
 use umsh_text::engine::{ArchiveKey, StreamCheckpoint};
 
 use crate::batch::{Batch, Committed};
 use crate::ids::{ChatId, MessageId, PeerId};
 use crate::record::{
-    ChannelChange, ChannelRecord, ChatChange, ChatRecord, MessageMeta, MessageRecord, PeerChange,
+    ChatChange, ChatRecord, GroupChange, GroupRecord, MessageMeta, MessageRecord, PeerChange,
     PeerFilter, PeerRecord, ReactorRecord, StoreError, Usage, WireAlias,
 };
 
@@ -55,10 +55,34 @@ pub trait ChatStore {
     /// Chats, most recently active first.
     fn chats(&self) -> impl Iterator<Item = Result<ChatRecord, StoreError>> + '_;
     fn chat(&self, chat: ChatId) -> Option<ChatRecord>;
+    /// How many chats the user has taken up: every chat but requests.
     fn chat_count(&self) -> usize;
-    /// The chat `index` places down [`ChatStore::chats`].
+    /// The chat the user has taken up that `index` places down
+    /// [`ChatStore::chats`].
     fn chat_at(&self, index: usize) -> Option<ChatId>;
-    /// How many chats have unread messages.
+    /// How many requests there are: strangers' chats the user has not
+    /// taken up (see [`ChatRecord::accepted`]).
+    fn request_count(&self) -> usize;
+    /// The request `index` places down [`ChatStore::chats`].
+    fn request_at(&self, index: usize) -> Option<ChatId>;
+    /// Whether `conversation` is the user's. A direct or group-direct one
+    /// is when its peer is an accepted sender
+    /// ([`ChatStore::accepts_sender`]); any other, when its chat is
+    /// accepted or, with none, always.
+    fn accepted(&self, conversation: &ConversationKey) -> bool;
+    /// Moves whenever whom the store accepts may have changed: what
+    /// [`ChatStore::accepted_senders`] lists. Not kept.
+    fn acceptance(&self) -> u32;
+    /// The long-term keys the user accepts: peers saved or given an alias,
+    /// and the peer of each accepted direct, group-direct, or room chat.
+    /// A key may be listed more than once.
+    fn accepted_senders(&self) -> impl Iterator<Item = PublicKey> + '_;
+    /// Whether the user accepts `key`: whether
+    /// [`ChatStore::accepted_senders`] lists it.
+    fn accepts_sender(&self, key: &PublicKey) -> bool {
+        self.accepted_senders().any(|accepted| accepted == *key)
+    }
+    /// How many chats the user has taken up have unread messages.
     fn unread_chats(&self) -> usize;
     fn chat_for(&self, conversation: &ConversationKey) -> Option<ChatId>;
     fn draft<'b>(&self, chat: ChatId, out: &'b mut [u8]) -> Result<Option<&'b str>, StoreError>;
@@ -67,6 +91,10 @@ pub trait ChatStore {
     /// [`update_chat`](ChatStore::update_chat) removed, messages and all,
     /// to keep within the store's quota of chats.
     fn evicted(&self) -> &[ChatId];
+
+    /// The heard peers the latest [`update_peer`](ChatStore::update_peer)
+    /// removed, to keep within the store's quota of heard peers.
+    fn evicted_peers(&self) -> &[PeerId];
 
     fn peer(&self, key: &PublicKey) -> Result<Option<PeerRecord>, StoreError>;
     fn peers_with_hint(&self, hint: NodeHint) -> impl Iterator<Item = PublicKey> + '_;
@@ -83,11 +111,11 @@ pub trait ChatStore {
         change: PeerChange<'_>,
     ) -> Result<PeerId, StoreError>;
 
-    fn channels(&self) -> impl Iterator<Item = Result<ChannelRecord, StoreError>> + '_;
-    fn update_channel(
+    fn groups(&self) -> impl Iterator<Item = Result<GroupRecord, StoreError>> + '_;
+    fn update_group(
         &mut self,
-        tag: &ChannelTag,
-        change: ChannelChange<'_>,
+        short_id: &ShortGroupId,
+        change: GroupChange<'_>,
     ) -> Result<(), StoreError>;
 
     /// The record the device keeps here of its own lists, beside the
@@ -117,11 +145,14 @@ pub trait ChatStore {
     /// Keeps `record` as those records, or forgets them with `None`.
     fn keep_forward_secrecy_records(&mut self, record: Option<&[u8]>) -> Result<(), StoreError>;
 
-    /// Fails what each outbound message still awaited (see
-    /// [`Delivery::interrupt`]), as a new session starts: no word on the
-    /// last one's frames will be taken.
+    /// Settles what the last session left open, as a new one starts. What
+    /// each outbound message still awaited has failed (see
+    /// [`Delivery::interrupt`]): no word on its frames will be taken. Each
+    /// slot held for a missing message is [`Presence::Unavailable`]: only
+    /// the session that missed it could ask for it, or fill it.
     ///
     /// [`Delivery::interrupt`]: crate::Delivery::interrupt
+    /// [`Presence::Unavailable`]: umsh_text::engine::Presence::Unavailable
     fn interrupt(&mut self) -> Result<(), StoreError>;
 
     fn usage(&self) -> Usage;

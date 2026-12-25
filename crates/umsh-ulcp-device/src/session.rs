@@ -5,17 +5,18 @@ use core::str::FromStr;
 use heapless::{Deque, Vec as HeaplessVec};
 use umsh_core::options::{HopSignal, OptionDecoder, OptionEncoder, TraceRef};
 use umsh_core::{
-    ChannelCommitment, ChannelKey, EncodeError, NodeHint, OptionNumber, PacketBuilder,
-    PacketHeader, PacketType, ParsedOptions, PayloadType, PublicKey, RegionCode, RouteEvidence,
-    SourceAddrRef, established_route_slack,
+    EncodeError, GroupId, GroupKey, NodeHint, OptionNumber, PacketBuilder, PacketHeader,
+    PacketType, ParsedOptions, PayloadType, PublicKey, RegionCode, RouteEvidence, SourceAddrRef,
+    established_route_slack,
 };
 use umsh_crypto::budget::VerifyBudget;
 use umsh_crypto::replay::{ReplayVerdict, ReplayWindow};
 use umsh_crypto::{AesProvider, CryptoEngine, PairwiseKeys, Sha256Provider};
+use umsh_hal::CadPolicy;
 use umsh_hal::tz::Rule;
-use umsh_text::{ChannelFrame, WellKnownChannels};
+use umsh_text::{GroupFrame, WellKnownGroups};
 use umsh_ulcp::Status;
-use umsh_ulcp::airtime::lora_airtime_ms_with_preamble;
+use umsh_ulcp::airtime::{lora_ack_timing_ms, lora_airtime_ms_with_preamble};
 use umsh_ulcp::alert::AlertState;
 use umsh_ulcp::announce::{Announcement, AnnouncementKind};
 use umsh_ulcp::battery::{self, BatteryStatus};
@@ -37,8 +38,8 @@ use umsh_ulcp::ids::directions;
 use umsh_ulcp::ids::keyboard_aids;
 use umsh_ulcp::ids::{
     self, DEFAULT_ADVERT_INTERVAL_S, DEFAULT_BEACON_INTERVAL_S, MAX_AUTO_ANNOUNCE_INTERVAL_S,
-    MIN_AUTO_ANNOUNCE_INTERVAL_S, admin_writable, cap, device_writable, meshcore_region_policy,
-    prop, repeater_mode, stream,
+    MIN_AUTO_ANNOUNCE_INTERVAL_S, admin_writable, cap, device_writable, limited_at,
+    meshcore_region_policy, prop, repeater_mode, stream,
 };
 #[cfg(feature = "display")]
 use umsh_ulcp::ids::{
@@ -46,16 +47,25 @@ use umsh_ulcp::ids::{
 };
 #[cfg(feature = "key-repeat")]
 use umsh_ulcp::ids::{DEFAULT_KEYBOARD_REPEAT_DELAY_MS, DEFAULT_KEYBOARD_REPEAT_INTERVAL_MS};
+#[cfg(feature = "limits")]
+use umsh_ulcp::ids::{command_limited_at, limits as limit_level};
 use umsh_ulcp::ip;
 use umsh_ulcp::items::{self, Filter, ItemError, REGION_CODE_LEN};
 pub use umsh_ulcp::items::{MESHCORE_REGION_NAME_MAX_LEN, REGION_STRING_MAX_LEN};
 use umsh_ulcp::meta::{
-    self, BufferedRxMeta, RX_FLAG_ACKED, RX_FLAG_BUFFERED, RX_FLAG_SELF_TX, RxMeta, TxMeta,
+    self, BufferedRxMeta, RX_FLAG_ACKED, RX_FLAG_BUFFERED, RX_FLAG_SELF_TX, RxMeta, TxCca, TxMeta,
 };
 use umsh_ulcp::pui;
 use umsh_ulcp::sint;
 use umsh_ulcp::stats::{Counter, StatsLedger};
 use umsh_ulcp::wifi;
+
+#[cfg(feature = "limits")]
+use crate::limits::{Limits, Unlock, valid_pin};
+
+/// Octets of salt a `PROP_LIMITS_PIN` digest is taken over
+/// ([`Effect::SetLimitsPin`]).
+pub const LIMITS_SALT_LEN: usize = 16;
 
 use crate::net;
 
@@ -253,6 +263,30 @@ pub enum HostLink {
     Wireless,
 }
 
+/// Host sessions can model any board. On bare metal a board without
+/// network support can only supply the default (absent) setting. This
+/// applies to live capabilities, never to the saved snapshot format.
+#[cfg(any(not(target_os = "none"), feature = "network"))]
+pub type NetworkSetting<T> = T;
+#[cfg(all(target_os = "none", not(feature = "network")))]
+pub type NetworkSetting<T> = core::marker::PhantomData<T>;
+
+#[cfg(any(not(target_os = "none"), feature = "network"))]
+fn network_setting<T>(value: NetworkSetting<T>) -> T {
+    value
+}
+
+#[cfg(all(target_os = "none", not(feature = "network")))]
+fn network_setting<T: Default>(_: NetworkSetting<T>) -> T {
+    T::default()
+}
+
+/// A board can enable the forwarder only when it is compiled in.
+#[cfg(any(not(target_os = "none"), feature = "meshcore-forwarder"))]
+pub type MeshCoreSetting = bool;
+#[cfg(all(target_os = "none", not(feature = "meshcore-forwarder")))]
+pub type MeshCoreSetting = ();
+
 /// Fixed properties of the device this session runs on.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionConfig {
@@ -263,6 +297,16 @@ pub struct SessionConfig {
     /// model—a simulator, or a board brought up before it has a name—
     /// and the property is then absent rather than empty.
     pub dev_model: Option<&'static str>,
+    /// The hardware's own account of the last reset (without NUL
+    /// terminator), such as the processor's reset-cause register, for the
+    /// text after the code in `PROP_RESET_REASON`. `None` sends the code
+    /// alone.
+    pub reset_detail: Option<&'static str>,
+    /// `PROP_PANIC_MESSAGE` (without NUL terminator): the message the
+    /// previous boot recorded as it crashed, `Some("")` when it recorded
+    /// none, and `None` on a device that cannot capture one, where the
+    /// property is absent rather than empty.
+    pub panic_message: Option<&'static str>,
     /// Factory/post-reset value of `PROP_DEV_NAME`.
     pub default_device_name: &'static str,
     /// `PROP_PHY_MTU`; must not exceed [`MAX_MTU`].
@@ -359,7 +403,7 @@ pub struct SessionConfig {
     /// absent and every Wi-Fi property is unknown. `Some`: the scan
     /// capability is advertised, and the station capability with it
     /// where [`WifiConfig::station`] says there is one.
-    pub wifi: Option<net::WifiConfig>,
+    pub wifi: NetworkSetting<Option<net::WifiConfig>>,
     /// `None`: no IP stack; `CAP_IPV4` and `CAP_IPV6` are absent and
     /// every IP property is unknown. `Some`: whichever families the
     /// config names are advertised.
@@ -367,7 +411,7 @@ pub struct SessionConfig {
     /// Deliberately unrelated to [`wifi`](Self::wifi). A stack is not a
     /// link, and a device that gets its addresses over Ethernet or a
     /// modem has these properties and no Wi-Fi at all.
-    pub ip: Option<net::IpConfig>,
+    pub ip: NetworkSetting<Option<net::IpConfig>>,
     /// Whether the platform runs an autonomous bridge client.
     pub bridge_client: bool,
     /// Whether the platform can restart the hardware on command. When
@@ -379,7 +423,7 @@ pub struct SessionConfig {
     /// not.
     pub reboot: bool,
     /// Whether the device holds an identity of its own: a key, the
-    /// device-identity channel and peer tables, and what is built on
+    /// device-identity group and peer tables, and what is built on
     /// them—its advertised identity, administration over the mesh, and
     /// announcements. When set, `CAP_DEV_IDENTITY`, `CAP_IDENT`,
     /// `CAP_ADMIN`, and `CAP_ADVERT` are advertised. When unset, all four
@@ -421,13 +465,13 @@ pub struct SessionConfig {
     /// When set, `CAP_MESHCORE_FORWARDER` is advertised and the MeshCore
     /// properties exist; otherwise they are unknown. Meaningful only
     /// alongside [`mac_node`](Self::mac_node), whose repeater it shares.
-    pub meshcore_forwarder: bool,
+    pub meshcore_forwarder: MeshCoreSetting,
     /// Whether and how the platform runs a LAN bearer: beside its node,
     /// sharing its forwarding, or as the device's PHY. Anything but
     /// [`LanBearerRole::None`](crate::LanBearerRole::None) advertises
     /// `CAP_LAN_BEARER`; which properties and counters exist follows the
     /// role.
-    pub lan_bearer: crate::LanBearerRole,
+    pub lan_bearer: NetworkSetting<crate::LanBearerRole>,
     /// The I2C buses a host may drive directly, as `PROP_I2C_BUSES`
     /// reports them. Empty: `CAP_I2C` is absent, the two I2C properties
     /// are unknown, and `CMD_I2C_TRANSFER` and `CMD_I2C_SCAN` answer
@@ -444,6 +488,20 @@ pub struct SessionConfig {
     /// a build without the feature: the capability is absent and its
     /// stream and properties are unknown.
     pub node_msg: Option<NodeMsgConfig>,
+}
+
+impl SessionConfig {
+    fn wifi(&self) -> Option<net::WifiConfig> {
+        network_setting(self.wifi)
+    }
+
+    fn ip(&self) -> Option<net::IpConfig> {
+        network_setting(self.ip)
+    }
+
+    fn lan_bearer(&self) -> crate::LanBearerRole {
+        network_setting(self.lan_bearer)
+    }
 }
 
 /// How a device serves node messaging (see [`SessionConfig::node_msg`]).
@@ -543,6 +601,12 @@ pub enum Effect {
     /// Apply and persist a new BLE pairing PIN, then complete the deferred
     /// property transaction with [`Session::respond_pin_set`].
     SetPairingPin { tid: u8, pin: Option<u32> },
+    /// A `PROP_LIMITS_PIN` write: draw [`LIMITS_SALT_LEN`] octets of salt
+    /// from the platform's cryptographic RNG, apply it with
+    /// [`Session::apply_limits_pin`], keep the limits record, then answer
+    /// with [`Session::respond_limits_pin`]. The PIN itself stays in the
+    /// session. Only a build with the `limits` feature emits it.
+    SetLimitsPin { tid: u8 },
     /// Read the platform's wall clock and feed it back with
     /// [`Session::respond_time`], quoting this `tid`. Emitted for a
     /// `PROP_TIME` get: the clock belongs to the platform, which is the
@@ -600,7 +664,7 @@ pub enum Effect {
     ApplyAlert(AlertState),
     /// `CMD_FACTORY_RESET`: erase ALL mutable state—every persisted
     /// journal (saved snapshot, device identity, frame-counter
-    /// boundaries, BLE bonds, pairing PIN)—and reboot. The platform
+    /// boundaries, BLE bonds, pairing PIN, the limits record)—and reboot. The platform
     /// performs the wipe and reset; nothing is emitted and no `respond_*`
     /// completion follows, because the reboot drops the link. In-RAM
     /// session state is discarded by the reset itself.
@@ -741,9 +805,9 @@ impl Default for PendingI2c {
 
 /// A validated `CMD_ANNOUNCE` request (see [`Effect::Announce`]).
 ///
-/// The channel option arrives as an identifier and leaves as the
-/// provisioned key it named: the session is where the device's channel
-/// keys live, and the node behind it addresses a channel by key.
+/// The group option arrives as a short group ID and leaves as the
+/// provisioned key it named: the session is where the device's group
+/// keys live, and the node behind it addresses a group by key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnnounceRequest {
     /// Whether to send the signed node identity or a bare beacon.
@@ -752,8 +816,8 @@ pub struct AnnounceRequest {
     pub flood_hops: u8,
     /// Whether `SRC` carries the full public key rather than the hint.
     pub full_source: bool,
-    /// The device channel to send on, or `None` for a broadcast.
-    pub channel_key: Option<[u8; items::CHANNEL_KEY_LEN]>,
+    /// The device group to send on, or `None` for a broadcast.
+    pub group_key: Option<[u8; items::GROUP_KEY_LEN]>,
 }
 
 /// Longest node message payload the session stages: what a broadcast,
@@ -768,7 +832,7 @@ pub const NODE_MSG_SENDS: usize = 4;
 pub const MAX_NODE_MSG_TYPES: usize = 8;
 
 /// A validated `CMD_STR_SEND` on `STR_NODE_MSG` (see
-/// [`Effect::NodeMsgSend`]), with the channel resolved to its key and the
+/// [`Effect::NodeMsgSend`]), with the group resolved to its key and the
 /// transmit power clamped to the radio's range.
 #[cfg(feature = "node-msg")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -782,8 +846,8 @@ pub struct NodeMsgRequest {
     pub full_source: bool,
     /// Carry a frame signature.
     pub signed: bool,
-    /// The device channel to send on, for a kind with a channel.
-    pub channel_key: Option<[u8; items::CHANNEL_KEY_LEN]>,
+    /// The device group to send on, for a kind with a group.
+    pub group_key: Option<[u8; items::GROUP_KEY_LEN]>,
     /// The destination, for a kind with one.
     pub peer: Option<[u8; items::PUBLIC_KEY_LEN]>,
     /// The flood budget, or `None` for the device's default.
@@ -878,9 +942,12 @@ struct PendingTx {
     /// `RX_FLAG_ACKED`—the host MUST NOT re-ack a flagged frame, so
     /// the flag must never assert an ack that was not actually sent.
     ack_for: Option<u16>,
-    /// `TX_FLAG_NOCCA`: transmit without the pre-transmit
-    /// channel-activity check.
-    nocca: bool,
+    /// Whether the transmission senses the channel first:
+    /// [`CadPolicy::Skip`] for a host frame that asked for
+    /// `TX_FLAG_NOCCA`, [`CadPolicy::SkipUntil`] for one that bounded it
+    /// with `TX_FLAG_NOCCA_UNTIL` and for a delegated ack, and
+    /// [`CadPolicy::Gate`] otherwise.
+    cad: CadPolicy,
 }
 
 /// A delegated MAC acknowledgment ready to transmit.
@@ -905,15 +972,10 @@ struct AckPlan {
     /// What the frame says about the way back's far end, which decides the
     /// slack past it.
     evidence: RouteEvidence,
-    /// Whether the ack carries a trace route: the acknowledged frame had to
-    /// flood here, so its sender holds no working path to us, or it carried
-    /// a trace of its own, which the ack mirrors. It goes on an ack a
-    /// repeater may carry, so the sender learns the path from the only
-    /// frame an ack-only exchange gives it.
-    trace: bool,
-    /// Region codes the acknowledged frame flooded under, replayed on a
-    /// flooded ack so it stays in the same domain.
-    regions: HeaplessVec<[u8; 2], MAX_ACK_REGIONS>,
+    /// What the ack carries besides its route, packed into one byte: the
+    /// plan is moved whole through the receive path, and its size shows in
+    /// the image.
+    marks: AckMarks,
     /// Valid only during the synchronous evaluate/stage path; peer-table
     /// mutations cannot interleave. Used after staging succeeds, never before.
     replay: Option<(usize, RxIdentity)>,
@@ -922,8 +984,41 @@ struct AckPlan {
 /// Repeater hints an ack's source route can name: one per repeater, the
 /// same ceiling as a trace route.
 const MAX_ACK_ROUTE_HINTS: usize = 15;
-/// Region codes a flooded ack replays.
-const MAX_ACK_REGIONS: usize = 8;
+/// What a delegated ack carries besides its route.
+#[derive(Clone, Copy)]
+struct AckMarks(u8);
+
+impl AckMarks {
+    /// The ack carries a trace route: the acknowledged frame had to flood
+    /// here, so its sender holds no working path to us, or it carried a
+    /// trace of its own, which the ack mirrors. It goes on an ack a
+    /// repeater may carry, so the sender learns the path from the only
+    /// frame an ack-only exchange gives it.
+    const TRACE: u8 = 0x80;
+    /// The ack is the re-ack of a Route Retry, which floods exactly
+    /// [`AckPlan::distance`] with no slack.
+    const REACK: u8 = 0x40;
+    /// The acknowledged copy's Route Retry count, zero for none. The ack
+    /// carries it, so that repeaters that carried an earlier ack of the
+    /// packet carry this one too (UEP-0013 § Route Retry).
+    const RETRY: u8 = 0x03;
+
+    fn new(trace: bool, retry: u8) -> Self {
+        Self((u8::from(trace) * Self::TRACE) | (retry & Self::RETRY))
+    }
+
+    fn trace(self) -> bool {
+        self.0 & Self::TRACE != 0
+    }
+
+    fn reack(self) -> bool {
+        self.0 & Self::REACK != 0
+    }
+
+    fn retry(self) -> u8 {
+        self.0 & Self::RETRY
+    }
+}
 /// Flood budget for an ack whose frame arrived by source route without a
 /// trace: the frame's `FHOPS_ACC` counts only the flood tail past the
 /// route's end, so nothing on it says how far the sender is. The MAC's
@@ -1007,8 +1102,7 @@ impl AckPlan {
                 distance,
                 floor,
                 evidence,
-                trace: flooded,
-                regions: HeaplessVec::new(),
+                marks: AckMarks::new(flooded, 0),
                 replay: None,
             };
         };
@@ -1036,20 +1130,6 @@ impl AckPlan {
                 (None, false, Some(accumulated)) => flood_back(accumulated),
                 (None, false, None) => direct,
             };
-        let mut regions = HeaplessVec::new();
-        if !header.options_range.is_empty() {
-            for entry in umsh_core::iter_options(frame, header.options_range.clone()) {
-                let Ok((number, value)) = entry else {
-                    continue;
-                };
-                if OptionNumber::from(number) != OptionNumber::RegionCode || value.len() != 2 {
-                    continue;
-                }
-                if regions.push([value[0], value[1]]).is_err() {
-                    break;
-                }
-            }
-        }
         Self {
             v,
             keys,
@@ -1057,23 +1137,45 @@ impl AckPlan {
             distance,
             floor,
             evidence,
-            trace,
-            regions,
+            marks: AckMarks::new(trace, options.route_retry_count),
             replay: None,
         }
     }
 
     /// The same ack for a retransmission of a frame already acknowledged:
     /// the earlier ack did not arrive, so this one keeps the slack.
+    ///
+    /// A Route Retry says the sender waited out its whole acknowledgment
+    /// timeout, so the earlier ack was lost on the way back, perhaps along
+    /// the route it followed. Its re-ack is a scoped flood with a trace
+    /// (UEP-0016 § Re-acknowledging a Route Retry).
+    ///
+    /// Its radius is the retry's path hop count, read off the way back the
+    /// frame gave: a trace's hints plus one, or the flood count plus one, or
+    /// for a routed frame with no trace, whose distance is unknown, at least
+    /// the unknown-distance budget.
     fn for_retransmission(mut self) -> Self {
         self.evidence.peer_retransmitted = true;
+        if self.marks.retry() != 0 {
+            self.distance = match &self.route {
+                AckReturn::Direct => 1,
+                AckReturn::Source(hints) => hints.len() as u8 + 1,
+                AckReturn::Flood => self.distance.saturating_add(1).max(self.floor),
+            }
+            .min(15);
+            self.route = AckReturn::Flood;
+            self.marks.0 |= AckMarks::TRACE | AckMarks::REACK;
+        }
         self
     }
 
     /// The ack's `FHOPS_REM`: the way back's flood distance plus any slack
-    /// past it. Zero is an ack no repeater may carry, which goes out with
-    /// no flood-hop field at all.
+    /// past it, or a re-ack's own radius. Zero is an ack no repeater may
+    /// carry, which goes out with no flood-hop field at all.
     fn flood_hops(&self) -> u8 {
+        if self.marks.reack() {
+            return self.distance;
+        }
         self.distance
             .saturating_add(established_route_slack(self.evidence))
             .max(self.floor)
@@ -1083,7 +1185,7 @@ impl AckPlan {
     /// Whether the ack carries its trace route. A trace on an ack no
     /// repeater may carry could only arrive empty.
     fn traced(&self) -> bool {
-        self.trace && (self.flood_hops() > 0 || matches!(self.route, AckReturn::Source(_)))
+        self.marks.trace() && (self.flood_hops() > 0 || matches!(self.route, AckReturn::Source(_)))
     }
 
     /// The trace's hints as a source route, or `None` for a trace no
@@ -1104,8 +1206,8 @@ impl AckPlan {
 /// provisioned keys (spec §Inbound Queueing, §Acknowledgment
 /// Delegation).
 enum SecureRx {
-    /// Not authenticated (no keys, ambiguous source, bad MIC, or a
-    /// suspected replay outside the window): queue it unacknowledged—
+    /// Not authenticated (no keys, no provisioned peer whose keys open it,
+    /// or a suspected replay outside the window): queue it unacknowledged—
     /// hints only over-accept and the host MAC remains authoritative.
     Plain,
     /// Authenticated and new. `ack` is present when the frame requests
@@ -1163,21 +1265,21 @@ impl SignatureScratch {
     }
 
     /// Whether the opened multicast `frame` carries a signature by `key`
-    /// over `channel`, the commitment of the key that opened it.
+    /// over `group_id`, the ID of the group whose key opened it.
     #[cfg(feature = "software-crypto")]
     fn verifies(
         &mut self,
         header: &PacketHeader,
         frame: &[u8],
         key: &PublicKey,
-        channel: &ChannelCommitment,
+        group_id: &GroupId,
     ) -> bool {
         umsh_crypto::software::verify_frame_signature(
             header,
             frame,
             key,
             None,
-            Some(channel),
+            Some(group_id),
             &mut self.input,
         )
     }
@@ -1190,7 +1292,7 @@ impl SignatureScratch {
         _header: &PacketHeader,
         _frame: &[u8],
         _key: &PublicKey,
-        _channel: &ChannelCommitment,
+        _group_id: &GroupId,
     ) -> bool {
         false
     }
@@ -1200,7 +1302,7 @@ impl SignatureScratch {
 /// conversation with this device's host, or one with a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueuedClass {
-    /// Unicast or blind unicast addressed to the host.
+    /// Unicast or group unicast addressed to the host.
     Direct,
     /// Multicast or broadcast.
     Group,
@@ -1246,10 +1348,10 @@ struct DeviceDomain {
     settings: RadioSettings,
     name: [u8; MAX_DEVICE_NAME_LEN],
     name_len: usize,
-    /// `PROP_DEV_CHANNEL_KEYS`: the device identity's own channels.
+    /// `PROP_DEV_GROUP_KEYS`: the device identity's own groups.
     /// Independent of the host domain—they survive host replacement
     /// and never create implicit host receive filters.
-    channel_keys: ChannelKeyTable,
+    group_keys: GroupKeyTable,
     /// `PROP_DEV_PEERS`: peer public keys the device node recognizes.
     peers: DevPeerTable,
     /// `PROP_DEV_ADMINS`: nodes authorized to manage this device over
@@ -1391,6 +1493,11 @@ struct DeviceDomain {
     /// `PROP_TEST_MESSAGE_ALERTS`: whether test messages on `EMERGENCY`
     /// earn a receipt cue like any other message.
     test_message_alerts: bool,
+    /// `PROP_REFUSE_STRANGERS`: whether acknowledgment-requested frames
+    /// to the device's identity from senders it has not accepted are
+    /// declined.
+    #[cfg(feature = "communicator")]
+    refuse_strangers: bool,
     /// `PROP_GNSS_IDENT_UPDATE`: whether fixes refresh the advertised node
     /// identity's location. Off by default: broadcasting where you are is
     /// a decision, not a default.
@@ -1448,7 +1555,7 @@ impl DeviceDomain {
             settings,
             name,
             name_len,
-            channel_keys: ChannelKeyTable::default(),
+            group_keys: GroupKeyTable::default(),
             peers: DevPeerTable::default(),
             admins: DevAdminTable::default(),
             #[cfg(feature = "node-msg")]
@@ -1497,11 +1604,13 @@ impl DeviceDomain {
             #[cfg(feature = "keyboard")]
             setup_complete: false,
             test_message_alerts: false,
+            #[cfg(feature = "communicator")]
+            refuse_strangers: false,
             gnss_ident_update: false,
             gnss_ident_precision: DEFAULT_IDENT_PRECISION,
             gnss_time_trust: true,
             ble_enabled: true,
-            wifi_enabled: config.wifi.is_some_and(|wifi| wifi.default_enabled),
+            wifi_enabled: config.wifi().is_some_and(|wifi| wifi.default_enabled),
             #[cfg(feature = "wifi")]
             wifi_networks: Default::default(),
             ipv4_config: ip::V4Config::default(),
@@ -1614,7 +1723,7 @@ pub const HOST_LEASE_MS: u64 = 12 * 60 * 60 * 1000;
 pub const RX_QUEUE_CAPACITY: usize = 16;
 
 /// The logical identity of an authenticated received packet: the frame
-/// counter plus the verified MIC (which covers the channel or pairwise
+/// counter plus the verified MIC (which covers the group or pairwise
 /// keys, the addressing, and the body). A Route Retry form preserves
 /// both, so it matches its original. Unauthenticated frames have no
 /// identity and are never coalesced.
@@ -1653,6 +1762,9 @@ pub struct RadioRxInfo {
     pub lqi: Option<core::num::NonZeroU8>,
     /// The device transmitted this frame and is delivering its own copy.
     pub self_tx: bool,
+    /// When the frame finished arriving, on the radio's clock; `None` takes
+    /// the time [`Session::on_radio_rx`] is told of it.
+    pub rx_end_ms: Option<u64>,
 }
 
 impl RadioRxInfo {
@@ -1663,6 +1775,16 @@ impl RadioRxInfo {
             snr_cb: Some(snr_cb),
             lqi,
             self_tx: false,
+            rx_end_ms: None,
+        }
+    }
+
+    /// This reception, which finished arriving at `rx_end_ms` on the
+    /// radio's clock.
+    pub fn ended_at(self, rx_end_ms: u64) -> Self {
+        Self {
+            rx_end_ms: Some(rx_end_ms),
+            ..self
         }
     }
 
@@ -1735,11 +1857,11 @@ enum Admission {
 }
 
 /// The FIFO inbound queue (spec §Inbound Queueing). Entries fall in
-/// three classes: unauthenticated, channel (authenticated multicast), and
+/// three classes: unauthenticated, multicast (authenticated), and
 /// held (authenticated direct messages). When full, an unauthenticated
 /// arrival displaces the oldest unauthenticated entry; an authenticated
 /// one displaces the oldest unauthenticated entry, or failing that the
-/// oldest channel entry. A held entry is never displaced: the device may
+/// oldest multicast entry. A held entry is never displaced: the device may
 /// have told its sender the message was delivered. Every loss, refusals
 /// included, counts in `PROP_HOST_RX_QUEUE_DROPPED`.
 struct RxQueue {
@@ -1885,46 +2007,46 @@ impl RxQueue {
     }
 }
 
-/// Maximum number of `PROP_HOST_CHANNEL_KEYS` entries.
-pub const MAX_CHANNEL_KEYS: usize = 8;
+/// Maximum number of `PROP_HOST_GROUP_KEYS` entries.
+pub const MAX_GROUP_KEYS: usize = 8;
 /// Maximum number of `PROP_HOST_PEER_KEYS` entries.
 pub const MAX_PEER_KEYS: usize = 8;
 
-/// Width of a full channel identifier, the item form of
-/// `PROP_HOST_MUTED_CHANNELS`. The on-wire `CHANNEL` field carries its
-/// first two octets; the rest is what tells apart two channels whose
-/// keys derive the same on-wire identifier.
-pub const CHANNEL_TAG_LEN: usize = items::CHANNEL_IDENTIFIER_LEN;
+/// Width of a short group ID, the item form of
+/// `PROP_HOST_MUTED_GROUPS`. The on-wire `GROUP` field carries its
+/// first two octets, the group hint; the rest is what tells apart two
+/// groups whose keys derive the same hint.
+pub const SHORT_GROUP_ID_LEN: usize = items::SHORT_GROUP_ID_LEN;
 
-/// One provisioned host channel key with its derived channel
-/// identifier—what the device reports for the key, and an implicit
-/// receive filter through the identifier's first two octets.
+/// One provisioned host group key with its derived short group ID—what
+/// the device reports for the key, and, through its first two octets, an
+/// implicit receive filter.
 #[derive(Clone, Copy)]
-struct ChannelKeyEntry {
-    key: [u8; items::CHANNEL_KEY_LEN],
-    id: [u8; items::CHANNEL_IDENTIFIER_LEN],
+struct GroupKeyEntry {
+    key: [u8; items::GROUP_KEY_LEN],
+    short_id: [u8; items::SHORT_GROUP_ID_LEN],
 }
 
-impl ChannelKeyEntry {
-    /// The two-octet `channel_id` the `CHANNEL` field carries, which the
-    /// identifier begins with.
-    fn channel_id(&self) -> [u8; items::CHANNEL_ID_LEN] {
-        [self.id[0], self.id[1]]
+impl GroupKeyEntry {
+    /// The two-octet group hint the `GROUP` field carries, which the
+    /// short group ID begins with.
+    fn group_hint(&self) -> [u8; items::GROUP_HINT_LEN] {
+        [self.short_id[0], self.short_id[1]]
     }
 }
 
-/// `PROP_HOST_CHANNEL_KEYS`: an unordered set of channel keys. The
-/// remove selector is the key; the device reports the derived channel
-/// identifier.
+/// `PROP_HOST_GROUP_KEYS`: an unordered set of group keys. The
+/// remove selector is the key; the device reports the derived short
+/// group ID.
 #[derive(Clone, Copy, Default)]
-struct ChannelKeyTable {
-    entries: [Option<ChannelKeyEntry>; MAX_CHANNEL_KEYS],
+struct GroupKeyTable {
+    entries: [Option<GroupKeyEntry>; MAX_GROUP_KEYS],
     len: usize,
 }
 
 /// Equal as sets: the order keys were inserted in is not state. The
-/// identifier derives from the key, so the keys are the whole value.
-impl PartialEq for ChannelKeyTable {
+/// short group ID derives from the key, so the keys are the whole value.
+impl PartialEq for GroupKeyTable {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len
             && self
@@ -1933,18 +2055,18 @@ impl PartialEq for ChannelKeyTable {
     }
 }
 
-impl ChannelKeyTable {
-    fn iter(&self) -> impl Iterator<Item = &ChannelKeyEntry> {
+impl GroupKeyTable {
+    fn iter(&self) -> impl Iterator<Item = &GroupKeyEntry> {
         self.entries[..self.len]
             .iter()
             .map(|entry| entry.as_ref().expect("entries below len are populated"))
     }
 
-    fn insert(&mut self, entry: ChannelKeyEntry) -> Result<(), Status> {
+    fn insert(&mut self, entry: GroupKeyEntry) -> Result<(), Status> {
         if self.iter().any(|existing| existing.key == entry.key) {
             return Err(Status::ALREADY);
         }
-        if self.len == MAX_CHANNEL_KEYS {
+        if self.len == MAX_GROUP_KEYS {
             return Err(Status::NOMEM);
         }
         self.entries[self.len] = Some(entry);
@@ -1952,20 +2074,20 @@ impl ChannelKeyTable {
         Ok(())
     }
 
-    /// Remove by channel key, returning the removed entry's derived
-    /// identifier—what the device reports for it.
+    /// Remove by group key, returning the removed entry's derived short
+    /// group ID—what the device reports for it.
     fn remove(
         &mut self,
-        key: &[u8; items::CHANNEL_KEY_LEN],
-    ) -> Result<[u8; items::CHANNEL_IDENTIFIER_LEN], Status> {
+        key: &[u8; items::GROUP_KEY_LEN],
+    ) -> Result<[u8; items::SHORT_GROUP_ID_LEN], Status> {
         let Some(index) = self.iter().position(|existing| existing.key == *key) else {
             return Err(Status::ITEM_NOT_FOUND);
         };
-        let id = self.entries[index].expect("populated").id;
+        let short_id = self.entries[index].expect("populated").short_id;
         self.len -= 1;
         self.entries[index] = self.entries[self.len];
         self.entries[self.len] = None;
-        Ok(id)
+        Ok(short_id)
     }
 }
 
@@ -2068,65 +2190,81 @@ impl PeerKeyTable {
         Ok(())
     }
 
-    /// Resolve a received source address to a provisioned peer index:
-    /// by full public key when present, otherwise by **unique** 3-byte
-    /// prefix match (spec §Acknowledgment Delegation; an ambiguous
-    /// hint does not resolve).
-    fn resolve_source(&self, source: &SourceAddrRef, frame: &[u8]) -> Option<usize> {
-        match source {
-            SourceAddrRef::FullKeyAt { offset } => {
-                let key = frame.get(*offset..*offset + items::PUBLIC_KEY_LEN)?;
-                self.iter().position(|slot| slot.entry.public_key == *key)
-            }
-            SourceAddrRef::Hint(hint) => {
-                let mut matches = self
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| slot.entry.public_key[..3] == hint.0);
-                let (index, _) = matches.next()?;
-                matches.next().is_none().then_some(index)
-            }
+    /// The provisioned peers a source address may name, by index: the one
+    /// holding the full key, or every peer whose key begins with the hint.
+    /// Hints collide, so a hint can name several, and only the keys that
+    /// authenticate the frame tell them apart (spec §Acknowledgment
+    /// Delegation).
+    fn candidates<'a>(&'a self, source: &'a SourceId) -> impl Iterator<Item = usize> + 'a {
+        self.iter()
+            .enumerate()
+            .filter(move |(_, slot)| match source {
+                SourceId::Key(key) => slot.entry.public_key == *key,
+                SourceId::Hint(hint) => slot.entry.public_key[..3] == hint.0,
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Provisioned peer `index`'s pairwise keys.
+    fn pairwise(&self, index: usize) -> PairwiseKeys {
+        let entry = &self.entries[index]
+            .as_ref()
+            .expect("candidate index is populated")
+            .entry;
+        PairwiseKeys {
+            k_enc: entry.k_enc,
+            k_mic: entry.k_mic,
+        }
+    }
+
+    /// Provisioned peer `index`'s public key.
+    fn public_key(&self, index: usize) -> [u8; items::PUBLIC_KEY_LEN] {
+        self.entries[index]
+            .as_ref()
+            .expect("candidate index is populated")
+            .entry
+            .public_key
+    }
+}
+
+/// A frame's source address, copied out of the frame so that trying a
+/// candidate's keys on it can rewrite the frame without losing it.
+enum SourceId {
+    Key([u8; items::PUBLIC_KEY_LEN]),
+    Hint(NodeHint),
+}
+
+impl SourceId {
+    /// Read a plaintext `source` from `frame`.
+    fn read(source: &SourceAddrRef, frame: &[u8]) -> Option<Self> {
+        match *source {
+            SourceAddrRef::FullKeyAt { offset } => Self::key_at(frame, offset),
+            SourceAddrRef::Hint(hint) => Some(SourceId::Hint(hint)),
             _ => None,
         }
     }
 
-    /// Resolve the signer of a multicast from its opened copy `frame`: the
-    /// provisioned peer it names, if any, and the key its signature must
-    /// verify against. A full key names a signer whether or not it is
-    /// provisioned; a hint names one only through a unique provisioned
-    /// match.
-    fn resolve_signer(
-        &self,
-        source: &SourceAddrRef,
-        frame: &[u8],
-    ) -> Option<(Option<usize>, [u8; items::PUBLIC_KEY_LEN])> {
-        // Once opened, an encrypted source reads as its plaintext form.
-        let source = match *source {
+    /// Read `source` from `frame`, a copy already opened: an encrypted
+    /// source reads as its plaintext form.
+    fn read_opened(source: &SourceAddrRef, frame: &[u8]) -> Option<Self> {
+        match *source {
             SourceAddrRef::Encrypted {
                 offset,
                 len: items::PUBLIC_KEY_LEN,
-            } => SourceAddrRef::FullKeyAt { offset },
-            SourceAddrRef::Encrypted { offset, len: 3 } => {
-                SourceAddrRef::Hint(NodeHint(frame.get(offset..offset + 3)?.try_into().ok()?))
-            }
-            other => other,
-        };
-        if let Some(index) = self.resolve_source(&source, frame) {
-            let slot = self.entries[index]
-                .as_ref()
-                .expect("resolved index is populated");
-            return Some((Some(index), slot.entry.public_key));
+            } => Self::key_at(frame, offset),
+            SourceAddrRef::Encrypted { offset, len: 3 } => Some(SourceId::Hint(NodeHint(
+                frame.get(offset..offset + 3)?.try_into().ok()?,
+            ))),
+            _ => Self::read(source, frame),
         }
-        match source {
-            SourceAddrRef::FullKeyAt { offset } => Some((
-                None,
-                frame
-                    .get(offset..offset + items::PUBLIC_KEY_LEN)?
-                    .try_into()
-                    .ok()?,
-            )),
-            _ => None,
-        }
+    }
+
+    fn key_at(frame: &[u8], offset: usize) -> Option<Self> {
+        frame
+            .get(offset..offset + items::PUBLIC_KEY_LEN)?
+            .try_into()
+            .ok()
+            .map(SourceId::Key)
     }
 }
 
@@ -2151,7 +2289,7 @@ pub const MAX_DEV_ADMINS: usize = 8;
 ///   holds its own private key and performs its own key agreement.
 /// - `PROP_DEV_ADMINS`: nodes authorized to manage this device over the
 ///   mesh.
-/// - `PROP_HOST_MUTED_CHANNELS` / `PROP_HOST_MUTED_PEERS`: sources whose
+/// - `PROP_HOST_MUTED_GROUPS` / `PROP_HOST_MUTED_PEERS`: sources whose
 ///   queued frames raise no receipt cue.
 #[derive(Clone, Copy)]
 struct FixedItemSet<const N: usize, const L: usize> {
@@ -2165,30 +2303,30 @@ type PublicKeyTable<const N: usize> = FixedItemSet<N, { items::PUBLIC_KEY_LEN }>
 type DevPeerTable = PublicKeyTable<MAX_DEV_PEERS>;
 /// `PROP_DEV_ADMINS`.
 type DevAdminTable = PublicKeyTable<MAX_DEV_ADMINS>;
-/// `PROP_HOST_MUTED_CHANNELS`, keyed by full channel identifier.
-type MutedChannelTable = FixedItemSet<MAX_CHANNEL_KEYS, CHANNEL_TAG_LEN>;
+/// `PROP_HOST_MUTED_GROUPS`, keyed by short group ID.
+type MutedGroupTable = FixedItemSet<MAX_GROUP_KEYS, SHORT_GROUP_ID_LEN>;
 /// `PROP_HOST_MUTED_PEERS`, keyed by peer public key.
 type MutedPeerTable = PublicKeyTable<MAX_PEER_KEYS>;
 
 /// Largest record [`Session::lists_to_keep`] lays out: a count and the
-/// items of `PROP_DEV_PEERS`, then of `PROP_DEV_CHANNEL_KEYS`.
+/// items of `PROP_DEV_PEERS`, then of `PROP_DEV_GROUP_KEYS`.
 pub const HELD_LISTS_MAX: usize =
-    2 + MAX_DEV_PEERS * items::PUBLIC_KEY_LEN + MAX_CHANNEL_KEYS * items::CHANNEL_KEY_LEN;
+    2 + MAX_DEV_PEERS * items::PUBLIC_KEY_LEN + MAX_GROUP_KEYS * items::GROUP_KEY_LEN;
 
-/// `PROP_DEV_PEERS` and `PROP_DEV_CHANNEL_KEYS` as a device keeps them in
+/// `PROP_DEV_PEERS` and `PROP_DEV_GROUP_KEYS` as a device keeps them in
 /// a store of its own, outside the snapshot (spec §Lists Held by the
 /// Device's Store).
 #[derive(Clone, Copy, Default)]
 struct HeldLists {
     peers: DevPeerTable,
-    channel_keys: FixedItemSet<MAX_CHANNEL_KEYS, { items::CHANNEL_KEY_LEN }>,
+    group_keys: FixedItemSet<MAX_GROUP_KEYS, { items::GROUP_KEY_LEN }>,
 }
 
 impl HeldLists {
     fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put_items(&self.peers, out, &mut at)?;
-        put_items(&self.channel_keys, out, &mut at)?;
+        put_items(&self.group_keys, out, &mut at)?;
         Some(at)
     }
 
@@ -2198,7 +2336,7 @@ impl HeldLists {
         let mut at = 0;
         Some(Self {
             peers: take_items(bytes, &mut at)?,
-            channel_keys: take_items(bytes, &mut at)?,
+            group_keys: take_items(bytes, &mut at)?,
         })
     }
 }
@@ -2581,13 +2719,13 @@ struct HostDomain {
     key: Option<[u8; items::PUBLIC_KEY_LEN]>,
     /// `PROP_HOST_RX_FILTERS`.
     filters: FilterTable,
-    /// `PROP_HOST_CHANNEL_KEYS`.
-    channel_keys: ChannelKeyTable,
+    /// `PROP_HOST_GROUP_KEYS`.
+    group_keys: GroupKeyTable,
     /// `PROP_HOST_PEER_KEYS`.
     peer_keys: PeerKeyTable,
-    /// `PROP_HOST_MUTED_CHANNELS`: channels whose queued frames raise no
+    /// `PROP_HOST_MUTED_GROUPS`: groups whose queued frames raise no
     /// receipt cue.
-    muted_channels: MutedChannelTable,
+    muted_groups: MutedGroupTable,
     /// `PROP_HOST_MUTED_PEERS`: peers whose queued frames raise no
     /// receipt cue.
     muted_peers: MutedPeerTable,
@@ -2614,9 +2752,9 @@ impl HostDomain {
     fn reset(&mut self, key: Option<[u8; items::PUBLIC_KEY_LEN]>) {
         self.key = key;
         self.filters = FilterTable::default();
-        self.channel_keys = ChannelKeyTable::default();
+        self.group_keys = GroupKeyTable::default();
         self.peer_keys = PeerKeyTable::default();
-        self.muted_channels = MutedChannelTable::default();
+        self.muted_groups = MutedGroupTable::default();
         self.muted_peers = MutedPeerTable::default();
         self.auto_ack = false;
         self.queue.clear();
@@ -2629,7 +2767,7 @@ impl HostDomain {
     /// host. The host key and the queue stay, so a returning host still
     /// drains what was held for it; it rewrites both tables on attach.
     fn stand_down(&mut self) {
-        self.channel_keys = ChannelKeyTable::default();
+        self.group_keys = GroupKeyTable::default();
         self.peer_keys = PeerKeyTable::default();
         self.lease_deadline_ms = None;
     }
@@ -2651,7 +2789,7 @@ impl HostDomain {
                 .get(*offset..*offset + items::PUBLIC_KEY_LEN)
                 .is_some_and(|key| key == host_key),
             SourceAddrRef::Hint(hint) => hint.0 == host_key[..3],
-            // A concealed source (blind unicast) is not this device's to
+            // A concealed source (group unicast) is not this device's to
             // read.
             SourceAddrRef::Encrypted { .. } | SourceAddrRef::None => false,
         };
@@ -2690,10 +2828,10 @@ impl HostDomain {
     }
 
     /// Spec §Receive Filtering compatibility rule: with no host key, no
-    /// host channel keys, and an empty explicit table, filtering is
+    /// host group keys, and an empty explicit table, filtering is
     /// unconfigured and every received frame is accepted.
     fn filtering_configured(&self) -> bool {
-        self.key.is_some() || !self.filters.is_empty() || self.channel_keys.len != 0
+        self.key.is_some() || !self.filters.is_empty() || self.group_keys.len != 0
     }
 
     /// Whether receive filtering accepts this frame for the inbound
@@ -2706,7 +2844,7 @@ impl HostDomain {
     /// has no host services at all—an argument about what an *attached*
     /// host is handed. Queueing has no equivalent: the host domain does
     /// not survive a power cycle, so between boot and the host's first
-    /// write there is no host key, no filters, and no channel keys, and a
+    /// write there is no host key, no filters, and no group keys, and a
     /// device that queued on the compatibility rule would spend that
     /// window recording every frame in earshot on nobody's behalf—its
     /// own transmissions among them.
@@ -2720,7 +2858,7 @@ impl HostDomain {
     /// reply answering a question that has timed out by the time a drain
     /// runs—and it must not displace frames held under custody. So a
     /// detached device queues a broadcast, a plain unicast, or a plain
-    /// blind unicast only where an explicit filter names its packet type,
+    /// group unicast only where an explicit filter names its packet type,
     /// which is the host having asked for it.
     ///
     /// The host cannot ask any other way, which is why the default has to
@@ -2739,7 +2877,7 @@ impl HostDomain {
             return false;
         };
         match header.fcf.packet_type() {
-            PacketType::Unicast | PacketType::BlindUnicast => self.matches_explicit_filter(&header),
+            PacketType::Unicast | PacketType::GroupUnicast => self.matches_explicit_filter(&header),
             _ => true,
         }
     }
@@ -2795,14 +2933,14 @@ impl HostDomain {
         {
             return true;
         }
-        let channel = header.channel.map(|channel| channel.0);
-        // Each provisioned host channel key's derived identifier is an
-        // implicit channel filter.
-        if channel.is_some()
+        let group_hint = header.group.map(|hint| hint.0);
+        // Each provisioned host group key's derived hint is an implicit
+        // group filter.
+        if group_hint.is_some()
             && self
-                .channel_keys
+                .group_keys
                 .iter()
-                .any(|entry| channel == Some(entry.channel_id()))
+                .any(|entry| group_hint == Some(entry.group_hint()))
         {
             return true;
         }
@@ -2811,14 +2949,14 @@ impl HostDomain {
 
     /// Whether an entry in `PROP_HOST_RX_FILTERS` selects this frame—
     /// the host having named something, as opposed to the implicit
-    /// filters a host key and its channel keys create on their own.
+    /// filters a host key and its group keys create on their own.
     fn matches_explicit_filter(&self, header: &PacketHeader) -> bool {
         let dst = header.dst.map(|hint| hint.0);
-        let channel = header.channel.map(|channel| channel.0);
+        let group_hint = header.group.map(|hint| hint.0);
         let pkt_type = header.fcf.packet_type() as u8;
         self.filters.iter().any(|filter| match filter {
             Filter::DestHint(hint) => dst == Some(*hint),
-            Filter::ChannelId(id) => channel == Some(*id),
+            Filter::GroupHint(hint) => group_hint == Some(*hint),
             Filter::PktType(filtered) => pkt_type == *filtered,
         })
     }
@@ -2828,23 +2966,24 @@ impl HostDomain {
 /// [`Session::encode_snapshot`]); sized for every table at capacity
 /// with headroom for future properties.
 ///
-/// Every table at capacity currently encodes to 1724 octets, or 2680
-/// with Wi-Fi and the bridge client, option framing included
-/// (`snapshot_at_capacity_fits_the_buffer` checks the fit); the rest is
-/// headroom for properties not yet allocated. A persisted table of public
+/// With every property at its largest this encodes to at most 1966
+/// octets, or 2922 with Wi-Fi and the bridge client, option framing
+/// included (`snapshot_at_capacity_fits_the_buffer` checks the fit); the
+/// rest is headroom for properties not yet allocated. A snapshot that did
+/// not fit could not be saved at all. A persisted table of public
 /// keys costs about 272 octets at capacity. The ceiling is the
 /// journal record of the store a firmware binds: 2029 octets in a
 /// half-page record, 4077 in the full-page record the Wi-Fi image
 /// writes. Each firmware asserts the fit where it binds its store.
 ///
 /// A `communicator` build's larger peer table is not counted: its store
-/// keeps the peers and channel keys ([`Session::hold_lists`]), so they
+/// keeps the peers and group keys ([`Session::hold_lists`]), so they
 /// never reach the snapshot. Such a build that did not hold them would
 /// outgrow this.
 #[cfg(not(feature = "wifi"))]
-pub const SNAPSHOT_MAX: usize = 1792;
+pub const SNAPSHOT_MAX: usize = 2000;
 #[cfg(feature = "wifi")]
-pub const SNAPSHOT_MAX: usize = 2816;
+pub const SNAPSHOT_MAX: usize = 3072;
 
 /// Snapshot payload format discriminator.
 ///
@@ -2935,7 +3074,7 @@ const SAVED_SCHEMA: &[SavedProperty] = &[
     saved(prop::PHY_LORA_SF, ApplyPhase::Config, false),
     saved(prop::PHY_LORA_CR, ApplyPhase::Config, false),
     saved(prop::DEV_KEY, ApplyPhase::Keys, false),
-    saved(prop::DEV_CHANNEL_KEYS, ApplyPhase::Keys, true),
+    saved(prop::DEV_GROUP_KEYS, ApplyPhase::Keys, true),
     saved(prop::DEV_PEERS, ApplyPhase::Keys, true),
     saved(prop::DEV_NAME, ApplyPhase::Config, false),
     saved(prop::MAC_REPEATER_MODE, ApplyPhase::Config, false),
@@ -2991,6 +3130,8 @@ const SAVED_SCHEMA: &[SavedProperty] = &[
     saved(prop::KEYBOARD_REPEAT_DELAY, ApplyPhase::Config, false),
     #[cfg(feature = "key-repeat")]
     saved(prop::KEYBOARD_REPEAT_INTERVAL, ApplyPhase::Config, false),
+    #[cfg(feature = "communicator")]
+    saved(prop::REFUSE_STRANGERS, ApplyPhase::Config, false),
     #[cfg(feature = "bridge-client")]
     saved(prop::BRIDGE_ENABLED, ApplyPhase::Enable, false),
     #[cfg(feature = "bridge-client")]
@@ -3119,7 +3260,7 @@ struct SavedState {
     /// replacement's throwaway identity, advertising as a node it is
     /// not. `None` means the snapshot does not say, which is permissive.
     dev_key: Option<[u8; items::PUBLIC_KEY_LEN]>,
-    dev_channel_keys: ChannelKeyTable,
+    dev_group_keys: GroupKeyTable,
     dev_peers: DevPeerTable,
     dev_admins: DevAdminTable,
     #[cfg(feature = "node-msg")]
@@ -3168,6 +3309,8 @@ struct SavedState {
     #[cfg(feature = "keyboard")]
     setup_complete: bool,
     test_message_alerts: bool,
+    #[cfg(feature = "communicator")]
+    refuse_strangers: bool,
     gnss_ident_update: bool,
     gnss_ident_precision: u8,
     gnss_time_trust: bool,
@@ -3199,7 +3342,7 @@ impl SavedState {
             name: device.name,
             name_len: device.name_len,
             dev_key,
-            dev_channel_keys: device.channel_keys,
+            dev_group_keys: device.group_keys,
             dev_peers: device.peers,
             dev_admins: device.admins,
             #[cfg(feature = "node-msg")]
@@ -3248,6 +3391,8 @@ impl SavedState {
             #[cfg(feature = "keyboard")]
             setup_complete: device.setup_complete,
             test_message_alerts: device.test_message_alerts,
+            #[cfg(feature = "communicator")]
+            refuse_strangers: device.refuse_strangers,
             gnss_ident_update: device.gnss_ident_update,
             gnss_ident_precision: device.gnss_ident_precision,
             gnss_time_trust: device.gnss_time_trust,
@@ -3280,7 +3425,7 @@ impl SavedState {
             name,
             name_len,
             dev_key: None,
-            dev_channel_keys: ChannelKeyTable::default(),
+            dev_group_keys: GroupKeyTable::default(),
             dev_peers: DevPeerTable::default(),
             dev_admins: DevAdminTable::default(),
             #[cfg(feature = "node-msg")]
@@ -3333,13 +3478,15 @@ impl SavedState {
             #[cfg(feature = "keyboard")]
             setup_complete: false,
             test_message_alerts: false,
+            #[cfg(feature = "communicator")]
+            refuse_strangers: false,
             gnss_ident_update: false,
             gnss_ident_precision: DEFAULT_IDENT_PRECISION,
             gnss_time_trust: true,
             ble_enabled: true,
             // Tracks `DeviceDomain::post_reset` for the same reason
             // `gnss_enabled` does.
-            wifi_enabled: config.wifi.is_some_and(|wifi| wifi.default_enabled),
+            wifi_enabled: config.wifi().is_some_and(|wifi| wifi.default_enabled),
             #[cfg(feature = "wifi")]
             wifi_networks: Default::default(),
             ipv4_config: ip::V4Config::default(),
@@ -3377,15 +3524,16 @@ impl SavedState {
             prop::PHY_LORA_BW => encoder.put(number, &self.settings.bw_hz.to_le_bytes()),
             prop::PHY_LORA_SF => encoder.put(number, &[self.settings.sf]),
             prop::PHY_LORA_CR => encoder.put(number, &[self.settings.cr_denom]),
-            // Channel-key options carry the key itself, not the derived
-            // identifier the GET form reports: a snapshot has to restore
-            // the device to working order, and the digest form cannot.
+            // Group-key options carry the key itself, not the derived
+            // short group ID the GET form reports: a snapshot has to
+            // restore the device to working order, and the digest form
+            // cannot.
             prop::DEV_KEY => match &self.dev_key {
                 Some(key) => encoder.put(number, key),
                 None => Ok(()),
             },
-            prop::DEV_CHANNEL_KEYS => {
-                for entry in self.dev_channel_keys.iter() {
+            prop::DEV_GROUP_KEYS => {
+                for entry in self.dev_group_keys.iter() {
                     encoder.put(number, &entry.key)?;
                 }
                 Ok(())
@@ -3499,6 +3647,8 @@ impl SavedState {
             #[cfg(feature = "keyboard")]
             prop::SETUP_COMPLETE => encoder.put(number, &[self.setup_complete as u8]),
             prop::TEST_MESSAGE_ALERTS => encoder.put(number, &[self.test_message_alerts as u8]),
+            #[cfg(feature = "communicator")]
+            prop::REFUSE_STRANGERS => encoder.put(number, &[self.refuse_strangers as u8]),
             prop::PHY_DUTY_LIMIT => encoder.put(number, &self.duty_limit.to_le_bytes()),
             prop::DEV_ADMINS => {
                 for public_key in self.dev_admins.iter() {
@@ -3578,8 +3728,8 @@ impl SavedState {
     /// authorize anything, and the snapshot's provenance is the device's
     /// own flash.
     ///
-    /// Channel identifiers are left unset here and re-derived by
-    /// [`SavedState::derive_channel_ids`] rather than trusted from
+    /// Short group IDs are left unset here and re-derived by
+    /// [`SavedState::derive_short_group_ids`] rather than trusted from
     /// storage, which is what keeps this step free of the crypto engine
     ///—so a caller can ask whether a stored generation is readable
     /// without building one.
@@ -3648,11 +3798,11 @@ impl SavedState {
             prop::DEV_KEY => {
                 self.dev_key = Some(value.try_into().map_err(|_| Unheld)?);
             }
-            prop::DEV_CHANNEL_KEYS => {
+            prop::DEV_GROUP_KEYS => {
                 let key = value.try_into().map_err(|_| Unheld)?;
-                held(self.dev_channel_keys.insert(ChannelKeyEntry {
+                held(self.dev_group_keys.insert(GroupKeyEntry {
                     key,
-                    id: [0; items::CHANNEL_IDENTIFIER_LEN],
+                    short_id: [0; items::SHORT_GROUP_ID_LEN],
                 }))?;
             }
             prop::DEV_PEERS => {
@@ -3740,6 +3890,8 @@ impl SavedState {
             prop::TEST_MESSAGE_ALERTS => {
                 self.test_message_alerts = parse_bool(value).map_err(invalid)?
             }
+            #[cfg(feature = "communicator")]
+            prop::REFUSE_STRANGERS => self.refuse_strangers = parse_bool(value).map_err(invalid)?,
             // Aids a newer firmware saved are dropped, not the snapshot.
             #[cfg(feature = "keyboard")]
             prop::KEYBOARD_AIDS => {
@@ -3791,7 +3943,7 @@ impl SavedState {
                 // Preserve valid saved credentials across changes in driver
                 // capabilities. New writes still check hardware support;
                 // the platform must refuse unsupported profiles at use time.
-                config.wifi.ok_or(Unheld)?;
+                config.wifi().ok_or(Unheld)?;
                 entry.validate().map_err(|_| Unheld)?;
                 self.wifi_networks.insert(value).map_err(invalid)?;
             }
@@ -3820,40 +3972,40 @@ impl SavedState {
         Ok(())
     }
 
-    /// Re-derive the channel identifiers left unset by
-    /// [`SavedState::decode`]. Deriving rather than storing keeps the
-    /// identifier a function of the key, so a stored snapshot cannot
-    /// assert a mismatched pair.
-    fn derive_channel_ids<A: AesProvider, S: Sha256Provider>(
+    /// Re-derive the short group IDs left unset by
+    /// [`SavedState::decode`]. Deriving rather than storing keeps the ID
+    /// a function of the key, so a stored snapshot cannot assert a
+    /// mismatched pair.
+    fn derive_short_group_ids<A: AesProvider, S: Sha256Provider>(
         &mut self,
         engine: &CryptoEngine<A, S>,
     ) {
-        let table = &mut self.dev_channel_keys;
+        let table = &mut self.dev_group_keys;
         for entry in table.entries[..table.len].iter_mut().flatten() {
-            entry.id = engine.derive_channel_tag(&ChannelKey(entry.key)).0;
+            entry.short_id = engine.derive_short_group_id(&GroupKey(entry.key)).0;
         }
     }
 }
 
-/// Whether the well-known channels' rules admit a frame opened under the
-/// channel `channel` (UEP-0021): one a chat session refuses raises no cue
+/// Whether the well-known groups' rules admit a frame opened with
+/// `group_key` (UEP-0021): one a chat session refuses raises no cue
 /// either. `signed` is whether its frame signature verified; `payload` is
 /// the decrypted application payload.
 fn admitted(
-    well_known: &WellKnownChannels,
+    well_known: &WellKnownGroups,
     header: &PacketHeader,
-    channel: &ChannelKey,
+    group_key: &GroupKey,
     signed: bool,
     payload: &[u8],
 ) -> bool {
-    let frame = ChannelFrame {
+    let frame = GroupFrame {
         packet_type: header.fcf.packet_type(),
         encrypted: header.sec_info.is_some_and(|info| info.scf.encrypted()),
         full_source: header.fcf.full_source(),
         signed,
         payload,
     };
-    well_known.refusal(channel, &frame).is_none()
+    well_known.refusal(group_key, &frame).is_none()
 }
 
 /// Which receipt cue a queued frame calls for, from its packet type
@@ -4007,8 +4159,8 @@ pub const NETWORK_TABLE_MAX: usize = 512;
 
 /// The device lists on a device whose own store keeps them.
 struct Held {
-    /// The channel keys after a reset with nothing kept.
-    defaults: &'static [[u8; items::CHANNEL_KEY_LEN]],
+    /// The group keys after a reset with nothing kept.
+    defaults: &'static [[u8; items::GROUP_KEY_LEN]],
     /// The store's copy, which `CMD_RST` reverts to. `None` when it
     /// keeps none, as after `CMD_CLEAR`.
     kept: Option<HeldLists>,
@@ -4018,14 +4170,14 @@ struct Held {
 
 pub struct Session<A: AesProvider, S: Sha256Provider, const TX: usize = 1> {
     config: SessionConfig,
-    /// Protocol crypto (channel-identifier derivation now; packet
+    /// Protocol crypto (short group ID derivation now; packet
     /// authentication and delegated acknowledgment with
     /// `CAP_HOST_AUTO_ACK`).
     engine: CryptoEngine<A, S>,
-    /// The well-known channels' keys: `EMERGENCY`'s test messages are
+    /// The well-known groups' keys: `EMERGENCY`'s test messages are
     /// governed by `PROP_TEST_MESSAGE_ALERTS`, and its messages cue only
     /// when signed.
-    well_known: WellKnownChannels,
+    well_known: WellKnownGroups,
     device: DeviceDomain,
     host: HostDomain,
     session: SessionState<TX>,
@@ -4075,9 +4227,19 @@ pub struct Session<A: AesProvider, S: Sha256Provider, const TX: usize = 1> {
     /// The device lists, when a store of the device's own keeps them
     /// rather than the snapshot (see [`Session::hold_lists`]).
     held: Option<Held>,
+    /// `PROP_LIMITS` and `PROP_LIMITS_PIN`: security state, kept in a
+    /// record of its own (see [`Session::hold_limits`]) and neither
+    /// device-domain configuration nor session state. `CMD_RST` and
+    /// `CMD_RESTORE` leave it alone.
+    #[cfg(feature = "limits")]
+    limits: Limits,
     last_status: Status,
+    /// The reset code this boot started with, which `last_status` gives
+    /// up at the first operation; `PROP_RESET_REASON` serves it for the
+    /// whole uptime. Nothing short of a restart changes it.
+    boot_status: Status,
     /// Monotonic generation of the device-domain node tables
-    /// (`PROP_DEV_CHANNEL_KEYS`, `PROP_DEV_PEERS`). Bumped on every
+    /// (`PROP_DEV_GROUP_KEYS`, `PROP_DEV_PEERS`). Bumped on every
     /// mutation, boot restore, `CMD_RESTORE`, and `CMD_RST`. The
     /// firmware compares it against a cached value to know when to
     /// re-sync the live device node's MAC (device-node plan increment
@@ -4382,12 +4544,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         debug_assert!(valid_device_name(config.default_device_name.as_bytes()));
         let named = |name| {
             engine
-                .derive_named_channel_key(name)
-                .expect("well-known channel names are short ASCII")
+                .derive_public_group_key(name)
+                .expect("well-known group names are short ASCII")
         };
-        let well_known = WellKnownChannels {
-            public: named(WellKnownChannels::PUBLIC_NAME),
-            emergency: named(WellKnownChannels::EMERGENCY_NAME),
+        let well_known = WellKnownGroups {
+            public: named(WellKnownGroups::PUBLIC_NAME),
+            emergency: named(WellKnownGroups::EMERGENCY_NAME),
         };
         Self {
             config,
@@ -4408,7 +4570,10 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             dev_key: None,
             dev_key_persisted: None,
             held: None,
+            #[cfg(feature = "limits")]
+            limits: Limits::default(),
             last_status: boot_status,
+            boot_status,
             dev_domain_version: 0,
             alert: AlertState::None,
             alert_deadline_ms: None,
@@ -4477,14 +4642,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.config.max_tx_power_dbm
     }
 
-    /// Whether the pending transmit requested `TX_FLAG_NOCCA`—skip the
-    /// pre-transmit channel-activity check.
-    pub fn tx_nocca(&self) -> bool {
+    /// Whether the pending transmit senses the channel first.
+    pub fn tx_cad(&self) -> CadPolicy {
         self.session
             .pending
             .front()
-            .map(|pending| pending.nocca)
-            .unwrap_or(false)
+            .map_or(CadPolicy::Gate, |pending| pending.cad)
     }
 
     /// Whether a transmit is awaiting [`Session::on_tx_result`].
@@ -4531,10 +4694,10 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.queued_notice.take()
     }
 
-    /// Monotonic generation of the device-domain node tables and the
-    /// live device key. The firmware caches this and re-syncs the live
-    /// device node's MAC whenever it changes (device-node plan increment
-    /// 3).
+    /// Monotonic generation of the device domain: its node tables, its
+    /// settings, its name, the PHY settings, and the live device key. The
+    /// firmware caches this and publishes the domain again whenever it
+    /// changes.
     ///
     /// Identity provisioning bumps it too, even though a newly
     /// provisioned key only takes effect at the next boot
@@ -4545,17 +4708,18 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.dev_domain_version
     }
 
-    /// Bump [`Session::dev_domain_version`]. Call after any change to
-    /// the device channel-key or peer tables.
+    /// Bump [`Session::dev_domain_version`]. Call after any change to the
+    /// device domain: what is told of one, the node, the network stack, and
+    /// the LAN's service record among them, hears of nothing else.
     fn bump_dev_domain(&mut self) {
         self.dev_domain_version = self.dev_domain_version.wrapping_add(1);
     }
 
-    /// The device identity's provisioned channel keys (raw symmetric
-    /// keys, not the derived identifiers). The firmware joins each into
-    /// the device node so it processes multicast on that channel.
-    pub fn dev_channel_keys(&self) -> impl Iterator<Item = [u8; items::CHANNEL_KEY_LEN]> + '_ {
-        self.device.channel_keys.iter().map(|entry| entry.key)
+    /// The device identity's provisioned group keys (raw symmetric
+    /// keys, not the derived short group IDs). The firmware joins each into
+    /// the device node so it processes multicast on that group.
+    pub fn dev_group_keys(&self) -> impl Iterator<Item = [u8; items::GROUP_KEY_LEN]> + '_ {
+        self.device.group_keys.iter().map(|entry| entry.key)
     }
 
     /// The device identity's provisioned peer public keys. The firmware
@@ -4637,7 +4801,14 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
 
     /// Whether this device serves the MeshCore properties.
     fn has_meshcore(&self) -> bool {
-        self.config.mac_node && self.config.meshcore_forwarder
+        #[cfg(any(not(target_os = "none"), feature = "meshcore-forwarder"))]
+        {
+            self.config.mac_node && self.config.meshcore_forwarder
+        }
+        #[cfg(all(target_os = "none", not(feature = "meshcore-forwarder")))]
+        {
+            false
+        }
     }
 
     /// The LAN bearer's configuration as stored. Whether the bearer
@@ -4677,7 +4848,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
 
     /// Whether this device has a LAN bearer at all.
     fn has_lan_bearer(&self) -> bool {
-        match self.config.lan_bearer {
+        match self.config.lan_bearer() {
             crate::LanBearerRole::None => false,
             crate::LanBearerRole::Forwarding => self.config.mac_node,
             crate::LanBearerRole::Phy => true,
@@ -4687,7 +4858,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// Whether this device forwards between its LAN bearer and its radio,
     /// and so has the bearer's switch, ingress limit, and counters.
     fn forwards_lan_bearer(&self) -> bool {
-        self.config.mac_node && self.config.lan_bearer == crate::LanBearerRole::Forwarding
+        self.config.mac_node && self.config.lan_bearer() == crate::LanBearerRole::Forwarding
     }
 
     /// Whether this device serves the LAN bearer property `key`.
@@ -4741,6 +4912,48 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.reconcile_station_unannounced();
         self.announce_status(reason, emit);
         self.apply_radio()
+    }
+
+    /// How a delegated ack of a reception described by `info` reaches the
+    /// air. An immediate acknowledgment of a frame heard off the air, its
+    /// signal measured, skips the channel check until the acknowledgment
+    /// deadline after that frame ended (UEP-0012 § Immediate
+    /// Acknowledgment); one of a frame from a bearer senses the channel, and
+    /// waits while it is left to another's acknowledgment, since nothing
+    /// would send a refused one again.
+    fn delegated_ack_cad(&self, info: &RadioRxInfo, now_ms: u64) -> CadPolicy {
+        let settings = &self.device.settings;
+        let (d_ack_ms, deadline_ms) =
+            lora_ack_timing_ms(settings.sf, settings.bw_hz, settings.cr_denom);
+        if info.self_tx || info.rssi_dbm.is_none() {
+            return CadPolicy::RetryFor {
+                timeout_ms: d_ack_ms,
+            };
+        }
+        CadPolicy::SkipUntil {
+            deadline_ms: info
+                .rx_end_ms
+                .unwrap_or(now_ms)
+                .saturating_add(u64::from(deadline_ms)),
+        }
+    }
+
+    /// How a host frame that may skip CCA until `until`, on the 32-bit
+    /// reception clock, reaches the air when asked at `now_ms`. The time
+    /// has passed once the clock reaches it, and also when it lies further
+    /// ahead than a maximum-size frame's airtime: no reception a host can
+    /// have heard of ends that late, so such a time is from before a
+    /// reboot, or from another device.
+    fn nocca_until(&self, until: u32, now_ms: u64) -> CadPolicy {
+        // The reception clock is the radio's, cut to its low 32 bits.
+        let ahead_ms = until.wrapping_sub(now_ms as u32);
+        if ahead_ms == 0 || ahead_ms > self.airtime_ms(MAX_MTU) {
+            CadPolicy::Gate
+        } else {
+            CadPolicy::SkipUntil {
+                deadline_ms: now_ms + u64::from(ahead_ms),
+            }
+        }
     }
 
     /// The airtime of a `frame_len`-octet frame at the live modulation
@@ -4810,8 +5023,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     prop::PHY_LORA_CR => self.device.settings.cr_denom = saved.settings.cr_denom,
                     // Kept by the device's own store instead, and left as
                     // they are.
-                    prop::DEV_CHANNEL_KEYS | prop::DEV_PEERS if self.held.is_some() => {}
-                    prop::DEV_CHANNEL_KEYS => self.device.channel_keys = saved.dev_channel_keys,
+                    prop::DEV_GROUP_KEYS | prop::DEV_PEERS if self.held.is_some() => {}
+                    prop::DEV_GROUP_KEYS => self.device.group_keys = saved.dev_group_keys,
                     prop::DEV_PEERS => self.device.peers = saved.dev_peers,
                     prop::DEV_ADMINS => self.device.admins = saved.dev_admins,
                     #[cfg(feature = "node-msg")]
@@ -4911,6 +5124,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     prop::TEST_MESSAGE_ALERTS => {
                         self.device.test_message_alerts = saved.test_message_alerts
                     }
+                    #[cfg(feature = "communicator")]
+                    prop::REFUSE_STRANGERS => self.device.refuse_strangers = saved.refuse_strangers,
                     prop::PHY_DUTY_LIMIT => self.config.duty.set_limit(saved.duty_limit),
                     prop::TZ_RULE => self.device.tz_rule = saved.tz_rule.clone(),
                     prop::TIME_24H => self.device.time_24h = saved.time_24h,
@@ -5300,7 +5515,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     ///
     /// The caller has already established what this binding requires and
     /// the session cannot see: that the packet arrived by unicast or
-    /// blind unicast, that its source is authenticated, and that the
+    /// group unicast, that its source is authenticated, and that the
     /// source key is listed in `PROP_DEV_ADMINS`. Everything else the
     /// binding changes is here—the property surface an administrator
     /// reaches, the commands it may not use, and the fact that responses
@@ -5325,7 +5540,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// `from`, a listed administrator when `listed_admin` is set.
     ///
     /// The caller has established that the packet arrived by unicast or
-    /// blind unicast and that its source is authenticated, as for
+    /// group unicast and that its source is authenticated, as for
     /// [`Session::handle_admin_frame`]. A requester that is the identity
     /// in `PROP_HOST_KEY` may also set that property to empty—a host
     /// revoking a radio it left behind—whether or not it is an
@@ -5437,19 +5652,50 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             Binding::Local => true,
             Binding::Admin => admin_writable(key),
             Binding::Host => false,
-            Binding::Device => device_writable(key),
+            Binding::Device => device_writable(key) && self.limits_allow(limited_at(key)),
         }
     }
 
-    /// Whether the binding of the frame in flight may insert into or
-    /// remove from `key`.
-    fn binding_listable(&self, key: u32) -> bool {
+    /// Whether the binding of the frame in flight may insert `item` into
+    /// `key` (`insert`) or remove the item it selects.
+    fn binding_listable(&self, key: u32, item: &[u8], insert: bool) -> bool {
         match self.binding {
             Binding::Local => true,
             Binding::Admin => admin_writable(key),
             Binding::Host => false,
-            Binding::Device => device_writable(key),
+            Binding::Device => device_writable(key) && self.limits_allow_item(key, item, insert),
         }
+    }
+
+    /// Whether the limits let the device's own interface reach what they
+    /// cover from `at` up: a write it sends, or a switch on the device
+    /// itself.
+    fn limits_allow(&self, at: u8) -> bool {
+        #[cfg(feature = "limits")]
+        return self.limits.allows(at);
+        #[cfg(not(feature = "limits"))]
+        {
+            let _ = at;
+            true
+        }
+    }
+
+    /// [`limits_allow`](Self::limits_allow) for an insert or a remove.
+    /// While the peers are limited, saving a peer already saved goes
+    /// ahead, as does saving the one a Meet exchange admitted.
+    fn limits_allow_item(&self, key: u32, item: &[u8], insert: bool) -> bool {
+        #[cfg(feature = "limits")]
+        if key == prop::DEV_PEERS && insert {
+            // An item that is no key is the insert's to refuse.
+            return match <&[u8; items::PUBLIC_KEY_LEN]>::try_from(item) {
+                Ok(peer) => self
+                    .limits
+                    .admits_peer(peer, self.device.peers.contains(peer)),
+                Err(_) => true,
+            };
+        }
+        let _ = (item, insert);
+        self.limits_allow(limited_at(key))
     }
 
     /// A new window from the reader of the UART link the frame in flight
@@ -5503,6 +5749,16 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             {
                 let _ = self.take_uart_window(payload.value);
             }
+            return None;
+        }
+        // What erases, rolls back or replaces what the device keeps waits
+        // for the PIN at the device's own interface.
+        #[cfg(feature = "limits")]
+        if self.binding == Binding::Device
+            && let Some(command) = received.command()
+            && !self.limits.allows(command_limited_at(command))
+        {
+            self.complete(tid, Status::NOT_PERMITTED, emit);
             return None;
         }
         match received.command() {
@@ -5674,9 +5930,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 }
             }
             // Announce now. The options are validated here, including
-            // resolving a named channel to the key the node addresses it
-            // by; whether the announcement can be queued at all is the
-            // platform's answer, since the node lives behind it.
+            // resolving the group the request names to the key the node
+            // addresses it by; whether the announcement can be queued at
+            // all is the platform's answer, since the node lives behind it.
             Some(Cmd::Announce) => {
                 if !self.config.dev_identity {
                     self.complete(tid, Status::UNIMPLEMENTED, emit);
@@ -5689,12 +5945,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                         return None;
                     }
                 };
-                let channel_key = match request.channel {
+                let group_key = match request.group {
                     None => None,
-                    Some(identifier) => match self.channel_key_for(&identifier) {
+                    Some(short_id) => match self.group_key_for(&short_id) {
                         Some(key) => Some(key),
                         None => {
-                            self.complete(tid, Status::CHANNEL_NOT_FOUND, emit);
+                            self.complete(tid, Status::GROUP_NOT_FOUND, emit);
                             return None;
                         }
                     },
@@ -5705,7 +5961,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                         kind: request.kind,
                         flood_hops: request.flood_hops,
                         full_source: request.full_source,
-                        channel_key,
+                        group_key,
                     },
                 })
             }
@@ -5813,7 +6069,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     // for, and no ack.
                     let original = identity
                         .and_then(|identity| self.host.queue.seq_for_identity(&identity))?;
-                    ack.and_then(|plan| self.stage_ack(plan, Some(original), now_ms))
+                    let cad = self.delegated_ack_cad(info, now_ms);
+                    ack.and_then(|plan| self.stage_ack(plan, Some(original), cad, now_ms))
                 }
                 verdict => {
                     // An unauthenticated frame reaches the queue on the
@@ -5863,7 +6120,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                         silent,
                         depth: self.host.queue.len,
                     });
-                    ack.and_then(|plan| self.stage_ack(plan, Some(seq), now_ms))
+                    let cad = self.delegated_ack_cad(info, now_ms);
+                    ack.and_then(|plan| self.stage_ack(plan, Some(seq), cad, now_ms))
                 }
             };
         }
@@ -5876,20 +6134,27 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             snr_cb: info.snr_cb,
         };
         // The flags byte costs five bytes a frame, so a live delivery
-        // only grows to the buffered layout when it has something to say
-        //—which today means the frame is one the device sent itself.
-        let mut rx_meta = [0u8; BufferedRxMeta::WIRE_LEN];
-        let meta_len = if info.self_tx {
+        // only grows to the buffered layout when it has something to say:
+        // the frame is one the device sent itself, or one it heard off
+        // the air and can say when that ended.
+        let mut rx_meta = [0u8; BufferedRxMeta::MAX_WIRE_LEN];
+        let rx_end_ms = info
+            .rx_end_ms
+            .filter(|_| !info.self_tx && info.rssi_dbm.is_some());
+        let meta_len = if info.self_tx || rx_end_ms.is_some() {
             BufferedRxMeta {
                 rx,
-                flags: RX_FLAG_SELF_TX,
+                flags: if info.self_tx { RX_FLAG_SELF_TX } else { 0 },
                 age_s: 0,
+                // The reception clock is the radio's, cut to its low 32
+                // bits.
+                rx_end_ms: rx_end_ms.map(|ms| ms as u32),
             }
             .encode(&mut rx_meta)
         } else {
             rx.encode(&mut rx_meta)
         }
-        .expect("buffer sized with WIRE_LEN");
+        .expect("buffer sized with MAX_WIRE_LEN");
         if let Ok(len) = frame::str_recv(
             &mut self.scratch,
             stream::PHY_RAW,
@@ -5929,80 +6194,89 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         let scratch = &mut self.scratch[..data.len()];
         scratch.copy_from_slice(data);
 
-        // Establish the frame's keys, destination, and source peer. A blind
-        // unicast is opened while its candidate channels are tried, and
-        // brings its body range and the key of the channel that opened it
+        // Establish the frame's keys, destination, and source peer. A group
+        // unicast is opened while its candidate groups are tried, and
+        // brings its body range and the key of the group that opened it
         // along.
-        let (keys, peer_index, blind_addr, opened) = match packet_type {
+        // A source hint may name several provisioned peers; each one's keys
+        // are tried, every attempt from the wire bytes, and the first that
+        // opens the frame names its source.
+        let (keys, peer_index, address_block, body_range, group) = match packet_type {
             PacketType::Unicast | PacketType::UnicastAckReq => {
                 if header.dst != Some(host_hint) {
                     return SecureRx::Plain;
                 }
-                let Some(index) = self.host.peer_keys.resolve_source(&header.source, data) else {
+                let Some(source) = SourceId::read(&header.source, data) else {
                     return SecureRx::Plain;
                 };
-                let entry = &self.host.peer_keys.entries[index]
-                    .as_ref()
-                    .expect("resolved index is populated")
-                    .entry;
-                (
-                    PairwiseKeys {
-                        k_enc: entry.k_enc,
-                        k_mic: entry.k_mic,
-                    },
-                    index,
-                    None,
-                    None,
-                )
+                let engine = &self.engine;
+                let peer_keys = &self.host.peer_keys;
+                let Some(opened) = peer_keys.candidates(&source).find_map(|index| {
+                    scratch.copy_from_slice(data);
+                    let keys = peer_keys.pairwise(index);
+                    engine
+                        .open_packet(scratch, &header, &keys, None)
+                        .ok()
+                        .map(|body_range| (keys, index, None, body_range, None))
+                }) else {
+                    return SecureRx::Plain;
+                };
+                opened
             }
-            PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => {
-                // BUAR/BUNI require the channel key both to reveal the
-                // concealed addressing and to form the combined blind
-                // payload keys. Distinct keys share identifiers, so each
+            PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => {
+                // GUNI/GUAR require the group key both to reveal the
+                // concealed addressing and to form the combined group
+                // unicast payload keys. Distinct keys share hints, so each
                 // matching one is tried, every attempt from the wire bytes.
-                let Some(channel) = header.channel else {
+                let Some(hint) = header.group else {
                     return SecureRx::Plain;
                 };
                 let mut opened = None;
-                for candidate in self.host.channel_keys.iter() {
-                    if candidate.channel_id() != channel.0 {
+                for candidate in self.host.group_keys.iter() {
+                    if candidate.group_hint() != hint.0 {
                         continue;
                     }
                     scratch.copy_from_slice(data);
-                    let channel_keys = self.engine.derive_channel_keys(&ChannelKey(candidate.key));
+                    let group_keys = self.engine.derive_group_keys(&GroupKey(candidate.key));
                     let Ok(addr) = self
                         .engine
-                        .decrypt_blind_addr(scratch, &header, &channel_keys)
+                        .decrypt_address_block(scratch, &header, &group_keys)
                     else {
                         continue;
                     };
                     if addr.dst != host_hint {
                         continue;
                     }
-                    // The decrypted address block lives in the scratch copy.
-                    let Some(index) = self.host.peer_keys.resolve_source(&addr.source, scratch)
-                    else {
+                    // The decrypted address block lives in the scratch copy,
+                    // which a failed open may rewrite: the source is read
+                    // out first, and each candidate opens a fresh copy with
+                    // the address block decrypted again.
+                    let Some(source) = SourceId::read(&addr.source, scratch) else {
                         continue;
                     };
-                    let entry = &self.host.peer_keys.entries[index]
-                        .as_ref()
-                        .expect("resolved index is populated")
-                        .entry;
-                    let pairwise = PairwiseKeys {
-                        k_enc: entry.k_enc,
-                        k_mic: entry.k_mic,
-                    };
-                    let keys = self.engine.derive_blind_keys(&pairwise, &channel_keys);
-                    if let Ok(body_range) =
-                        self.engine
+                    let engine = &self.engine;
+                    let peer_keys = &self.host.peer_keys;
+                    opened = peer_keys.candidates(&source).find_map(|index| {
+                        scratch.copy_from_slice(data);
+                        let addr = engine
+                            .decrypt_address_block(scratch, &header, &group_keys)
+                            .ok()?;
+                        let keys = engine
+                            .derive_group_unicast_keys(&peer_keys.pairwise(index), &group_keys);
+                        engine
                             .open_packet(scratch, &header, &keys, Some(&addr.addr))
-                    {
-                        opened = Some((
-                            keys,
-                            index,
-                            Some(addr.addr),
-                            Some((body_range, ChannelKey(candidate.key))),
-                        ));
+                            .ok()
+                            .map(|body_range| {
+                                (
+                                    keys,
+                                    index,
+                                    Some(addr.addr),
+                                    body_range,
+                                    Some(GroupKey(candidate.key)),
+                                )
+                            })
+                    });
+                    if opened.is_some() {
                         break;
                     }
                 }
@@ -6011,34 +6285,34 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 };
                 opened
             }
-            // Multicast the device holds the channel key for is
+            // Multicast the device holds the group key for is
             // authenticated for queue-local duplicate coalescing, and no
             // ack is ever delegated (multicast never requests one). The
             // exception is a message that must be signed to be shown,
             // whose cue a provisioned signer's replay window decides.
             // Broadcast and MAC acks carry no counter at all.
             PacketType::Multicast => {
-                let Some(channel) = header.channel else {
+                let Some(hint) = header.group else {
                     return SecureRx::Plain;
                 };
-                // Each key sharing the identifier is tried; a failed open
-                // leaves the scratch copy as it was.
+                // Each key sharing the hint is tried; a failed open leaves
+                // the scratch copy as it was.
                 let engine = &self.engine;
-                let Some((channel_key, commitment, body_range)) = self
+                let Some((group_key, group_id, body_range)) = self
                     .host
-                    .channel_keys
+                    .group_keys
                     .iter()
-                    .filter(|candidate| candidate.channel_id() == channel.0)
+                    .filter(|candidate| candidate.group_hint() == hint.0)
                     .find_map(|candidate| {
-                        let derived = engine.derive_channel_keys(&ChannelKey(candidate.key));
-                        let channel_pairwise = PairwiseKeys {
+                        let derived = engine.derive_group_keys(&GroupKey(candidate.key));
+                        let group_pairwise = PairwiseKeys {
                             k_enc: derived.k_enc,
                             k_mic: derived.k_mic,
                         };
                         engine
-                            .open_packet(scratch, &header, &channel_pairwise, None)
+                            .open_packet(scratch, &header, &group_pairwise, None)
                             .ok()
-                            .map(|body_range| (candidate.key, derived.commitment, body_range))
+                            .map(|body_range| (candidate.key, derived.group_id, body_range))
                     })
                 else {
                     return SecureRx::Plain;
@@ -6061,19 +6335,19 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     };
                 }
                 // Matched against the key that actually authenticated the
-                // frame, never against the two-octet on-wire identifier:
-                // identifiers collide, and a collision must neither mute
-                // the wrong channel nor pass for `EMERGENCY`.
-                let channel_key = ChannelKey(channel_key);
-                // Verified only where the well-known channels' rules read it,
+                // frame, never against the two-octet group hint: hints
+                // collide, and a collision must neither mute the wrong
+                // group nor pass for `EMERGENCY`.
+                let group_key = GroupKey(group_key);
+                // Verified only where the well-known groups' rules read it,
                 // which spends the verification budget on nothing else.
                 let signed = self.well_known.frame_signature_required(
                     packet_type,
-                    Some(&channel_key),
+                    Some(&group_key),
                     &self.scratch[body_range.clone()],
                 ) && self.signed_multicast_cues(
                     &header,
-                    &commitment,
+                    &group_id,
                     sec_info.frame_counter,
                     mic,
                     now_ms,
@@ -6084,12 +6358,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 // attention unless the operator asked to hear them, whether
                 // or not it earns a cue of its own.
                 let silent = readable.is_some_and(|message| message.test_body)
-                    && self.well_known.is_emergency(&channel_key)
+                    && self.well_known.is_emergency(&group_key)
                     && !self.device.test_message_alerts;
                 let cue = readable.is_some()
                     && !silent
-                    && admitted(&self.well_known, &header, &channel_key, signed, payload)
-                    && !self.channel_muted(&channel_key.0);
+                    && admitted(&self.well_known, &header, &group_key, signed, payload)
+                    && !self.group_muted(&group_key.0);
                 return SecureRx::New {
                     ack: None,
                     identity: Some(identity),
@@ -6100,17 +6374,6 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             _ => return SecureRx::Plain,
         };
 
-        // Authenticate (and decrypt, in the scratch copy).
-        let (body_range, channel) = match opened {
-            Some((body_range, channel)) => (body_range, Some(channel)),
-            None => match self
-                .engine
-                .open_packet(scratch, &header, &keys, blind_addr.as_ref())
-            {
-                Ok(body_range) => (body_range, None),
-                Err(_) => return SecureRx::Plain,
-            },
-        };
         let Some(sec_info) = header.sec_info else {
             return SecureRx::Plain;
         };
@@ -6124,7 +6387,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             // The frame just opened with these inputs, so this cannot fail.
             let full_mac = self
                 .engine
-                .packet_tag(&keys.k_mic, &header, scratch, blind_addr.as_ref())
+                .packet_tag(&keys.k_mic, &header, scratch, address_block.as_ref())
                 .unwrap_or_default();
             // Routed from what this frame teaches, exactly as the MAC
             // routes an ack from the route the frame just taught it. A
@@ -6137,13 +6400,13 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if let Some(plan) = plan.as_mut() {
             plan.replay = identity.map(|identity| (peer_index, identity));
         }
-        // A blind unicast is held to its channel's rules; its pairwise MIC
+        // A group unicast is held to its group's rules; its pairwise MIC
         // names the sender, so no signature is read.
         let payload = &scratch[body_range];
         let readable = readable_message(payload).is_some()
-            && channel
+            && group
                 .as_ref()
-                .is_none_or(|channel| admitted(&self.well_known, &header, channel, false, payload));
+                .is_none_or(|group| admitted(&self.well_known, &header, group, false, payload));
         let muted = self.host.muted_peers.contains(
             &self.host.peer_keys.entries[peer_index]
                 .as_ref()
@@ -6193,7 +6456,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     }
 
     /// Whether a multicast that must be signed to be shown, opened in
-    /// `scratch` under the channel whose commitment is `channel`, may cue.
+    /// `scratch` under the group whose ID is `group_id`, may cue.
     ///
     /// Its signature must verify against a key the device holds: a
     /// provisioned peer's, or a full source key on the wire. A
@@ -6207,22 +6470,46 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     fn signed_multicast_cues(
         &mut self,
         header: &PacketHeader,
-        channel: &ChannelCommitment,
+        group_id: &GroupId,
         counter: u32,
         mic: &[u8],
         now_ms: u64,
     ) -> bool {
         let frame = &self.scratch[..header.total_len];
-        let Some((peer, key)) = self.host.peer_keys.resolve_signer(&header.source, frame) else {
+        let Some(source) = SourceId::read_opened(&header.source, frame) else {
             return false;
         };
-        if !self.signatures.spend(now_ms)
-            || !self
+        // A full key names its signer whether or not it is provisioned. A
+        // hint names only provisioned peers, possibly several, and the
+        // first whose key verifies the signature is the signer. Each
+        // verification spends the budget.
+        let peer_keys = &self.host.peer_keys;
+        let stranger = match source {
+            SourceId::Key(key) if peer_keys.candidates(&source).next().is_none() => {
+                Some((None, key))
+            }
+            _ => None,
+        };
+        let tries = peer_keys
+            .candidates(&source)
+            .map(|index| (Some(index), peer_keys.public_key(index)))
+            .chain(stranger);
+        let mut signer = None;
+        for (peer, key) in tries {
+            if !self.signatures.spend(now_ms) {
+                return false;
+            }
+            if self
                 .signatures
-                .verifies(header, frame, &PublicKey(key), channel)
-        {
-            return false;
+                .verifies(header, frame, &PublicKey(key), group_id)
+            {
+                signer = Some(peer);
+                break;
+            }
         }
+        let Some(peer) = signer else {
+            return false;
+        };
         let Some(index) = peer else {
             return true;
         };
@@ -6244,12 +6531,20 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// single-transmit radio path, and the duty limiter. Returns the
     /// transmit effect, or `None` when any gate refuses (the frame then
     /// simply remains unacknowledged). `ack_for` names the queue entry
-    /// that earns `RX_FLAG_ACKED` when the transmission completes.
-    fn stage_ack(&mut self, plan: AckPlan, ack_for: Option<u16>, now_ms: u64) -> Option<Effect> {
+    /// that earns `RX_FLAG_ACKED` when the transmission completes, and
+    /// `cad` how it reaches the air.
+    fn stage_ack(
+        &mut self,
+        plan: AckPlan,
+        ack_for: Option<u16>,
+        cad: CadPolicy,
+        now_ms: u64,
+    ) -> Option<Effect> {
         if !self.host.auto_ack || !self.session.pending.is_empty() {
             return None;
         }
-        // Includes a full trace/source route, flood allowance, and regions.
+        // Includes a full trace/source route and flood allowance. Like any
+        // ack, it carries no Region option.
         let mut buf = [0u8; 96];
         // Sealing fills the tag half.
         let mut placeholder = [0u8; 8];
@@ -6262,11 +6557,15 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if let AckReturn::Source(hints) = &plan.route {
             builder = builder.source_route(hints);
         }
+        // Dynamic, so outside the ack tag.
+        if plan.marks.retry() != 0 {
+            builder = builder.option(
+                OptionNumber::RouteRetry,
+                umsh_core::route_retry_value(plan.marks.retry()),
+            );
+        }
         if plan.traced() {
             builder = builder.trace();
-        }
-        for region in &plan.regions {
-            builder = builder.region_code(*region);
         }
         // The device has no operator callsign, so its ack carries no static
         // option and its tag's AAD is the ack's FCF and the terminator. A
@@ -6296,11 +6595,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 power: TxPower::Default,
                 autonomous: true,
                 ack_for,
-                // Delegated acks are immediate MAC acks: the channel was
-                // clear when the acknowledged frame ended, and the ACK
-                // protection interval reserves this window for them
-                // (channel-access.md § Immediate ACK Transmission).
-                nocca: true,
+                cad,
             })
             .ok()?;
         if let Some((peer_index, identity)) = plan.replay
@@ -6559,6 +6854,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         // for the device private key, not even whether one is
         // configured (spec §PROP_DEV_PRIVATE_KEY).
         if (key == prop::BLE_PAIRING_PIN && self.config.ble_pin) || key == prop::DEV_PRIVATE_KEY {
+            self.complete(tid, Status::UNIMPLEMENTED, emit);
+            return None;
+        }
+        // Nor whether there is a PIN.
+        #[cfg(feature = "limits")]
+        if key == prop::LIMITS_PIN {
             self.complete(tid, Status::UNIMPLEMENTED, emit);
             return None;
         }
@@ -6823,6 +7124,24 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.device.test_message_alerts
     }
 
+    /// `PROP_REFUSE_STRANGERS`.
+    #[cfg(feature = "communicator")]
+    pub fn refuse_strangers(&self) -> bool {
+        self.device.refuse_strangers
+    }
+
+    /// Whether the device refuses senders it has not accepted:
+    /// `PROP_REFUSE_STRANGERS`, or limits that cover its peers. Derived,
+    /// never written back to the property.
+    #[cfg(feature = "communicator")]
+    pub fn refuses_strangers(&self) -> bool {
+        #[cfg(feature = "limits")]
+        if self.limits.level() >= limit_level::SUPERVISED {
+            return true;
+        }
+        self.device.refuse_strangers
+    }
+
     /// `PROP_KEYBOARD_AIDS`, as [`keyboard_aids`] flags.
     #[cfg(feature = "keyboard")]
     pub fn keyboard_aids(&self) -> u8 {
@@ -6956,14 +7275,16 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
 
     /// Flip `PROP_PHY_ENABLED` from the device's physical controls.
     /// The caller must apply the returned radio effect as for a host write.
-    pub fn toggle_radio(&mut self, emit: &mut dyn FnMut(&[u8])) -> (bool, Effect) {
+    ///
+    /// `None` while the limits cover the switch.
+    pub fn toggle_radio(&mut self, emit: &mut dyn FnMut(&[u8])) -> Option<(bool, Effect)> {
         self.toggle_device_flag(
             true,
             prop::PHY_ENABLED,
             |device| &mut device.settings.enabled,
             emit,
-        );
-        (self.device.settings.enabled, self.apply_radio())
+        )?;
+        Some((self.device.settings.enabled, self.apply_radio()))
     }
 
     /// Flip `PROP_GNSS_ENABLED` from the device itself—a button on a
@@ -7002,10 +7323,13 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// Step `PROP_MAC_REPEATER_MODE` from the device itself: off,
     /// adaptive, on, and around again.
     ///
-    /// Every device carries the repeater, so this never refuses—the
-    /// return is whether the node now forwards rather than an
-    /// availability answer.
+    /// Every device carries the repeater, so this refuses only while the
+    /// limits cover it, with `None`. Otherwise the return is whether the
+    /// node now forwards rather than an availability answer.
     pub fn toggle_repeater(&mut self, emit: &mut dyn FnMut(&[u8])) -> Option<bool> {
+        if !self.limits_allow(limited_at(prop::MAC_REPEATER_MODE)) {
+            return None;
+        }
         let mode = match self.device.repeater_mode {
             repeater_mode::OFF => repeater_mode::ADAPTIVE,
             repeater_mode::ADAPTIVE => repeater_mode::ON,
@@ -7093,13 +7417,17 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     }
 
     /// Join a stored network and hold it, from the device's own menu.
-    /// Announced, since no host asked for it.
+    /// Announced, since no host asked for it. Refused with
+    /// `STATUS_NOT_PERMITTED` while the limits cover it.
     #[cfg(feature = "wifi")]
     pub fn choose_wifi_network(
         &mut self,
         ssid: &[u8],
         emit: &mut dyn FnMut(&[u8]),
     ) -> Result<(), Status> {
+        if !self.limits_allow(limited_at(prop::WIFI_NETWORK)) {
+            return Err(Status::NOT_PERMITTED);
+        }
         if ssid.is_empty() {
             return Err(Status::ITEM_NOT_FOUND);
         }
@@ -7265,6 +7593,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// host did not command—none of these properties otherwise moves
     /// behind the host's back, but a switch someone can flip is exactly a
     /// thing that does.
+    ///
+    /// `None`, and nothing flipped, where the switch is unavailable or the
+    /// limits cover it: the switch is the device's own interface too.
     fn toggle_device_flag(
         &mut self,
         available: bool,
@@ -7272,7 +7603,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         pick: fn(&mut DeviceDomain) -> &mut bool,
         emit: &mut dyn FnMut(&[u8]),
     ) -> Option<bool> {
-        if !available {
+        if !available || !self.limits_allow(limited_at(key)) {
             return None;
         }
         let flag = pick(&mut self.device);
@@ -7391,31 +7722,26 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             self.respond_battery(tid, sample.snapshot, emit);
             return;
         }
-        if key == prop::BATTERY_GAUGE_CONFIG {
-            let mut bytes = [0; umsh_ulcp::battery_gauge_config::MAX_ENCODED];
-            match sample.gauge_config.and_then(|v| v.encode(&mut bytes)) {
-                Ok(len) => self.send_prop_is(tid, key, &bytes[..len], emit),
-                Err(status) => self.complete(tid, status, emit),
+        const CONFIG: usize = umsh_ulcp::battery_gauge_config::MAX_ENCODED;
+        const TELEMETRY: usize = umsh_ulcp::battery_gauge_telemetry::MAX_ENCODED;
+        const SIZE: usize = if CONFIG >= TELEMETRY {
+            CONFIG
+        } else {
+            TELEMETRY
+        };
+        let mut bytes = [0; SIZE];
+        let encoded = match key {
+            prop::BATTERY_GAUGE_CONFIG => sample.gauge_config.and_then(|v| v.encode(&mut bytes)),
+            prop::BATTERY_GAUGE_TELEMETRY => {
+                sample.gauge_telemetry.and_then(|v| v.encode(&mut bytes))
             }
-            return;
-        }
-        if key == prop::BATTERY_GAUGE_TELEMETRY {
-            let mut bytes = [0; umsh_ulcp::battery_gauge_telemetry::MAX_ENCODED];
-            match sample.gauge_telemetry.and_then(|v| v.encode(&mut bytes)) {
-                Ok(len) => self.send_prop_is(tid, key, &bytes[..len], emit),
-                Err(status) => self.complete(tid, status, emit),
-            }
-            return;
-        }
-        match sample.get(key) {
-            Ok(None) => self.send_prop_is(tid, key, &[], emit),
-            Ok(Some(value)) => {
-                let mut bytes = [0; 5];
-                match value.encode(key, &mut bytes) {
-                    Ok(len) => self.send_prop_is(tid, key, &bytes[..len], emit),
-                    Err(status) => self.complete(tid, status, emit),
-                }
-            }
+            _ => sample.get(key).and_then(|value| match value {
+                Some(v) => v.encode(key, &mut bytes[..5]),
+                None => Ok(0),
+            }),
+        };
+        match encoded {
+            Ok(len) => self.send_prop_is(tid, key, &bytes[..len], emit),
             Err(status) => self.complete(tid, status, emit),
         }
     }
@@ -7608,6 +7934,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             flags: RX_FLAG_BUFFERED | if entry.acked { RX_FLAG_ACKED } else { 0 },
             age_s: u32::try_from(now_ms.saturating_sub(entry.rx_time_ms) / 1000)
                 .unwrap_or(u32::MAX),
+            // A queued frame's reception is long over: nothing answers it
+            // without sensing.
+            rx_end_ms: None,
         }
         .encode(&mut rx_meta)
         .expect("buffer sized with WIRE_LEN");
@@ -7648,7 +7977,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         let mut state = SavedState::capture(&self.device, self.config.duty.limit(), self.dev_key);
         if self.held.is_some() {
             state.dev_peers = DevPeerTable::default();
-            state.dev_channel_keys = ChannelKeyTable::default();
+            state.dev_group_keys = GroupKeyTable::default();
         }
         state
     }
@@ -7667,7 +7996,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// rejected`] for what the device reports when none decodes.
     pub fn restore_at_boot(&mut self, bytes: &[u8]) -> Result<Effect, SnapshotError> {
         let mut saved = SavedState::decode(&self.config, bytes)?;
-        saved.derive_channel_ids(&self.engine);
+        saved.derive_short_group_ids(&self.engine);
         self.saved = Some(saved);
         self.apply_saved_device();
         Ok(self.apply_radio())
@@ -7869,7 +8198,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         self.dev_key_persisted = Some(public_key);
     }
 
-    /// Keep `PROP_DEV_PEERS` and `PROP_DEV_CHANNEL_KEYS` out of the
+    /// Keep `PROP_DEV_PEERS` and `PROP_DEV_GROUP_KEYS` out of the
     /// snapshot, as a device does whose own store keeps them as they
     /// change (spec §Lists Held by the Device's Store). Called once at
     /// boot, before any host command.
@@ -7877,11 +8206,11 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// `stored` is the record the store keeps, as
     /// [`Session::lists_to_keep`] laid it out, and the lists take its
     /// values. With none they take their post-reset values: no peers, and
-    /// `defaults` for the channel keys. `CMD_RESTORE` leaves them alone;
+    /// `defaults` for the group keys. `CMD_RESTORE` leaves them alone;
     /// `CMD_RST` returns them to the store's copy.
     pub fn hold_lists(
         &mut self,
-        defaults: &'static [[u8; items::CHANNEL_KEY_LEN]],
+        defaults: &'static [[u8; items::GROUP_KEY_LEN]],
         stored: Option<&[u8]>,
     ) {
         self.held = Some(Held {
@@ -7920,7 +8249,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// property, other than a list the device's own store keeps.
     pub fn snapshots(&self, key: u32) -> bool {
         is_saved(key)
-            && !(self.held.is_some() && matches!(key, prop::DEV_PEERS | prop::DEV_CHANNEL_KEYS))
+            && !(self.held.is_some() && matches!(key, prop::DEV_PEERS | prop::DEV_GROUP_KEYS))
     }
 
     fn live_lists(&self) -> HeldLists {
@@ -7928,8 +8257,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             peers: self.device.peers,
             ..HeldLists::default()
         };
-        for entry in self.device.channel_keys.iter() {
-            let _ = lists.channel_keys.insert(entry.key);
+        for entry in self.device.group_keys.iter() {
+            let _ = lists.group_keys.insert(entry.key);
         }
         lists
     }
@@ -7941,18 +8270,15 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             return;
         };
         let (peers, keys) = match &held.kept {
-            Some(kept) => (
-                kept.peers,
-                &kept.channel_keys.entries[..kept.channel_keys.len],
-            ),
+            Some(kept) => (kept.peers, &kept.group_keys.entries[..kept.group_keys.len]),
             None => (DevPeerTable::default(), held.defaults),
         };
-        let mut channel_keys = ChannelKeyTable::default();
+        let mut group_keys = GroupKeyTable::default();
         for key in keys {
-            let _ = channel_keys.insert(self.channel_entry(key));
+            let _ = group_keys.insert(self.group_entry(key));
         }
         self.device.peers = peers;
-        self.device.channel_keys = channel_keys;
+        self.device.group_keys = group_keys;
         if let Some(held) = &mut self.held {
             held.changed = false;
         }
@@ -7964,6 +8290,124 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if let Some(held) = &mut self.held {
             held.changed = true;
         }
+    }
+
+    /// Take the limits record the device's store keeps, as
+    /// [`Session::limits_to_keep`] laid it out, at boot and before any
+    /// frame is served. With none, or one it cannot read, nothing is
+    /// limited. A wait that wrong PINs imposed starts over at `now_ms`.
+    #[cfg(feature = "limits")]
+    pub fn hold_limits(&mut self, stored: Option<&[u8]>, now_ms: u64) {
+        self.limits.hold(stored, now_ms);
+        self.bump_dev_domain();
+    }
+
+    /// The limits record to hand the device's store when it has changed
+    /// since the store last took it: at most
+    /// [`LIMITS_RECORD_MAX`](crate::LIMITS_RECORD_MAX) octets laid out in
+    /// `out`. The store keeps it at once; then complete with
+    /// [`Session::note_limits_kept`]. Only `CMD_FACTORY_RESET` erases it.
+    #[cfg(feature = "limits")]
+    pub fn limits_to_keep(&self, out: &mut [u8]) -> Option<usize> {
+        self.limits.to_keep(out)
+    }
+
+    /// The store keeps the limits record as it is now.
+    #[cfg(feature = "limits")]
+    pub fn note_limits_kept(&mut self) {
+        self.limits.kept();
+    }
+
+    /// Apply a deferred `PROP_LIMITS_PIN` write ([`Effect::SetLimitsPin`])
+    /// with a salt from the platform's cryptographic RNG, or `Err` for a
+    /// platform that could not draw one (a removal needs none). True when
+    /// it applied and the record must now be kept
+    /// ([`Session::limits_to_keep`]) before
+    /// [`Session::respond_limits_pin`] answers the writer.
+    pub fn apply_limits_pin(&mut self, tid: u8, salt: Result<[u8; LIMITS_SALT_LEN], ()>) -> bool {
+        #[cfg(not(feature = "limits"))]
+        {
+            let _ = (tid, salt);
+            false
+        }
+        #[cfg(feature = "limits")]
+        self.limits.apply_pin(tid, salt.ok())
+    }
+
+    /// Answer a `PROP_LIMITS_PIN` write that [`Session::apply_limits_pin`]
+    /// applied, once the store has kept the record (`kept`) or refused it.
+    /// A refused record leaves the PIN as it was. Answered with a status
+    /// alone.
+    pub fn respond_limits_pin(&mut self, tid: u8, kept: bool, emit: &mut dyn FnMut(&[u8])) {
+        #[cfg(not(feature = "limits"))]
+        let _ = (tid, kept, emit);
+        #[cfg(feature = "limits")]
+        if let Some(took) = self.limits.settle_pin(tid, kept) {
+            let status = if took {
+                Status::OK
+            } else {
+                Status::INTERNAL_ERROR
+            };
+            self.complete(tid, status, emit);
+        }
+    }
+
+    /// `PROP_LIMITS`: how far the device's own interface is limited, one
+    /// of the [`ids::limits`] levels.
+    #[cfg(feature = "limits")]
+    pub fn limits_level(&self) -> u8 {
+        self.limits.level()
+    }
+
+    /// Whether a PIN is set that lifts the limits. Without one, only a
+    /// binding other than the device's own interface can lift them.
+    #[cfg(feature = "limits")]
+    pub fn limits_pin_set(&self) -> bool {
+        self.limits.pin_set()
+    }
+
+    /// Whether the PIN has been entered at the device's own interface
+    /// since the device last locked.
+    #[cfg(feature = "limits")]
+    pub fn limits_unlocked(&self) -> bool {
+        self.limits.unlocked()
+    }
+
+    /// Enter `pin` at the device's own interface. Right, and the limits
+    /// are lifted until [`Session::limits_relock`]. A wrong PIN is
+    /// counted, and the record changes with the count.
+    #[cfg(feature = "limits")]
+    pub fn limits_unlock(&mut self, pin: &[u8], now_ms: u64) -> Unlock {
+        self.limits.unlock(pin, now_ms)
+    }
+
+    /// Seconds until a PIN is checked again, after too many wrong ones;
+    /// 0 when one would be checked now.
+    #[cfg(feature = "limits")]
+    pub fn limits_wait_s(&self, now_ms: u64) -> u32 {
+        self.limits.wait_s(now_ms)
+    }
+
+    /// The device locked: the limits are back, and an unspent Meet
+    /// admission is gone. Every way the device locks calls this.
+    #[cfg(feature = "limits")]
+    pub fn limits_relock(&mut self) {
+        self.limits.relock();
+    }
+
+    /// A Meet exchange just completed in person with `peer`: the device's
+    /// own interface may save it once, even while the peers are limited.
+    /// Spent by that save, and replaced by the next admission.
+    #[cfg(feature = "limits")]
+    pub fn limits_admit_peer(&mut self, peer: [u8; items::PUBLIC_KEY_LEN]) {
+        self.limits.admit(peer);
+    }
+
+    /// The Meet exchange closed or was canceled without saving the peer
+    /// it admitted.
+    #[cfg(feature = "limits")]
+    pub fn limits_clear_admission(&mut self) {
+        self.limits.clear_admission();
     }
 
     /// Complete a deferred write of the write-only BLE pairing PIN.
@@ -8519,6 +8963,61 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             return None;
         }
+        #[cfg(feature = "limits")]
+        if key == prop::LIMITS {
+            match parse_u8(value) {
+                Ok(level) if level <= limit_level::MAX => {
+                    // Whoever holds the device cannot limit it with no PIN
+                    // to lift the limits by.
+                    if level != limit_level::OFF
+                        && self.binding == Binding::Device
+                        && !self.limits.pin_set()
+                    {
+                        self.complete(tid, Status::INVALID_STATE, emit);
+                        return None;
+                    }
+                    if level != self.limits.level() {
+                        self.limits.set_level(level);
+                        // A level set from elsewhere needs the PIN again.
+                        if self.binding != Binding::Device {
+                            self.limits.relock();
+                        }
+                        // The level decides whom the node refuses.
+                        self.bump_dev_domain();
+                    }
+                    self.send_prop_is(tid, key, &[level], emit);
+                }
+                Ok(_) => self.complete(tid, Status::INVALID_ARGUMENT, emit),
+                Err(status) => self.complete(tid, status, emit),
+            }
+            return None;
+        }
+        // Write-only, and answered with a status alone, so the PIN is
+        // never echoed to the writer nor mirrored to anyone else. Setting
+        // one defers for the salt its digest is taken over.
+        #[cfg(feature = "limits")]
+        if key == prop::LIMITS_PIN {
+            let from_device = self.binding == Binding::Device;
+            // Removing the PIN at the device while it is limited would
+            // leave it with no way to lift them.
+            if value.is_empty() && from_device && self.limits.level() != limit_level::OFF {
+                self.complete(tid, Status::INVALID_STATE, emit);
+                return None;
+            }
+            if !value.is_empty() && !valid_pin(value) {
+                self.complete(tid, Status::INVALID_ARGUMENT, emit);
+                return None;
+            }
+            if !self.limits.stage_pin(tid, value) {
+                self.complete(tid, Status::BUSY, emit);
+                return None;
+            }
+            // A PIN changed from elsewhere is entered anew at the device.
+            if !from_device {
+                self.limits.relock();
+            }
+            return Some(Effect::SetLimitsPin { tid });
+        }
         if key == prop::BLE_PAIRING_PIN {
             if !self.config.ble_pin {
                 self.complete(tid, Status::PROP_NOT_FOUND, emit);
@@ -8743,6 +9242,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             self.device.name[..value.len()].copy_from_slice(value);
             self.device.name_len = value.len();
+            self.bump_dev_domain();
             self.send_prop_is(tid, key, value, emit);
             return Some(Effect::DeviceNameChanged);
         }
@@ -8768,7 +9268,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             PropValue::TooLong => self.complete(tid, Status::OK, emit),
             PropValue::Unimplemented | PropValue::Unknown => {}
         }
-        radio_affecting.then(|| self.apply_radio())
+        if !radio_affecting {
+            return None;
+        }
+        // What a radio advertises about itself names its PHY settings.
+        self.bump_dev_domain();
+        Some(self.apply_radio())
     }
 
     /// Validate and apply a property write. Returns whether the radio
@@ -8842,8 +9347,8 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             // Mute tables name sources; they hold nothing secret and are
             // never validated against the key tables, so an entry naming
             // a source the device cannot resolve is simply inert.
-            prop::HOST_MUTED_CHANNELS => {
-                self.host.muted_channels = MutedChannelTable::parse_table(value)?;
+            prop::HOST_MUTED_GROUPS => {
+                self.host.muted_groups = MutedGroupTable::parse_table(value)?;
                 Ok(false)
             }
             prop::HOST_MUTED_PEERS => {
@@ -8852,19 +9357,19 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             // Key-bearing writes require the transport's security
             // binding (spec §Provisioning Security).
-            prop::HOST_CHANNEL_KEYS => {
+            prop::HOST_GROUP_KEYS => {
                 self.require_secure_link()?;
-                let mut table = ChannelKeyTable::default();
-                for key in items::fixed_items::<{ items::CHANNEL_KEY_LEN }>(value)
+                let mut table = GroupKeyTable::default();
+                for key in items::fixed_items::<{ items::GROUP_KEY_LEN }>(value)
                     .map_err(|_| Status::INVALID_ARGUMENT)?
                 {
                     // Duplicate keys in a set value collapse.
-                    match table.insert(self.channel_entry(key)) {
+                    match table.insert(self.group_entry(key)) {
                         Ok(()) | Err(Status::ALREADY) => {}
                         Err(status) => return Err(status),
                     }
                 }
-                self.host.channel_keys = table;
+                self.host.group_keys = table;
                 Ok(false)
             }
             // Reconcile, not rebuild: the complete value is validated
@@ -8893,18 +9398,18 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 self.host.peer_keys.reconcile(&desired);
                 Ok(false)
             }
-            prop::DEV_CHANNEL_KEYS => {
+            prop::DEV_GROUP_KEYS => {
                 self.require_secure_link()?;
-                let mut table = ChannelKeyTable::default();
-                for key in items::fixed_items::<{ items::CHANNEL_KEY_LEN }>(value)
+                let mut table = GroupKeyTable::default();
+                for key in items::fixed_items::<{ items::GROUP_KEY_LEN }>(value)
                     .map_err(|_| Status::INVALID_ARGUMENT)?
                 {
-                    match table.insert(self.channel_entry(key)) {
+                    match table.insert(self.group_entry(key)) {
                         Ok(()) | Err(Status::ALREADY) => {}
                         Err(status) => return Err(status),
                     }
                 }
-                self.device.channel_keys = table;
+                self.device.group_keys = table;
                 self.change_lists();
                 Ok(false)
             }
@@ -9145,6 +9650,12 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 self.bump_dev_domain();
                 Ok(false)
             }
+            #[cfg(feature = "communicator")]
+            prop::REFUSE_STRANGERS => {
+                self.device.refuse_strangers = parse_bool(value)?;
+                self.bump_dev_domain();
+                Ok(false)
+            }
             #[cfg(feature = "keyboard")]
             prop::KEYBOARD_AIDS => {
                 self.device.keyboard_aids = parse_keyboard_aids(value)?;
@@ -9235,11 +9746,11 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     net::ResolverError::TooMany => Status::NOMEM,
                     _ => Status::INVALID_ARGUMENT,
                 })?;
-                if !resolvers.is_empty() && !self.config.ip.is_some_and(|ip| ip.manual_dns) {
+                if !resolvers.is_empty() && !self.config.ip().is_some_and(|ip| ip.manual_dns) {
                     return Err(Status::UNIMPLEMENTED);
                 }
                 if resolvers.iter().any(|address| address.len() == 16)
-                    && !self.config.ip.is_some_and(|ip| ip.v6)
+                    && !self.config.ip().is_some_and(|ip| ip.v6)
                 {
                     return Err(Status::UNIMPLEMENTED);
                 }
@@ -9264,6 +9775,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             | prop::INTERFACE_TYPE
             | prop::CAPS
             | prop::UPTIME
+            | prop::RESET_REASON
             | prop::PHY_RSSI
             | prop::PHY_MTU
             | prop::PHY_T_FRAME
@@ -9272,6 +9784,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             | prop::HOST_RX_QUEUE_COUNT
             | prop::HOST_RX_QUEUE_DROPPED
             | prop::SAVED => Err(Status::INVALID_ARGUMENT),
+            prop::PANIC_MESSAGE if self.config.panic_message.is_some() => {
+                Err(Status::INVALID_ARGUMENT)
+            }
             prop::BATTERY if self.config.battery.is_some() => Err(Status::INVALID_ARGUMENT),
             prop::MAC_REPEATER_STATE | prop::MAC_REPEATERS_HEARD | prop::PHY_RX_DUTY
                 if self.node_gauges().is_some() =>
@@ -9327,7 +9842,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             #[cfg(feature = "wifi")]
             prop::WIFI_NETWORKS if self.has_station() => {
                 self.require_secure_link()?;
-                let config = self.config.wifi.ok_or(Status::PROP_NOT_FOUND)?;
+                let config = self.config.wifi().ok_or(Status::PROP_NOT_FOUND)?;
                 let next = crate::known_networks::KnownNetworks::replacement(value, |entry| {
                     config.validate_network(entry)
                 })?;
@@ -9353,7 +9868,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if self.refuse_absent_property(tid, key, emit) {
             return None;
         }
-        if !self.binding_listable(key) {
+        if !self.binding_listable(key, item, true) {
             self.complete(tid, Status::NOT_PERMITTED, emit);
             return None;
         }
@@ -9365,7 +9880,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             let result = self.require_secure_link().and_then(|()| {
                 let config = self
                     .config
-                    .wifi
+                    .wifi()
                     .filter(|c| c.station && self.has_station())
                     .ok_or(Status::PROP_NOT_FOUND)?;
                 let stored = self.device.wifi_networks.resolve(item)?;
@@ -9432,15 +9947,15 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             // Key-bearing inserts require the transport's security
             // binding. The emitted digest never contains key material.
-            prop::HOST_CHANNEL_KEYS => {
+            prop::HOST_GROUP_KEYS => {
                 let result = self.require_secure_link().and_then(|()| {
-                    let key: &[u8; items::CHANNEL_KEY_LEN] =
+                    let key: &[u8; items::GROUP_KEY_LEN] =
                         item.try_into().map_err(|_| Status::INVALID_ARGUMENT)?;
-                    let entry = self.channel_entry(key);
-                    self.host.channel_keys.insert(entry).map(|()| entry.id)
+                    let entry = self.group_entry(key);
+                    self.host.group_keys.insert(entry).map(|()| entry.short_id)
                 });
                 match result {
-                    Ok(id) => self.send_prop_inserted(tid, key, &id, emit),
+                    Ok(short_id) => self.send_prop_inserted(tid, key, &short_id, emit),
                     Err(status) => self.complete(tid, status, emit),
                 }
             }
@@ -9459,11 +9974,13 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             // Mute items are reported back verbatim: they name a source,
             // not a key.
-            prop::HOST_MUTED_CHANNELS => {
+            prop::HOST_MUTED_GROUPS => {
                 let result = item
                     .try_into()
                     .map_err(|_| Status::INVALID_ARGUMENT)
-                    .and_then(|tag: &[u8; CHANNEL_TAG_LEN]| self.host.muted_channels.insert(*tag));
+                    .and_then(|short_id: &[u8; SHORT_GROUP_ID_LEN]| {
+                        self.host.muted_groups.insert(*short_id)
+                    });
                 match result {
                     Ok(()) => self.send_prop_inserted(tid, key, item, emit),
                     Err(status) => self.complete(tid, status, emit),
@@ -9481,17 +9998,20 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     Err(status) => self.complete(tid, status, emit),
                 }
             }
-            prop::DEV_CHANNEL_KEYS => {
+            prop::DEV_GROUP_KEYS => {
                 let result = self.require_secure_link().and_then(|()| {
-                    let key: &[u8; items::CHANNEL_KEY_LEN] =
+                    let key: &[u8; items::GROUP_KEY_LEN] =
                         item.try_into().map_err(|_| Status::INVALID_ARGUMENT)?;
-                    let entry = self.channel_entry(key);
-                    self.device.channel_keys.insert(entry).map(|()| entry.id)
+                    let entry = self.group_entry(key);
+                    self.device
+                        .group_keys
+                        .insert(entry)
+                        .map(|()| entry.short_id)
                 });
                 match result {
-                    Ok(id) => {
+                    Ok(short_id) => {
                         self.change_lists();
-                        self.send_prop_inserted(tid, key, &id, emit);
+                        self.send_prop_inserted(tid, key, &short_id, emit);
                     }
                     Err(status) => self.complete(tid, status, emit),
                 }
@@ -9501,10 +10021,16 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     .try_into()
                     .map_err(|_| Status::INVALID_ARGUMENT)
                     .and_then(|public_key: &[u8; items::PUBLIC_KEY_LEN]| {
-                        self.device.peers.insert(*public_key)
+                        self.device.peers.insert(*public_key)?;
+                        Ok(public_key)
                     });
                 match result {
-                    Ok(()) => {
+                    Ok(_public_key) => {
+                        // A Meet admission is good for one save.
+                        #[cfg(feature = "limits")]
+                        if self.binding == Binding::Device {
+                            self.limits.peer_saved(_public_key);
+                        }
                         self.change_lists();
                         self.send_prop_inserted(tid, key, item, emit);
                     }
@@ -9560,7 +10086,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if self.refuse_absent_property(tid, key, emit) {
             return None;
         }
-        if !self.binding_listable(key) {
+        if !self.binding_listable(key, selector, false) {
             self.complete(tid, Status::NOT_PERMITTED, emit);
             return None;
         }
@@ -9620,17 +10146,15 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     Err(status) => self.complete(tid, status, emit),
                 }
             }
-            // The channel-key remove selector is the key itself; the
-            // digest reported back is the derived channel identifier.
-            prop::HOST_CHANNEL_KEYS => {
+            // The group-key remove selector is the key itself; the
+            // digest reported back is the derived short group ID.
+            prop::HOST_GROUP_KEYS => {
                 let result = selector
                     .try_into()
                     .map_err(|_| Status::INVALID_ARGUMENT)
-                    .and_then(|key: &[u8; items::CHANNEL_KEY_LEN]| {
-                        self.host.channel_keys.remove(key)
-                    });
+                    .and_then(|key: &[u8; items::GROUP_KEY_LEN]| self.host.group_keys.remove(key));
                 match result {
-                    Ok(id) => self.send_prop_removed(tid, key, &id, emit),
+                    Ok(short_id) => self.send_prop_removed(tid, key, &short_id, emit),
                     Err(status) => self.complete(tid, status, emit),
                 }
             }
@@ -9649,11 +10173,13 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 }
             }
             // The mute remove selector is the item itself.
-            prop::HOST_MUTED_CHANNELS => {
+            prop::HOST_MUTED_GROUPS => {
                 let result = selector
                     .try_into()
                     .map_err(|_| Status::INVALID_ARGUMENT)
-                    .and_then(|tag: &[u8; CHANNEL_TAG_LEN]| self.host.muted_channels.remove(tag));
+                    .and_then(|short_id: &[u8; SHORT_GROUP_ID_LEN]| {
+                        self.host.muted_groups.remove(short_id)
+                    });
                 match result {
                     Ok(()) => self.send_prop_removed(tid, key, selector, emit),
                     Err(status) => self.complete(tid, status, emit),
@@ -9671,17 +10197,17 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     Err(status) => self.complete(tid, status, emit),
                 }
             }
-            prop::DEV_CHANNEL_KEYS => {
+            prop::DEV_GROUP_KEYS => {
                 let result = selector
                     .try_into()
                     .map_err(|_| Status::INVALID_ARGUMENT)
-                    .and_then(|key: &[u8; items::CHANNEL_KEY_LEN]| {
-                        self.device.channel_keys.remove(key)
+                    .and_then(|key: &[u8; items::GROUP_KEY_LEN]| {
+                        self.device.group_keys.remove(key)
                     });
                 match result {
-                    Ok(id) => {
+                    Ok(short_id) => {
                         self.change_lists();
-                        self.send_prop_removed(tid, key, &id, emit);
+                        self.send_prop_removed(tid, key, &short_id, emit);
                     }
                     Err(status) => self.complete(tid, status, emit),
                 }
@@ -9738,38 +10264,39 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         None
     }
 
-    /// Whether a channel the host holds the key for is muted.
+    /// Whether a group the host holds the key for is muted.
     ///
-    /// The identifier is derived from the key rather than looked up: the
-    /// caller has a key in hand and need not have it in a table.
-    fn channel_muted(&self, channel_key: &[u8; items::CHANNEL_KEY_LEN]) -> bool {
-        if self.host.muted_channels.len == 0 {
+    /// The short group ID is derived from the key rather than looked up:
+    /// the caller has a key in hand and need not have it in a table.
+    fn group_muted(&self, group_key: &[u8; items::GROUP_KEY_LEN]) -> bool {
+        if self.host.muted_groups.len == 0 {
             return false;
         }
-        let tag = self.engine.derive_channel_tag(&ChannelKey(*channel_key));
-        self.host.muted_channels.contains(&tag.0)
+        let short_id = self.engine.derive_short_group_id(&GroupKey(*group_key));
+        self.host.muted_groups.contains(&short_id.0)
     }
 
-    /// Derive a channel key's identifier—what the device reports for the
-    /// key, and, in its first two octets, an implicit receive filter.
-    fn channel_entry(&self, key: &[u8; items::CHANNEL_KEY_LEN]) -> ChannelKeyEntry {
-        ChannelKeyEntry {
+    /// Pair a group key with its short group ID—what the device reports
+    /// for the key, and, in its first two octets, an implicit receive
+    /// filter.
+    fn group_entry(&self, key: &[u8; items::GROUP_KEY_LEN]) -> GroupKeyEntry {
+        GroupKeyEntry {
             key: *key,
-            id: self.engine.derive_channel_tag(&ChannelKey(*key)).0,
+            short_id: self.engine.derive_short_group_id(&GroupKey(*key)).0,
         }
     }
 
-    /// The device channel key an identifier names, if the device holds
-    /// one. This is the reverse of what `PROP_DEV_CHANNEL_KEYS` reports,
-    /// so a host can name a channel with exactly what it read back.
-    fn channel_key_for(
+    /// The device group key a short group ID names, if the device holds
+    /// one. This is the reverse of what `PROP_DEV_GROUP_KEYS` reports,
+    /// so a host can name a group with exactly what it read back.
+    fn group_key_for(
         &self,
-        identifier: &[u8; items::CHANNEL_IDENTIFIER_LEN],
-    ) -> Option<[u8; items::CHANNEL_KEY_LEN]> {
+        short_id: &[u8; items::SHORT_GROUP_ID_LEN],
+    ) -> Option<[u8; items::GROUP_KEY_LEN]> {
         self.device
-            .channel_keys
+            .group_keys
             .iter()
-            .find(|entry| &entry.id == identifier)
+            .find(|entry| &entry.short_id == short_id)
             .map(|entry| entry.key)
     }
 
@@ -9843,10 +10370,10 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         }
         let payload_bytes =
             HeaplessVec::from_slice(payload.data).map_err(|_| Status::INVALID_ARGUMENT)?;
-        let channel_key = match meta.channel {
-            Some(identifier) => Some(
-                self.channel_key_for(&identifier)
-                    .ok_or(Status::CHANNEL_NOT_FOUND)?,
+        let group_key = match meta.group {
+            Some(short_id) => Some(
+                self.group_key_for(&short_id)
+                    .ok_or(Status::GROUP_NOT_FOUND)?,
             ),
             None => None,
         };
@@ -9880,7 +10407,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             ack: meta.ack,
             full_source: meta.full_source,
             signed: meta.signed,
-            channel_key,
+            group_key,
             peer: meta.peer,
             flood_hops: meta.flood_hops,
             source_route,
@@ -10057,7 +10584,11 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             },
             autonomous: false,
             ack_for: None,
-            nocca: tx_meta.flags & meta::TX_FLAG_NOCCA != 0,
+            cad: match tx_meta.cca() {
+                TxCca::Sense => CadPolicy::Gate,
+                TxCca::Skip => CadPolicy::Skip,
+                TxCca::SkipUntil(until) => self.nocca_until(until, now_ms),
+            },
         });
         debug_assert!(queued.is_ok(), "queue fullness checked above");
         // Remember this frame's MIC prefix so its echoes—the returning
@@ -10103,14 +10634,14 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
 
     /// Whether this device can hear access points at all.
     fn has_wifi(&self) -> bool {
-        self.config.wifi.is_some()
+        self.config.wifi().is_some()
     }
 
     /// Whether it can also join one.
     /// Whether the device has a station: the hardware, and the session
     /// built to hold its networks.
     fn has_station(&self) -> bool {
-        cfg!(feature = "wifi") && self.config.wifi.is_some_and(|wifi| wifi.station)
+        cfg!(feature = "wifi") && self.config.wifi().is_some_and(|wifi| wifi.station)
     }
 
     /// Whether the device serves node messaging: the build, the board's
@@ -10126,7 +10657,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         cfg!(feature = "bridge-client")
             && self.config.bridge_client
             && self.config.mac_node
-            && self.config.ip.is_some_and(|ip| ip.v4 || ip.v6)
+            && self.config.ip().is_some_and(|ip| ip.v4 || ip.v6)
     }
 
     /// Whether a property belongs to a family this device runs.
@@ -10136,7 +10667,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
     /// device: a resolver list is about names, not about address
     /// families, and a device with either stack resolves through it.
     fn has_ip_property(&self, key: u32) -> bool {
-        let Some(ip) = self.config.ip else {
+        let Some(ip) = self.config.ip() else {
             return false;
         };
         match key {
@@ -10194,6 +10725,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         if key == prop::DEV_MODEL {
             return self.config.dev_model.is_some();
         }
+        if key == prop::PANIC_MESSAGE {
+            return self.config.panic_message.is_some();
+        }
         if matches!(key, prop::I2C_BUSES | prop::I2C_DEVICES) {
             return self.has_i2c();
         }
@@ -10238,6 +10772,14 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
         }
         #[cfg(feature = "sound")]
         if matches!(key, prop::SOUND_ENABLED | prop::SOUND_VOLUME) {
+            return true;
+        }
+        #[cfg(feature = "communicator")]
+        if key == prop::REFUSE_STRANGERS {
+            return true;
+        }
+        #[cfg(feature = "limits")]
+        if matches!(key, prop::LIMITS | prop::LIMITS_PIN) {
             return true;
         }
         if matches!(key, prop::TEMPERATURES | prop::TEMPERATURE_NAMES) {
@@ -10323,6 +10865,7 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 | prop::INTERFACE_TYPE
                 | prop::CAPS
                 | prop::UPTIME
+                | prop::RESET_REASON
                 | prop::PHY_ENABLED
                 | prop::PHY_FREQ
                 | prop::PHY_TX_POWER
@@ -10340,9 +10883,9 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 | prop::SAVED
                 | prop::HOST_KEY
                 | prop::HOST_RX_FILTERS
-                | prop::HOST_CHANNEL_KEYS
+                | prop::HOST_GROUP_KEYS
                 | prop::HOST_PEER_KEYS
-                | prop::HOST_MUTED_CHANNELS
+                | prop::HOST_MUTED_GROUPS
                 | prop::HOST_MUTED_PEERS
                 | prop::HOST_AUTO_ACK
                 | prop::HOST_RX_QUEUE_COUNT
@@ -10383,12 +10926,33 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     .unwrap_or(u32::MAX)
                     .to_le_bytes(),
             ),
+            prop::RESET_REASON => {
+                let code = pui::encode(self.boot_status.0, out).unwrap_or(0);
+                match self.config.reset_detail {
+                    Some(detail) => code + put_str(&mut out[code..], detail),
+                    None => code,
+                }
+            }
+            // Absent rather than empty on a device that cannot capture a
+            // crash message, so that empty always means "nothing to record".
+            prop::PANIC_MESSAGE => match self.config.panic_message {
+                Some(message) => put_str(out, message),
+                None => return PropValue::Unknown,
+            },
             prop::CAPS => {
                 let mut len = 0;
                 let mac_node = self.config.mac_node;
                 let identity = self.config.dev_identity;
                 let custody = self.config.host_custody;
-                for (capability, advertised) in [
+                // Keep the IDs in flash. Only the availability flags need stack space.
+                macro_rules! capabilities {
+                    ($( $(#[$attr:meta])* ($id:expr, $enabled:expr), )*) => {{
+                        const IDS: &[u32] = &[$( $(#[$attr])* $id, )*];
+                        let flags = [$( $(#[$attr])* $enabled, )*];
+                        IDS.iter().copied().zip(flags)
+                    }};
+                }
+                for (capability, advertised) in capabilities![
                     (cap::WRITABLE_RAW_STREAM, true),
                     (cap::PHY_DUTY_LIMIT, true),
                     (cap::DEV_NAME, true),
@@ -10405,73 +10969,35 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                     (cap::ADVERT, identity),
                     (cap::MAC_BACKHAUL, mac_node),
                     (cap::CMD_MULTI, true),
+                    (cap::BATTERY, self.config.battery.is_some()),
+                    (cap::ALERT, self.config.alert.is_some()),
+                    (cap::TIME, self.config.time.is_some()),
+                    (cap::GNSS, self.config.gnss.is_some()),
+                    (cap::DISPLAY_MOTION_WAKE, self.config.display_motion_wake),
+                    (cap::TEMPERATURE, self.config.temperatures),
+                    (cap::ILLUMINANCE, self.config.illuminance),
+                    (cap::BLE, self.config.ble),
+                    (cap::REBOOT, self.config.reboot),
+                    (cap::STATS, self.config.stats.is_some()),
+                    (cap::MESHCORE_FORWARDER, self.has_meshcore()),
+                    (cap::LAN_BEARER, self.has_lan_bearer()),
+                    // Every Wi-Fi device can scan. Only some can join a network.
+                    (cap::WIFI_SCAN, self.has_wifi()),
+                    (
+                        cap::WIFI,
+                        self.config.wifi().is_some_and(|wifi| wifi.station)
+                    ),
+                    (cap::IPV4, self.config.ip().is_some_and(|ip| ip.v4)),
+                    (cap::IPV6, self.config.ip().is_some_and(|ip| ip.v6)),
+                    (cap::BRIDGE_CLIENT, self.has_bridge()),
+                    (cap::I2C, self.has_i2c()),
+                    (cap::NODE_MSG, self.has_node_msg()),
+                    #[cfg(feature = "limits")]
+                    (cap::LIMITS, true),
                 ] {
-                    if !advertised {
-                        continue;
+                    if advertised {
+                        len += pui::encode(capability, &mut out[len..]).unwrap_or(0);
                     }
-                    len += pui::encode(capability, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.battery.is_some() {
-                    len += pui::encode(cap::BATTERY, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.alert.is_some() {
-                    len += pui::encode(cap::ALERT, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.time.is_some() {
-                    len += pui::encode(cap::TIME, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.gnss.is_some() {
-                    len += pui::encode(cap::GNSS, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.display_motion_wake {
-                    len += pui::encode(cap::DISPLAY_MOTION_WAKE, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.temperatures {
-                    len += pui::encode(cap::TEMPERATURE, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.illuminance {
-                    len += pui::encode(cap::ILLUMINANCE, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.ble {
-                    len += pui::encode(cap::BLE, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.reboot {
-                    len += pui::encode(cap::REBOOT, &mut out[len..]).unwrap_or(0);
-                }
-                if self.config.stats.is_some() {
-                    len += pui::encode(cap::STATS, &mut out[len..]).unwrap_or(0);
-                }
-                if self.has_meshcore() {
-                    len += pui::encode(cap::MESHCORE_FORWARDER, &mut out[len..]).unwrap_or(0);
-                }
-                if self.has_lan_bearer() {
-                    len += pui::encode(cap::LAN_BEARER, &mut out[len..]).unwrap_or(0);
-                }
-                // Every device with Wi-Fi can scan; only some can join,
-                // so the station's capability is the narrower of the two
-                // and is listed after it.
-                if let Some(wifi) = self.config.wifi {
-                    len += pui::encode(cap::WIFI_SCAN, &mut out[len..]).unwrap_or(0);
-                    if wifi.station {
-                        len += pui::encode(cap::WIFI, &mut out[len..]).unwrap_or(0);
-                    }
-                }
-                if let Some(ip) = self.config.ip {
-                    if ip.v4 {
-                        len += pui::encode(cap::IPV4, &mut out[len..]).unwrap_or(0);
-                    }
-                    if ip.v6 {
-                        len += pui::encode(cap::IPV6, &mut out[len..]).unwrap_or(0);
-                    }
-                }
-                if self.has_bridge() {
-                    len += pui::encode(cap::BRIDGE_CLIENT, &mut out[len..]).unwrap_or(0);
-                }
-                if self.has_i2c() {
-                    len += pui::encode(cap::I2C, &mut out[len..]).unwrap_or(0);
-                }
-                if self.has_node_msg() {
-                    len += pui::encode(cap::NODE_MSG, &mut out[len..]).unwrap_or(0);
                 }
                 len
             }
@@ -10543,10 +11069,10 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 Some(key) => put(out, key),
                 None => 0,
             },
-            prop::DEV_CHANNEL_KEYS => {
+            prop::DEV_GROUP_KEYS => {
                 let mut len = 0;
-                for entry in self.device.channel_keys.iter() {
-                    len += put(&mut out[len..], &entry.id);
+                for entry in self.device.group_keys.iter() {
+                    len += put(&mut out[len..], &entry.short_id);
                 }
                 len
             }
@@ -10668,6 +11194,16 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             prop::TEST_MESSAGE_ALERTS => {
                 out[0] = self.device.test_message_alerts as u8;
+                1
+            }
+            #[cfg(feature = "communicator")]
+            prop::REFUSE_STRANGERS => {
+                out[0] = self.device.refuse_strangers as u8;
+                1
+            }
+            #[cfg(feature = "limits")]
+            prop::LIMITS => {
+                out[0] = self.limits.level();
                 1
             }
             #[cfg(feature = "keyboard")]
@@ -10875,13 +11411,13 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
                 Some(key) => put(out, key),
                 None => 0,
             },
-            // Key tables report digest forms only: derived channel
-            // identifiers and peer public keys. Key material is never
-            // read back (spec §Provisioning Security).
-            prop::HOST_CHANNEL_KEYS => {
+            // Key tables report digest forms only: derived short group
+            // IDs and peer public keys. Key material is never read back
+            // (spec §Provisioning Security).
+            prop::HOST_GROUP_KEYS => {
                 let mut len = 0;
-                for entry in self.host.channel_keys.iter() {
-                    len += put(&mut out[len..], &entry.id);
+                for entry in self.host.group_keys.iter() {
+                    len += put(&mut out[len..], &entry.short_id);
                 }
                 len
             }
@@ -10894,10 +11430,10 @@ impl<A: AesProvider, S: Sha256Provider, const TX: usize> Session<A, S, TX> {
             }
             // Mute tables report their items verbatim: neither names a
             // secret.
-            prop::HOST_MUTED_CHANNELS => {
+            prop::HOST_MUTED_GROUPS => {
                 let mut len = 0;
-                for tag in self.host.muted_channels.iter() {
-                    len += put(&mut out[len..], tag);
+                for short_id in self.host.muted_groups.iter() {
+                    len += put(&mut out[len..], short_id);
                 }
                 len
             }
@@ -11141,7 +11677,7 @@ const fn is_identity_property(key: u32) -> bool {
         key,
         prop::DEV_KEY
             | prop::DEV_PRIVATE_KEY
-            | prop::DEV_CHANNEL_KEYS
+            | prop::DEV_GROUP_KEYS
             | prop::DEV_PEERS
             | prop::DEV_DISCOVERABLE
             | prop::DEV_ADMINS
@@ -11163,9 +11699,9 @@ const fn is_identity_property(key: u32) -> bool {
 const fn is_custody_property(key: u32) -> bool {
     matches!(
         key,
-        prop::HOST_CHANNEL_KEYS
+        prop::HOST_GROUP_KEYS
             | prop::HOST_PEER_KEYS
-            | prop::HOST_MUTED_CHANNELS
+            | prop::HOST_MUTED_GROUPS
             | prop::HOST_MUTED_PEERS
             | prop::HOST_AUTO_ACK
             | prop::HOST_RX_QUEUE_COUNT
@@ -11456,6 +11992,7 @@ fn validate_announce_interval(value: &[u8]) -> Result<u32, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use umsh_core::OptionNumber;
     use umsh_crypto::software::{SoftwareAes, SoftwareSha256};
     use umsh_ulcp::frame::FrameWriter;
 
@@ -11484,6 +12021,8 @@ mod tests {
         SessionConfig {
             dev_version: "test-dev/0.1",
             dev_model: Some("Test Board"),
+            reset_detail: None,
+            panic_message: None,
             default_device_name: "Test UMSH Device",
             mtu: 255,
             tx_preamble_symbols: 32,
@@ -11782,6 +12321,10 @@ mod tests {
         absent.extend([prop::SOUND_ENABLED, prop::SOUND_VOLUME]);
         #[cfg(not(feature = "directional"))]
         absent.push(prop::DIRECTIONS_ENABLED);
+        #[cfg(not(feature = "communicator"))]
+        absent.push(prop::REFUSE_STRANGERS);
+        #[cfg(not(feature = "limits"))]
+        absent.extend([prop::LIMITS, prop::LIMITS_PIN]);
         for key in absent {
             let (emitted, _) = set(&mut bare, key, &[1]);
             let (_, _, value) = parse_prop_is(&emitted[0]);
@@ -12385,42 +12928,43 @@ mod tests {
     #[test]
     fn caps_list_decodes() {
         let mut session = test_session();
-        assert_eq!(
-            capabilities(&mut session),
-            [
-                cap::WRITABLE_RAW_STREAM,
-                cap::PHY_DUTY_LIMIT,
-                cap::DEV_NAME,
-                cap::PHY_LORA,
-                cap::HOST_FILTER,
-                cap::HOST_RX_QUEUE,
-                cap::HOST_KEYS,
-                cap::HOST_AUTO_ACK,
-                cap::SAVE,
-                cap::DEV_IDENTITY,
-                cap::REPEATER,
-                cap::IDENT,
-                cap::ADMIN,
-                cap::ADVERT,
-                cap::MAC_BACKHAUL,
-                cap::CMD_MULTI,
-                cap::BATTERY,
-                cap::ALERT,
-                cap::TIME,
-                cap::GNSS,
-                cap::ILLUMINANCE,
-                cap::BLE,
-                cap::REBOOT,
-                cap::STATS,
-                cap::MESHCORE_FORWARDER,
-                cap::LAN_BEARER,
-                cap::WIFI_SCAN,
-                cap::WIFI,
-                cap::IPV4,
-                cap::IPV6,
-                cap::I2C,
-            ]
-        );
+        #[allow(unused_mut, reason = "only a build with limits adds to it")]
+        let mut expected = vec![
+            cap::WRITABLE_RAW_STREAM,
+            cap::PHY_DUTY_LIMIT,
+            cap::DEV_NAME,
+            cap::PHY_LORA,
+            cap::HOST_FILTER,
+            cap::HOST_RX_QUEUE,
+            cap::HOST_KEYS,
+            cap::HOST_AUTO_ACK,
+            cap::SAVE,
+            cap::DEV_IDENTITY,
+            cap::REPEATER,
+            cap::IDENT,
+            cap::ADMIN,
+            cap::ADVERT,
+            cap::MAC_BACKHAUL,
+            cap::CMD_MULTI,
+            cap::BATTERY,
+            cap::ALERT,
+            cap::TIME,
+            cap::GNSS,
+            cap::ILLUMINANCE,
+            cap::BLE,
+            cap::REBOOT,
+            cap::STATS,
+            cap::MESHCORE_FORWARDER,
+            cap::LAN_BEARER,
+            cap::WIFI_SCAN,
+            cap::WIFI,
+            cap::IPV4,
+            cap::IPV6,
+            cap::I2C,
+        ];
+        #[cfg(feature = "limits")]
+        expected.push(cap::LIMITS);
+        assert_eq!(capabilities(&mut session), expected);
     }
 
     /// The clock and the receiver are separate claims, and a board that
@@ -12841,7 +13385,7 @@ mod tests {
         }
         for key in [
             prop::DEV_KEY,
-            prop::DEV_CHANNEL_KEYS,
+            prop::DEV_GROUP_KEYS,
             prop::DEV_PEERS,
             prop::DEV_DISCOVERABLE,
             prop::DEV_ADMINS,
@@ -12886,7 +13430,7 @@ mod tests {
                     kind: AnnouncementKind::Advertisement,
                     flood_hops: 0,
                     full_source: true,
-                    channel_key: None,
+                    group_key: None,
                 },
             })
         );
@@ -12900,20 +13444,20 @@ mod tests {
         });
     }
 
-    /// Every option reaches the platform, and a channel arrives as the
-    /// key the node addresses it by rather than as the identifier the
+    /// Every option reaches the platform, and a group arrives as the
+    /// key the node addresses it by rather than as the short group ID the
     /// host named it with.
     #[test]
-    fn announce_options_reach_the_platform_with_the_channel_resolved() {
+    fn announce_options_reach_the_platform_with_the_group_resolved() {
         let mut session = test_session();
-        let dev_channel = [0x66u8; 32];
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        let dev_group = [0x66u8; 32];
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
 
         let request = Announcement {
             kind: AnnouncementKind::Beacon,
             flood_hops: 5,
             full_source: true,
-            channel: Some(channel_identifier(&dev_channel)),
+            group: Some(short_group_id(&dev_group)),
         };
         let mut buf = [0u8; 64];
         let len = frame::announce(&mut buf, 4, &request).unwrap();
@@ -12926,28 +13470,28 @@ mod tests {
                     kind: AnnouncementKind::Beacon,
                     flood_hops: 5,
                     full_source: true,
-                    channel_key: Some(dev_channel),
+                    group_key: Some(dev_group),
                 },
             })
         );
         assert!(emitted.is_empty());
     }
 
-    /// A channel the device does not hold the key for is a distinct
+    /// A group the device does not hold the key for is a distinct
     /// answer from a malformed request: the value was well formed and the
-    /// channel has merely to be provisioned first.
+    /// group has merely to be provisioned first.
     #[test]
-    fn announce_refuses_a_channel_the_device_does_not_hold() {
+    fn announce_refuses_a_group_the_device_does_not_hold() {
         let mut session = test_session();
         let request = Announcement {
-            channel: Some(channel_identifier(&[0x77; 32])),
+            group: Some(short_group_id(&[0x77; 32])),
             ..Announcement::default()
         };
         let mut buf = [0u8; 64];
         let len = frame::announce(&mut buf, 5, &request).unwrap();
         let (emitted, effect) = dispatch(&mut session, &buf[..len], 0);
         assert_eq!(effect, None);
-        expect_status(&emitted[0], 5, Status::CHANNEL_NOT_FOUND);
+        expect_status(&emitted[0], 5, Status::GROUP_NOT_FOUND);
     }
 
     /// An option the device cannot honor is refused rather than dropped:
@@ -13487,8 +14031,9 @@ mod tests {
             for enabled in [!original.enabled, original.enabled] {
                 let before = session.dev_domain_version();
                 let mut emitted = Vec::new();
-                let (actual, effect) =
-                    session.toggle_radio(&mut |frame| emitted.push(frame.to_vec()));
+                let (actual, effect) = session
+                    .toggle_radio(&mut |frame| emitted.push(frame.to_vec()))
+                    .expect("nothing limits the switch");
                 let (_, host_effect) = set(&mut host, prop::PHY_ENABLED, &[u8::from(enabled)]);
                 assert_eq!(actual, enabled);
                 assert_eq!(Some(effect), host_effect);
@@ -14208,7 +14753,7 @@ mod tests {
         );
         assert_eq!(get(&mut session, prop::LAN_BEARER_STATE), [0]);
 
-        // Only a multicast group, and only a nonzero limit.
+        // Only an IP multicast group, and only a nonzero limit.
         for (key, value) in [
             (prop::LAN_BEARER_GROUP, &[0, 0, 0, 0, 0xD0, 0x3A][..]),
             (prop::LAN_BEARER_INGRESS_LIMIT, &[0, 0][..]),
@@ -15249,8 +15794,33 @@ mod tests {
         assert_eq!(meta.rx.snr_cb, None);
     }
 
+    /// A frame heard off the air, its signal measured, carries the time
+    /// its reception ended on the device's reception clock, cut to 32
+    /// bits.
+    #[test]
+    fn a_measured_reception_carries_its_end_time() {
+        let mut session = test_session();
+        enable(&mut session);
+
+        let mut emitted = Vec::new();
+        session.on_radio_rx(
+            &[1, 2, 3],
+            &RadioRxInfo::measured(-91, -53, None).ended_at((1 << 32) + 1_000),
+            (1 << 32) + 1_004,
+            &mut |bytes: &[u8]| emitted.push(bytes.to_vec()),
+        );
+        let parsed = Frame::parse(&emitted[0]).unwrap();
+        let payload = StreamPayload::parse(parsed.payload).unwrap();
+        assert_eq!(payload.metadata.len(), BufferedRxMeta::MAX_WIRE_LEN);
+        let meta = BufferedRxMeta::decode(payload.metadata).unwrap();
+        assert_eq!((meta.flags, meta.age_s), (0, 0));
+        assert_eq!(meta.rx.rssi_dbm, Some(-91));
+        assert_eq!(meta.rx_end_ms, Some(1_000));
+    }
+
     /// The flags byte is worth five bytes a frame only when it carries
-    /// something; an ordinary reception stays on the short layout.
+    /// something; a reception the device cannot time stays on the short
+    /// layout.
     #[test]
     fn an_ordinary_reception_carries_no_flags_byte() {
         let mut session = test_session();
@@ -15442,6 +16012,81 @@ mod tests {
 
         // Read-only, and ungated: refused as a write, not as a stranger.
         let (emitted, _) = set(&mut session, prop::UPTIME, &7u32.to_le_bytes());
+        expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn reset_reason_outlives_last_status() {
+        let config = SessionConfig {
+            reset_detail: Some("SysBrownOut (0x0f)"),
+            ..test_config()
+        };
+        let mut session: TestSession = Session::new(config, Status::RESET_BROWNOUT, test_engine());
+        session.attach(true);
+        let expected = b"\x79SysBrownOut (0x0f)\0";
+
+        // Reading it first leaves PROP_LAST_STATUS holding the boot code.
+        assert_eq!(get(&mut session, prop::RESET_REASON), expected);
+        let raw = get(&mut session, prop::LAST_STATUS);
+        assert_eq!(pui::decode(&raw).unwrap().0, Status::RESET_BROWNOUT.0);
+
+        // An operation overwrites PROP_LAST_STATUS, and a protocol reset
+        // reports its own code there; neither touches the boot's.
+        set(&mut session, prop::PHY_LORA_SF, &[9]);
+        let mut buf = [0u8; 4];
+        let len = frame::reset(&mut buf, 0).unwrap();
+        dispatch(&mut session, &buf[..len], 0);
+        let raw = get(&mut session, prop::LAST_STATUS);
+        assert_ne!(pui::decode(&raw).unwrap().0, Status::RESET_BROWNOUT.0);
+        assert_eq!(get(&mut session, prop::RESET_REASON), expected);
+
+        // Read-only.
+        let (emitted, _) = set(&mut session, prop::RESET_REASON, &[112]);
+        expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn reset_reason_without_detail_is_the_code_alone() {
+        let mut session = test_session_with_boot_status(Status::RESET_WATCHDOG);
+        assert_eq!(
+            get(&mut session, prop::RESET_REASON),
+            [Status::RESET_WATCHDOG.0 as u8]
+        );
+    }
+
+    #[test]
+    fn panic_message_absent_empty_or_text() {
+        // No capture: refused as a property the device does not have.
+        let mut session = test_session();
+        let mut buf = [0u8; 16];
+        let len = frame::prop_get(&mut buf, 1, prop::PANIC_MESSAGE).unwrap();
+        let (emitted, _) = dispatch(&mut session, &buf[..len], 0);
+        expect_status(&emitted[0], 1, Status::PROP_NOT_FOUND);
+        let (emitted, _) = set(&mut session, prop::PANIC_MESSAGE, b"x\0");
+        expect_status(&emitted[0], 2, Status::PROP_NOT_FOUND);
+
+        // Captured nothing: empty.
+        let config = SessionConfig {
+            panic_message: Some(""),
+            ..test_config()
+        };
+        let mut session: TestSession = Session::new(config, Status::RESET_POWER_ON, test_engine());
+        assert_eq!(get(&mut session, prop::PANIC_MESSAGE), b"\0");
+
+        // Captured a crash: the text, kept across a protocol reset, and
+        // read-only.
+        let config = SessionConfig {
+            panic_message: Some("panicked at src/main.rs:12:5"),
+            ..test_config()
+        };
+        let mut session: TestSession = Session::new(config, Status::RESET_CRASH, test_engine());
+        let len = frame::reset(&mut buf, 0).unwrap();
+        dispatch(&mut session, &buf[..len], 0);
+        assert_eq!(
+            get(&mut session, prop::PANIC_MESSAGE),
+            b"panicked at src/main.rs:12:5\0"
+        );
+        let (emitted, _) = set(&mut session, prop::PANIC_MESSAGE, b"x\0");
         expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
     }
 
@@ -16063,7 +16708,7 @@ mod tests {
         let mut session = test_session();
         enable(&mut session);
         install_host_key(&mut session, &HOST_PUB);
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         assert_eq!(session.next_deadline_ms(), None, "attached: no lease");
 
         set_alert_at(&mut session, AlertState::Locate, 10_000);
@@ -16084,7 +16729,7 @@ mod tests {
         assert_eq!(session.next_deadline_ms(), None);
 
         session.attach(true);
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
         assert_eq!(get(&mut session, prop::HOST_KEY), HOST_PUB);
     }
 
@@ -16520,6 +17165,15 @@ mod tests {
         assert_eq!(effect, Some(Effect::StartTransmit));
     }
 
+    /// The deadline of an immediate acknowledgment of a frame that
+    /// finished arriving at `rx_end_ms`, at the session's modulation.
+    fn ack_deadline_after(session: &TestSession, rx_end_ms: u64) -> u64 {
+        let settings = session.device.settings;
+        let (_, deadline_ms) = lora_ack_timing_ms(settings.sf, settings.bw_hz, settings.cr_denom);
+        rx_end_ms + u64::from(deadline_ms)
+    }
+
+    /// `TX_FLAG_NOCCA` skips the channel check, whatever the frame is.
     #[test]
     fn nocca_flag_controls_channel_sensing() {
         let mut session = test_session();
@@ -16528,14 +17182,77 @@ mod tests {
         // Default (no flags): the transmit must be channel-sensed.
         let (_, effect) = send_packet(&mut session, 3, &[0u8; 8], &[], 0);
         assert_eq!(effect, Some(Effect::StartTransmit));
-        assert!(!session.tx_nocca());
+        assert_eq!(session.tx_cad(), CadPolicy::Gate);
         session.on_tx_result(TxOutcome::Sent, 0, &mut |_: &[u8]| {});
 
-        // TX_FLAG_NOCCA requests transmit without channel sensing.
+        // TX_FLAG_NOCCA requests transmit without channel sensing, even
+        // long after anything was heard.
+        session.on_radio_rx(
+            &sealed_unar(5, &test_pairwise(), false),
+            &RadioRxInfo::measured(-80, 40, None).ended_at(1_000),
+            1_004,
+            &mut |_: &[u8]| {},
+        );
         let meta = [meta::TX_POWER_DEFAULT as u8, meta::TX_FLAG_NOCCA];
-        let (_, effect) = send_packet(&mut session, 4, &[0u8; 8], &meta, 0);
+        let (_, effect) = send_packet(&mut session, 4, &[0u8; 8], &meta, 60_000);
         assert_eq!(effect, Some(Effect::StartTransmit));
-        assert!(session.tx_nocca());
+        assert_eq!(session.tx_cad(), CadPolicy::Skip);
+    }
+
+    /// `TX_FLAG_NOCCA_UNTIL` bounds `TX_FLAG_NOCCA` by a time on the
+    /// reception clock, read in wrapping arithmetic; a time already
+    /// reached, or further ahead than a maximum-size frame's airtime, has
+    /// passed.
+    #[test]
+    fn nocca_until_bounds_the_skip() {
+        let mut session = test_session();
+        enable(&mut session);
+        let longest_ms = u64::from(session.airtime_ms(MAX_MTU));
+
+        let mut cad_for = |meta: TxMeta, now_ms: u64| {
+            let mut bytes = [0u8; TxMeta::MAX_WIRE_LEN];
+            let len = meta.encode(&mut bytes).unwrap();
+            let (_, effect) = send_packet(&mut session, 4, &[0u8; 8], &bytes[..len], now_ms);
+            assert_eq!(effect, Some(Effect::StartTransmit));
+            let cad = session.tx_cad();
+            session.on_tx_result(TxOutcome::Sent, now_ms, &mut |_: &[u8]| {});
+            cad
+        };
+        let until = |at: u64| TxMeta::default().skip_cca_until(at as u32);
+
+        let now = 5_000_000;
+        assert_eq!(
+            cad_for(until(now + 80), now),
+            CadPolicy::SkipUntil {
+                deadline_ms: now + 80
+            }
+        );
+        assert_eq!(cad_for(until(now), now), CadPolicy::Gate);
+        assert_eq!(cad_for(until(now - 1), now), CadPolicy::Gate);
+        assert_eq!(cad_for(until(now + longest_ms + 1), now), CadPolicy::Gate);
+
+        // Across the 32-bit wrap of the reception clock.
+        let now = (3 << 32) - 10;
+        assert_eq!(
+            cad_for(until(now + 30), now),
+            CadPolicy::SkipUntil {
+                deadline_ms: now + 30
+            }
+        );
+
+        // The flag without its time listens, and the time without the
+        // flag leaves plain NOCCA alone.
+        let flag_only = TxMeta {
+            flags: meta::TX_FLAG_NOCCA | meta::TX_FLAG_NOCCA_UNTIL,
+            ..TxMeta::default()
+        };
+        assert_eq!(cad_for(flag_only, now), CadPolicy::Gate);
+        let time_only = TxMeta {
+            flags: meta::TX_FLAG_NOCCA,
+            nocca_until: Some(0),
+            ..TxMeta::default()
+        };
+        assert_eq!(cad_for(time_only, now), CadPolicy::Skip);
     }
 
     #[test]
@@ -16565,12 +17282,37 @@ mod tests {
         // transmit without a channel-activity check.
         let mut session = auto_ack_session();
         let keys = test_pairwise();
-        let effect = rx_effect(&mut session, &sealed_unar(5, &keys, false), 0);
-        assert_eq!(effect, Some(Effect::StartTransmit));
-        assert!(
-            session.tx_nocca(),
-            "delegated ack must skip the channel-activity check"
+        let frame = sealed_unar(5, &keys, false);
+        let effect = session.on_radio_rx(
+            &frame,
+            &RadioRxInfo::measured(-80, 40, None).ended_at(500),
+            520,
+            &mut |_: &[u8]| panic!("detached receive must not emit"),
         );
+        assert_eq!(effect, Some(Effect::StartTransmit));
+        // Until the deadline after the acknowledged frame ended.
+        assert_eq!(
+            session.tx_cad(),
+            CadPolicy::SkipUntil {
+                deadline_ms: ack_deadline_after(&session, 500)
+            }
+        );
+    }
+
+    /// One of a frame a bearer brought has no such window. It senses the
+    /// channel, and a channel left to another acknowledgment delays it
+    /// rather than losing it.
+    #[test]
+    fn a_delegated_ack_of_a_bearers_frame_waits_for_the_channel() {
+        let mut session = auto_ack_session();
+        let effect = session.on_radio_rx(
+            &sealed_unar(5, &test_pairwise(), false),
+            &RadioRxInfo::default(),
+            520,
+            &mut |_: &[u8]| panic!("detached receive must not emit"),
+        );
+        assert_eq!(effect, Some(Effect::StartTransmit));
+        assert!(matches!(session.tx_cad(), CadPolicy::RetryFor { .. }));
     }
 
     /// The ledger is shared with every other radio client on the
@@ -16776,7 +17518,7 @@ mod tests {
 
     // ─── CAP_HOST_FILTER gate ────────────────────────────────────────
 
-    use umsh_core::{ChannelId, NodeHint, PacketBuilder};
+    use umsh_core::{GroupHint, NodeHint, PacketBuilder};
 
     fn unicast_to(dst: [u8; 3]) -> Vec<u8> {
         let mut buf = [0u8; 64];
@@ -16808,10 +17550,10 @@ mod tests {
             .to_vec()
     }
 
-    fn multicast_on(channel: [u8; 2]) -> Vec<u8> {
+    fn multicast_on(group: [u8; 2]) -> Vec<u8> {
         let mut buf = [0u8; 64];
         PacketBuilder::new(&mut buf)
-            .multicast(ChannelId(channel))
+            .multicast(GroupHint(group))
             .source_hint(NodeHint([9, 9, 9]))
             .frame_counter(1)
             .payload(&[1, 2, 3])
@@ -16821,10 +17563,10 @@ mod tests {
             .to_vec()
     }
 
-    fn blind_unicast_on(channel: [u8; 2]) -> Vec<u8> {
+    fn group_unicast_on(group: [u8; 2]) -> Vec<u8> {
         let mut buf = [0u8; 96];
         PacketBuilder::new(&mut buf)
-            .blind_unicast(ChannelId(channel), NodeHint([7, 7, 7]))
+            .group_unicast(GroupHint(group), NodeHint([7, 7, 7]))
             .source_hint(NodeHint([9, 9, 9]))
             .frame_counter(1)
             .payload(&[1, 2, 3])
@@ -17217,7 +17959,7 @@ mod tests {
             &[][..],                                  // empty item
             &[3, 0][..],                              // unknown FILTER_TYPE
             &[items::FILTER_DEST_HINT, 1, 2][..],     // wrong value length
-            &[items::FILTER_CHANNEL_ID, 1, 2, 3][..], // wrong value length
+            &[items::FILTER_GROUP_HINT, 1, 2, 3][..], // wrong value length
             &[items::FILTER_PKT_TYPE, 8][..],         // packet type out of range
         ] {
             let (emitted, effect) = insert_item(&mut session, prop::HOST_RX_FILTERS, bad);
@@ -17312,15 +18054,15 @@ mod tests {
         // though no explicit filter selects them.
         assert!(delivered(&mut session, &broadcast_frame()));
 
-        // Channel filter: matches multicast and blind unicast on the
-        // channel (a blind unicast's destination hint is concealed).
+        // Group filter: matches multicast and group unicast on the
+        // group (a group unicast's destination hint is concealed).
         insert_item(
             &mut session,
             prop::HOST_RX_FILTERS,
-            &[items::FILTER_CHANNEL_ID, 0xAB, 0xCD],
+            &[items::FILTER_GROUP_HINT, 0xAB, 0xCD],
         );
         assert!(delivered(&mut session, &multicast_on([0xAB, 0xCD])));
-        assert!(delivered(&mut session, &blind_unicast_on([0xAB, 0xCD])));
+        assert!(delivered(&mut session, &group_unicast_on([0xAB, 0xCD])));
         assert!(!delivered(&mut session, &multicast_on([0x00, 0x01])));
 
         // Packet-type filter: a MAC ack that matches no recorded
@@ -17547,7 +18289,7 @@ mod tests {
     fn an_unconfigured_host_domain_queues_nothing() {
         // The state every device boots into: the host domain does not
         // survive a power cycle, so until the host attaches and claims
-        // the device there is no key, no filter, and no channel. A device
+        // the device there is no key, no filter, and no group. A device
         // that queued on the compatibility rule would spend that window
         // recording the whole neighborhood on nobody's behalf.
         let mut session = test_session();
@@ -17607,19 +18349,19 @@ mod tests {
     }
 
     #[test]
-    fn a_blind_unicast_is_queued_only_when_it_asks_to_be_acked() {
-        let channel_key = [0x42u8; 32];
+    fn a_group_unicast_is_queued_only_when_it_asks_to_be_acked() {
+        let group_key = [0x42u8; 32];
         let mut session = auto_ack_session();
         session.attach(true);
-        install_channel_key(&mut session, &channel_key);
+        install_group_key(&mut session, &group_key);
         session.detach(0);
 
-        // Both reach the queue's door through the implicit channel
-        // filter—a blind unicast's destination is concealed, so the
-        // channel is what admits it—and only the ack-requesting form
+        // Both reach the queue's door through the implicit group
+        // filter—a group unicast's destination is concealed, so the
+        // group is what admits it—and only the ack-requesting form
         // goes through.
-        receive_detached(&mut session, &sealed_blind_unicast(1, &channel_key), 0);
-        rx_effect(&mut session, &sealed_buar(2, &channel_key), 0);
+        receive_detached(&mut session, &sealed_guni(1, &group_key), 0);
+        rx_effect(&mut session, &sealed_guar(2, &group_key), 0);
         session.attach(true);
         assert_eq!(queue_count(&mut session), 1);
     }
@@ -17767,30 +18509,30 @@ mod tests {
 
     // ─── CAP_HOST_KEYS gate ──────────────────────────────────────────
 
-    /// The full channel identifier a key derives—what the channel-key
-    /// tables report for it.
-    fn channel_identifier(key: &[u8; 32]) -> [u8; items::CHANNEL_IDENTIFIER_LEN] {
-        test_engine().derive_channel_tag(&ChannelKey(*key)).0
+    /// The short group ID a key derives: what the group-key tables report
+    /// for it, and the item form of `PROP_HOST_MUTED_GROUPS`.
+    fn short_group_id(key: &[u8; 32]) -> [u8; items::SHORT_GROUP_ID_LEN] {
+        test_engine().derive_short_group_id(&GroupKey(*key)).0
     }
 
-    /// The two-octet `channel_id` a key derives—what the `CHANNEL` field
+    /// The two-octet `group_hint` a key derives—what the `GROUP` field
     /// on the air carries.
-    fn wire_channel_id(key: &[u8; 32]) -> [u8; items::CHANNEL_ID_LEN] {
-        test_engine().derive_channel_id(&ChannelKey(*key)).0
+    fn wire_group_hint(key: &[u8; 32]) -> [u8; items::GROUP_HINT_LEN] {
+        test_engine().derive_group_hint(&GroupKey(*key)).0
     }
 
-    /// Insert a channel key, returning the identifier the device reports.
-    fn install_channel_key(
+    /// Insert a group key, returning the short group ID the device reports.
+    fn install_group_key(
         session: &mut TestSession,
         key: &[u8; 32],
-    ) -> [u8; items::CHANNEL_IDENTIFIER_LEN] {
-        let (emitted, effect) = insert_item(session, prop::HOST_CHANNEL_KEYS, key);
+    ) -> [u8; items::SHORT_GROUP_ID_LEN] {
+        let (emitted, effect) = insert_item(session, prop::HOST_GROUP_KEYS, key);
         assert!(effect.is_none());
         let (prop_key, reported) = parse_table_notice(&emitted[0], Cmd::PropInserted, 5);
-        assert_eq!(prop_key, prop::HOST_CHANNEL_KEYS);
+        assert_eq!(prop_key, prop::HOST_GROUP_KEYS);
         reported
             .try_into()
-            .expect("a channel key is reported as its full identifier")
+            .expect("a group key is reported as its short group ID")
     }
 
     fn peer_entry(seed: u8) -> [u8; 96] {
@@ -17802,45 +18544,45 @@ mod tests {
     }
 
     #[test]
-    fn channel_key_lifecycle_and_reported_form_is_the_identifier() {
+    fn group_key_lifecycle_and_reported_form_is_the_short_group_id() {
         let mut session = test_session();
         let key = [0x42; 32];
-        let expected_id = channel_identifier(&key);
+        let expected = short_group_id(&key);
 
-        let reported = install_channel_key(&mut session, &key);
-        assert_eq!(reported, expected_id);
-        assert_eq!(get(&mut session, prop::HOST_CHANNEL_KEYS), expected_id);
-        // The wire `channel_id` is the identifier's first two octets, so
-        // the reported form names the channel a receive filter matches.
-        assert_eq!(expected_id[..2], wire_channel_id(&key));
+        let reported = install_group_key(&mut session, &key);
+        assert_eq!(reported, expected);
+        assert_eq!(get(&mut session, prop::HOST_GROUP_KEYS), expected);
+        // The wire group hint is the short group ID's first two octets, so
+        // the reported form names the group a receive filter matches.
+        assert_eq!(expected[..2], wire_group_hint(&key));
 
-        // Duplicate channel key fails with ALREADY.
-        let (emitted, _) = insert_item(&mut session, prop::HOST_CHANNEL_KEYS, &key);
+        // Duplicate group key fails with ALREADY.
+        let (emitted, _) = insert_item(&mut session, prop::HOST_GROUP_KEYS, &key);
         expect_status(&emitted[0], 5, Status::ALREADY);
 
-        // Remove selector is the key; what is reported is the identifier.
-        let (emitted, _) = remove_item(&mut session, prop::HOST_CHANNEL_KEYS, &key);
+        // Remove selector is the key; what is reported is the short group ID.
+        let (emitted, _) = remove_item(&mut session, prop::HOST_GROUP_KEYS, &key);
         let (_, reported) = parse_table_notice(&emitted[0], Cmd::PropRemoved, 6);
-        assert_eq!(reported, expected_id);
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert_eq!(reported, expected);
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
 
-        let (emitted, _) = remove_item(&mut session, prop::HOST_CHANNEL_KEYS, &key);
+        let (emitted, _) = remove_item(&mut session, prop::HOST_GROUP_KEYS, &key);
         expect_status(&emitted[0], 6, Status::ITEM_NOT_FOUND);
 
         // Wrong-size items are invalid.
         for bad in [&[0u8; 31][..], &[0u8; 33][..], &[][..]] {
-            let (emitted, _) = insert_item(&mut session, prop::HOST_CHANNEL_KEYS, bad);
+            let (emitted, _) = insert_item(&mut session, prop::HOST_GROUP_KEYS, bad);
             expect_status(&emitted[0], 5, Status::INVALID_ARGUMENT);
         }
     }
 
     #[test]
-    fn channel_key_capacity_is_bounded() {
+    fn group_key_capacity_is_bounded() {
         let mut session = test_session();
-        for seed in 0..MAX_CHANNEL_KEYS as u8 {
-            install_channel_key(&mut session, &[seed; 32]);
+        for seed in 0..MAX_GROUP_KEYS as u8 {
+            install_group_key(&mut session, &[seed; 32]);
         }
-        let (emitted, _) = insert_item(&mut session, prop::HOST_CHANNEL_KEYS, &[0xFF; 32]);
+        let (emitted, _) = insert_item(&mut session, prop::HOST_GROUP_KEYS, &[0xFF; 32]);
         expect_status(&emitted[0], 5, Status::NOMEM);
     }
 
@@ -17888,7 +18630,7 @@ mod tests {
     fn key_table_whole_set_is_atomic_and_collapses_duplicates() {
         let mut session = test_session();
 
-        // Channels: duplicates collapse; a short trailing item fails
+        // Groups: duplicates collapse; a short trailing item fails
         // the whole set, leaving the table unchanged.
         let key_a = [0xA0; 32];
         let key_b = [0xB0; 32];
@@ -17896,15 +18638,19 @@ mod tests {
         table.extend_from_slice(&key_a);
         table.extend_from_slice(&key_b);
         table.extend_from_slice(&key_a);
-        let (emitted, _) = set(&mut session, prop::HOST_CHANNEL_KEYS, &table);
+        let (emitted, _) = set(&mut session, prop::HOST_GROUP_KEYS, &table);
         let (_, key, value) = parse_prop_is(&emitted[0]);
-        assert_eq!(key, prop::HOST_CHANNEL_KEYS);
-        let reported = 2 * items::CHANNEL_IDENTIFIER_LEN;
-        assert_eq!(value.len(), reported, "two unique channels, one id each");
+        assert_eq!(key, prop::HOST_GROUP_KEYS);
+        let reported = 2 * items::SHORT_GROUP_ID_LEN;
+        assert_eq!(
+            value.len(),
+            reported,
+            "two unique groups, one short ID each"
+        );
 
-        let (emitted, _) = set(&mut session, prop::HOST_CHANNEL_KEYS, &table[..40]);
+        let (emitted, _) = set(&mut session, prop::HOST_GROUP_KEYS, &table[..40]);
         expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
-        assert_eq!(get(&mut session, prop::HOST_CHANNEL_KEYS).len(), reported);
+        assert_eq!(get(&mut session, prop::HOST_GROUP_KEYS).len(), reported);
 
         // Peers: a repeated public key replaces the earlier entry.
         let mut peers = Vec::new();
@@ -17935,7 +18681,7 @@ mod tests {
         session.attach(false); // e.g. a bare UART with no possession story
 
         for (key, item) in [
-            (prop::HOST_CHANNEL_KEYS, &[0x42u8; 32][..]),
+            (prop::HOST_GROUP_KEYS, &[0x42u8; 32][..]),
             (prop::HOST_PEER_KEYS, &peer_entry(0x01)[..]),
         ] {
             let (emitted, effect) = set(&mut session, key, item);
@@ -17953,21 +18699,21 @@ mod tests {
 
         // Re-attaching over a secure transport unlocks provisioning.
         session.attach(true);
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
     }
 
     #[test]
-    fn provisioned_channel_id_is_an_implicit_filter() {
+    fn provisioned_group_hint_is_an_implicit_filter() {
         let mut session = test_session();
         enable(&mut session);
-        // Only a channel key is provisioned: filtering becomes
-        // configured (compatibility rule) and the derived id matches
-        // multicast and blind unicast on that channel.
-        install_channel_key(&mut session, &[0x42; 32]);
-        let id = wire_channel_id(&[0x42; 32]);
-        assert!(delivered(&mut session, &multicast_on(id)));
-        assert!(delivered(&mut session, &blind_unicast_on(id)));
-        let other = [id[0] ^ 0xFF, id[1]];
+        // Only a group key is provisioned: filtering becomes
+        // configured (compatibility rule) and the derived hint matches
+        // multicast and group unicast on that group.
+        install_group_key(&mut session, &[0x42; 32]);
+        let hint = wire_group_hint(&[0x42; 32]);
+        assert!(delivered(&mut session, &multicast_on(hint)));
+        assert!(delivered(&mut session, &group_unicast_on(hint)));
+        let other = [hint[0] ^ 0xFF, hint[1]];
         assert!(!delivered(&mut session, &multicast_on(other)));
         // Broadcasts stay implicitly accepted for live delivery.
         assert!(delivered(&mut session, &broadcast_frame()));
@@ -17975,7 +18721,7 @@ mod tests {
 
         // Detached queueing honors the same implicit filter.
         session.detach(0);
-        receive_detached(&mut session, &multicast_on(id), 0);
+        receive_detached(&mut session, &multicast_on(hint), 0);
         receive_detached(&mut session, &multicast_on(other), 0);
         session.attach(true);
         assert_eq!(queue_count(&mut session), 1);
@@ -17984,17 +18730,17 @@ mod tests {
     #[test]
     fn host_replacement_clears_key_tables() {
         let mut session = test_session();
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         insert_item(&mut session, prop::HOST_PEER_KEYS, &peer_entry(0x01));
 
         install_host_key(&mut session, &[0xAA; 32]);
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
         assert!(get(&mut session, prop::HOST_PEER_KEYS).is_empty());
 
         // CMD_RST clears them too.
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         let _ = session.reset(Status::RESET_SOFTWARE, &mut |_| {});
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
     }
 
     // ─── CAP_HOST_AUTO_ACK gate ──────────────────────────────────────
@@ -18071,32 +18817,43 @@ mod tests {
         packet.as_bytes().to_vec()
     }
 
-    /// A sealed BUAR from the test peer to the host through `channel_key`.
-    fn sealed_buar(counter: u32, channel_key: &[u8; 32]) -> Vec<u8> {
-        sealed_blind(counter, channel_key, true)
+    /// A sealed GUAR from the test peer to the host through `group_key`.
+    fn sealed_guar(counter: u32, group_key: &[u8; 32]) -> Vec<u8> {
+        sealed_group_unicast(counter, group_key, true)
     }
 
     /// The same frame with no acknowledgment asked for.
-    fn sealed_blind_unicast(counter: u32, channel_key: &[u8; 32]) -> Vec<u8> {
-        sealed_blind(counter, channel_key, false)
+    fn sealed_guni(counter: u32, group_key: &[u8; 32]) -> Vec<u8> {
+        sealed_group_unicast(counter, group_key, false)
     }
 
-    fn sealed_blind(counter: u32, channel_key: &[u8; 32], ack_requested: bool) -> Vec<u8> {
-        sealed_blind_carrying(counter, channel_key, ack_requested, &[3, 9, 9])
+    fn sealed_group_unicast(counter: u32, group_key: &[u8; 32], ack_requested: bool) -> Vec<u8> {
+        sealed_group_unicast_carrying(counter, group_key, ack_requested, &[3, 9, 9])
     }
 
     /// The same frame carrying `payload` (payload-type byte included).
-    fn sealed_blind_carrying(
+    fn sealed_group_unicast_carrying(
         counter: u32,
-        channel_key: &[u8; 32],
+        group_key: &[u8; 32],
         ack_requested: bool,
         payload: &[u8],
     ) -> Vec<u8> {
+        sealed_group_unicast_under(counter, group_key, ack_requested, payload, &test_pairwise())
+    }
+
+    /// The same frame, authenticated with the pairwise `keys`.
+    fn sealed_group_unicast_under(
+        counter: u32,
+        group_key: &[u8; 32],
+        ack_requested: bool,
+        payload: &[u8],
+        pairwise: &PairwiseKeys,
+    ) -> Vec<u8> {
         let engine = test_engine();
-        let channel_keys = engine.derive_channel_keys(&ChannelKey(*channel_key));
+        let group_keys = engine.derive_group_keys(&GroupKey(*group_key));
         let mut buf = [0u8; 96];
         let builder = PacketBuilder::new(&mut buf)
-            .blind_unicast(channel_keys.channel_id, NodeHint([0xC4, 0xC4, 0xC4]))
+            .group_unicast(group_keys.group_hint, NodeHint([0xC4, 0xC4, 0xC4]))
             .source_hint(NodeHint([0x0A, 0x0A, 0x0A]))
             .frame_counter(counter);
         let builder = if ack_requested {
@@ -18110,9 +18867,9 @@ mod tests {
             .payload(payload)
             .build()
             .unwrap();
-        let blind = engine.derive_blind_keys(&test_pairwise(), &channel_keys);
+        let keys = engine.derive_group_unicast_keys(pairwise, &group_keys);
         engine
-            .seal_blind_packet(&mut packet, &blind, &channel_keys)
+            .seal_group_unicast_packet(&mut packet, &keys, &group_keys)
             .unwrap();
         packet.as_bytes().to_vec()
     }
@@ -18225,19 +18982,19 @@ mod tests {
     }
 
     #[test]
-    fn buar_success_and_missing_channel_key() {
-        let channel_key = [0x42; 32];
+    fn guar_success_and_missing_group_key() {
+        let group_key = [0x42; 32];
         let mut session = auto_ack_session();
-        // Without the channel key the frame does not even pass
+        // Without the group key the frame does not even pass
         // filtering (its destination hint is concealed).
-        let frame = sealed_buar(7, &channel_key);
+        let frame = sealed_guar(7, &group_key);
         assert!(rx_effect(&mut session, &frame, 0).is_none());
         session.attach(true);
         assert_eq!(queue_count(&mut session), 0);
 
-        // With the channel key provisioned it is accepted,
-        // authenticated with the combined blind keys, and acked.
-        install_channel_key(&mut session, &channel_key);
+        // With the group key provisioned it is accepted,
+        // authenticated with the combined group unicast keys, and acked.
+        install_group_key(&mut session, &group_key);
         session.detach(0);
         let effect = rx_effect(&mut session, &frame, 0);
         expect_ack_transmit(&mut session, effect, None);
@@ -18314,26 +19071,72 @@ mod tests {
         assert_eq!(drained[1].1.flags, RX_FLAG_BUFFERED | RX_FLAG_ACKED);
     }
 
-    #[test]
-    fn ambiguous_source_hint_is_never_acked_but_full_key_resolves() {
-        let mut session = auto_ack_session();
-        // A second provisioned peer shares the 3-byte prefix (key
-        // writes need the secure attached link).
+    /// Provision `twin`, a second peer whose key shares the test peer's
+    /// 3-byte prefix, under keys of its own.
+    fn provision_twin(session: &mut TestSession) -> ([u8; 32], PairwiseKeys) {
         let mut twin = PEER_PUB;
         twin[31] ^= 0xFF;
+        let keys = PairwiseKeys {
+            k_enc: [0x6E; 32],
+            k_mic: [0x6F; 32],
+        };
+        // Key writes need the secure attached link.
         session.attach(true);
-        insert_item(
-            &mut session,
-            prop::HOST_PEER_KEYS,
-            &peer_item(&twin, &test_pairwise()),
-        );
+        insert_item(session, prop::HOST_PEER_KEYS, &peer_item(&twin, &keys));
+        session.detach(0);
+        (twin, keys)
+    }
+
+    /// A hint two provisioned peers share names both: each one's keys are
+    /// tried, and the frame is acked for the one whose keys open it, even
+    /// when that one is not the first match. Each keeps its own replay
+    /// window.
+    #[test]
+    fn a_colliding_source_hint_tries_every_matching_peer() {
+        let mut session = auto_ack_session();
+        let (_, twin_keys) = provision_twin(&mut session);
+
+        // From the twin, the second match.
+        let effect = rx_effect(&mut session, &sealed_unar(4, &twin_keys, false), 0);
+        expect_ack_transmit(&mut session, effect, None);
+        // From the test peer, with the same counter: its window is its own.
+        let effect = rx_effect(&mut session, &sealed_unar(4, &test_pairwise(), false), 0);
+        expect_ack_transmit(&mut session, effect, None);
+        // The full-key form still resolves directly.
+        let effect = rx_effect(&mut session, &sealed_unar(5, &test_pairwise(), true), 0);
+        expect_ack_transmit(&mut session, effect, None);
+
+        // Keys no matching peer holds open nothing, and earn no ack.
+        let stranger = PairwiseKeys {
+            k_enc: [0x7E; 32],
+            k_mic: [0x7F; 32],
+        };
+        assert!(rx_effect(&mut session, &sealed_unar(6, &stranger, false), 0).is_none());
+
+        session.attach(true);
+        let flags: Vec<u8> = drain(&mut session, 0)
+            .iter()
+            .map(|(_, meta)| meta.flags)
+            .collect();
+        let acked = RX_FLAG_BUFFERED | RX_FLAG_ACKED;
+        assert_eq!(flags, [acked, acked, acked, RX_FLAG_BUFFERED]);
+    }
+
+    /// The same for a group unicast, whose source hint is concealed in its
+    /// address block.
+    #[test]
+    fn a_colliding_source_hint_in_a_group_unicast_tries_every_matching_peer() {
+        let group_key = [0x42; 32];
+        let mut session = auto_ack_session();
+        let (_, twin_keys) = provision_twin(&mut session);
+        session.attach(true);
+        install_group_key(&mut session, &group_key);
         session.detach(0);
 
-        // Hint form: ambiguous, does not resolve, no ack.
-        assert!(rx_effect(&mut session, &sealed_unar(4, &test_pairwise(), false), 0).is_none());
-
-        // Full-key form (S flag): resolves and acks.
-        let effect = rx_effect(&mut session, &sealed_unar(4, &test_pairwise(), true), 0);
+        let frame = sealed_group_unicast_under(7, &group_key, true, &[3, 9, 9], &twin_keys);
+        let effect = rx_effect(&mut session, &frame, 0);
+        expect_ack_transmit(&mut session, effect, None);
+        let effect = rx_effect(&mut session, &sealed_guar(7, &group_key), 0);
         expect_ack_transmit(&mut session, effect, None);
     }
 
@@ -18506,7 +19309,7 @@ mod tests {
     }
 
     /// A provisioned session worth saving: PHY enabled on a custom
-    /// frequency, custom name, host key, one filter, channel key, peer.
+    /// frequency, custom name, host key, one filter, group key, peer.
     fn provisioned_session() -> TestSession {
         let mut session = test_session();
         set(&mut session, prop::PHY_FREQ, &906_875u32.to_le_bytes());
@@ -18518,7 +19321,7 @@ mod tests {
             prop::HOST_RX_FILTERS,
             &[items::FILTER_PKT_TYPE, 0],
         );
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         insert_item(
             &mut session,
             prop::HOST_PEER_KEYS,
@@ -18562,6 +19365,43 @@ mod tests {
     }
 
     #[test]
+    fn inactive_network_and_forwarder_settings_survive_a_snapshot() {
+        let mut saved = test_session().capture();
+        saved.meshcore_forwarding_enabled = true;
+        saved.wifi_enabled = true;
+        saved.lan_bearer.enabled = true;
+        saved.ip_dns.push(&[9, 9, 9, 9]).unwrap();
+        let mut bytes = [0u8; SNAPSHOT_MAX];
+        let len = saved.encode(&mut bytes).unwrap();
+
+        let config = SessionConfig {
+            meshcore_forwarder: false,
+            lan_bearer: crate::LanBearerRole::None,
+            wifi: None,
+            ip: None,
+            ..test_config()
+        };
+        let mut session: TestSession = Session::new(config, Status::RESET_POWER_ON, test_engine());
+        session.restore_at_boot(&bytes[..len]).unwrap();
+        assert_eq!(session.snapshot_skipped(), 0);
+        session.attach(true);
+        let caps = capabilities(&mut session);
+        for capability in [
+            cap::WIFI_SCAN,
+            cap::WIFI,
+            cap::IPV4,
+            cap::IPV6,
+            cap::LAN_BEARER,
+            cap::MESHCORE_FORWARDER,
+        ] {
+            assert!(!caps.contains(&capability));
+        }
+        let mut out = [0u8; SNAPSHOT_MAX];
+        let n = session.encode_snapshot(&mut out).unwrap();
+        assert_eq!(&bytes[..len], &out[..n]);
+    }
+
+    #[test]
     fn snapshot_round_trips_through_the_wire_encoding() {
         let session = provisioned_session();
         let mut bytes = [0u8; SNAPSHOT_MAX];
@@ -18576,11 +19416,11 @@ mod tests {
         assert!(matches!(effect, Effect::ApplyRadio(s) if s.enabled && s.freq_khz == 906_875));
         assert_eq!(booted.device_name(), "saved name");
         // The device domain came back; the host domain did not, and a
-        // multicast on the host's saved channel is no longer accepted
+        // multicast on the host's saved group is no longer accepted
         // because nothing was provisioned to accept it.
-        let id = test_engine().derive_channel_id(&ChannelKey([0x42; 32])).0;
+        let hint = test_engine().derive_group_hint(&GroupKey([0x42; 32])).0;
         booted.on_radio_rx(
-            &multicast_on(id),
+            &multicast_on(hint),
             &RadioRxInfo::measured(-80, 40, None),
             0,
             &mut |_: &[u8]| panic!("detached boot must not emit"),
@@ -18593,7 +19433,7 @@ mod tests {
         // unprovisioned, and the frame is dropped rather than queued.
         // Accepting everything when nothing is configured is about what a
         // live host is handed; there is nobody here to hold traffic for,
-        // and the device's own channel keys are not the host's.
+        // and the device's own group keys are not the host's.
         assert_eq!(queue_count(&mut booted), 0);
 
         // A truncated payload and a foreign format byte are both
@@ -18943,7 +19783,7 @@ mod tests {
     /// snapshot with every table full—the option framing costs about
     /// two octets an entry over the retired positional format.
     ///
-    /// A communicator's store keeps its peers and channel keys, so its
+    /// A communicator's store keeps its peers and group keys, so its
     /// snapshot never carries them; it holds the lists here as its
     /// firmware does.
     #[test]
@@ -18968,10 +19808,10 @@ mod tests {
                     .to_bytes(),
             );
         }
-        for seed in 0..MAX_CHANNEL_KEYS as u8 {
-            let _ = session.device.channel_keys.insert(ChannelKeyEntry {
-                key: [seed; items::CHANNEL_KEY_LEN],
-                id: [seed; items::CHANNEL_IDENTIFIER_LEN],
+        for seed in 0..MAX_GROUP_KEYS as u8 {
+            let _ = session.device.group_keys.insert(GroupKeyEntry {
+                key: [seed; items::GROUP_KEY_LEN],
+                short_id: [seed; items::SHORT_GROUP_ID_LEN],
             });
         }
         for seed in 0..MAX_DEV_PEERS as u8 {
@@ -19017,10 +19857,74 @@ mod tests {
             session.device.wifi_networks.insert(&raw[..len]).unwrap();
         }
 
-        let mut bytes = [0u8; SNAPSHOT_MAX];
-        let len = session
-            .encode_snapshot(&mut bytes)
-            .expect("a full snapshot must fit SNAPSHOT_MAX");
+        // Everything else that is left out while unset, at its widest.
+        let rule = b"<-ABC>-03:30:00<-XYZ>-04:30:00,M10.5.0/02:00:00,M11.5.0/02:00:00";
+        assert_eq!(rule.len(), TZ_RULE_MAX_LEN);
+        let mut v4 = [0; ip::V4_CONFIG_STATIC_LEN];
+        ip::V4Config {
+            method: ip::Method::Static,
+            address: [192, 168, 1, 9],
+            prefix: 24,
+            gateway: [192, 168, 1, 1],
+        }
+        .encode(&mut v4)
+        .unwrap();
+        let mut address = [0x20; 16];
+        address[1] = 1;
+        let group = umsh_ulcp::lan::Group {
+            port: 9999,
+            ..Default::default()
+        }
+        .encode();
+        let mut v6 = [0; ip::V6_CONFIG_STATIC_LEN];
+        ip::V6Config {
+            method: ip::Method::Static,
+            address,
+            prefix: 64,
+            gateway: address,
+        }
+        .encode(&mut v6)
+        .unwrap();
+        for (key, value) in [
+            (prop::IDENT_ROLE, &[1][..]),
+            (prop::MAC_REPEATER_DEFAULT_REGION, &[0x78, 0x53]),
+            (prop::MAC_REPEATER_MIN_RSSI, &(-90i16).to_le_bytes()),
+            (prop::MAC_REPEATER_MIN_SNR, &[5]),
+            (prop::IDENT_LOCATION, &[0x11; gnss::MAX_LOCATION_LEN]),
+            (prop::IDENT_ALTITUDE, &i32::MAX.to_le_bytes()),
+            (prop::IPV4_CONFIG, &v4),
+            (prop::IPV6_CONFIG, &v6),
+            (prop::TZ_RULE, rule),
+            (prop::LAN_BEARER_INGRESS_LIMIT, &1u16.to_le_bytes()),
+            (prop::LAN_BEARER_GROUP, &group),
+        ] {
+            assert!(session.apply_prop_set(key, value).is_ok(), "{key}");
+        }
+        #[cfg(feature = "node-msg")]
+        for n in 0..MAX_NODE_MSG_TYPES as u8 {
+            session.device.node_msg_types.insert([0x80 + n]).unwrap();
+        }
+        for n in 0..net::MAX_RESOLVERS as u8 {
+            address[15] = n;
+            session.device.ip_dns.push(&address).unwrap();
+        }
+
+        let mut bytes = [0u8; 4096];
+        let len = session.encode_snapshot(&mut bytes).unwrap();
+        for entry in SAVED_SCHEMA {
+            let kept_elsewhere = cfg!(feature = "communicator")
+                && matches!(
+                    u32::from(entry.number),
+                    prop::DEV_GROUP_KEYS | prop::DEV_PEERS
+                );
+            assert!(
+                kept_elsewhere
+                    || OptionDecoder::new(&bytes[1..len])
+                        .any(|item| item.unwrap().0 == entry.number),
+                "{} is not filled, so it is not counted",
+                entry.number
+            );
+        }
         assert!(len <= SNAPSHOT_MAX, "worst case is {len} octets");
 
         let mut booted: TestSession =
@@ -19029,7 +19933,7 @@ mod tests {
         booted.restore_at_boot(&bytes[..len]).unwrap();
         #[cfg(not(feature = "communicator"))]
         {
-            assert_eq!(booted.device.channel_keys.len, MAX_CHANNEL_KEYS);
+            assert_eq!(booted.device.group_keys.len, MAX_GROUP_KEYS);
             assert_eq!(booted.device.peers.len, MAX_DEV_PEERS);
         }
         assert_eq!(booted.device.admins.len, MAX_DEV_ADMINS);
@@ -19165,7 +20069,7 @@ mod tests {
         booted.attach(true);
         assert_eq!(booted.device_name(), "saved name");
         assert_eq!(get(&mut booted, prop::HOST_KEY), Vec::<u8>::new());
-        assert!(get(&mut booted, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut booted, prop::HOST_GROUP_KEYS).is_empty());
         assert!(get(&mut booted, prop::HOST_PEER_KEYS).is_empty());
         assert!(get(&mut booted, prop::HOST_RX_FILTERS).is_empty());
         assert_eq!(get(&mut booted, prop::HOST_AUTO_ACK), [0]);
@@ -19180,7 +20084,7 @@ mod tests {
         let mut session = test_session();
         enable(&mut session);
         install_host_key(&mut session, &HOST_PUB);
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         set(
             &mut session,
             prop::HOST_PEER_KEYS,
@@ -19301,7 +20205,7 @@ mod tests {
 
         session.attach(true);
         assert!(get(&mut session, prop::HOST_PEER_KEYS).is_empty());
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
         assert_eq!(get(&mut session, prop::HOST_KEY), HOST_PUB);
         assert_eq!(
             get(&mut session, prop::HOST_RX_QUEUE_DROPPED),
@@ -19668,6 +20572,151 @@ mod tests {
         }
     }
 
+    /// A copy of a source-routed frame carrying `trace`'s hints (hints-only),
+    /// and a Route Retry option with `retry` as its value when there is one.
+    /// Route Retry is dynamic, so every copy has the same MIC.
+    fn routed_unar_copy(
+        counter: u32,
+        keys: &PairwiseKeys,
+        trace: Option<&[u8]>,
+        retry: Option<&[u8]>,
+        tail: u8,
+    ) -> Vec<u8> {
+        let mut buf = [0u8; 96];
+        let mut builder = PacketBuilder::new(&mut buf)
+            .unicast(NodeHint([0xC4, 0xC4, 0xC4]))
+            .source_hint(NodeHint([0x0A, 0x0A, 0x0A]))
+            .frame_counter(counter)
+            .ack_requested()
+            .mic_size(MicSize::Mic8)
+            .flood_hops(15)
+            .option(OptionNumber::SourceRoute, &[]);
+        if let Some(retry) = retry {
+            builder = builder.option(OptionNumber::RouteRetry, retry);
+        }
+        if let Some(hints) = trace {
+            let mut value = vec![0xFE];
+            value.extend_from_slice(hints);
+            builder = builder.option(OptionNumber::Trace, &value);
+        }
+        let mut packet = builder.payload(&[3, 1, 2]).build().unwrap();
+        test_engine().seal_packet(&mut packet, keys).unwrap();
+        let mut frame = packet.as_bytes().to_vec();
+        frame[1] = umsh_core::FloodHops::new(15 - tail, tail).unwrap().0;
+        frame
+    }
+
+    /// The staged ack's Route Retry count, zero without the option.
+    fn ack_route_retry(ack: &[u8]) -> u8 {
+        let header = PacketHeader::parse(ack).unwrap();
+        ParsedOptions::extract(ack, header.options_range)
+            .unwrap()
+            .route_retry_count
+    }
+
+    /// A Route Retry of a packet already acknowledged is re-acknowledged by
+    /// a scoped flood with a trace and no source route, as far as the
+    /// retry's path hop count, carrying the retry's count. The retry is the
+    /// same packet, whatever its count: it takes no new queue entry.
+    #[test]
+    fn a_route_retry_is_reacked_by_a_scoped_flood_carrying_its_count() {
+        let mut session = auto_ack_session();
+        let keys = test_pairwise();
+        let hints = [0xA1, 0xB2, 0xC3, 0xD4];
+        let original = routed_unar_copy(1, &keys, Some(&hints), None, 0);
+        assert_eq!(
+            rx_effect(&mut session, &original, 0),
+            Some(Effect::StartTransmit)
+        );
+        let ack = session.tx_data().to_vec();
+        assert_eq!(ack_route_options(&ack), (Some(hints.to_vec()), true));
+        assert_eq!(ack_route_retry(&ack), 0);
+        session.on_tx_result(TxOutcome::Sent, 0, &mut |_: &[u8]| {});
+
+        // Two hints and no flood tail: a path hop count of three.
+        for (now_ms, value, count) in [(10_000, &[][..], 1), (20_000, &[2][..], 2)] {
+            let retry = routed_unar_copy(1, &keys, Some(&hints), Some(value), 0);
+            assert_eq!(
+                rx_effect(&mut session, &retry, now_ms),
+                Some(Effect::StartTransmit),
+                "count {count}"
+            );
+            let ack = session.tx_data().to_vec();
+            // It names the same packet.
+            let header = PacketHeader::parse(&ack).unwrap();
+            assert_eq!(
+                ack[header.mic_range],
+                expected_ack_trailer(&original, &keys)
+            );
+            assert_eq!(
+                PacketHeader::parse(&ack)
+                    .unwrap()
+                    .flood_hops
+                    .map(|hops| hops.remaining()),
+                Some(3),
+                "count {count}"
+            );
+            assert_eq!(ack_route_options(&ack), (None, true), "count {count}");
+            assert_eq!(ack_route_retry(&ack), count);
+            session.on_tx_result(TxOutcome::Sent, now_ms, &mut |_: &[u8]| {});
+        }
+
+        // Routed with no trace: the distance is unknown, so the re-ack
+        // floods at the unknown-distance budget, or past the flood tail.
+        for (counter, tail, expected) in [(2, 1, UNROUTED_ACK_FLOOD_HOPS), (3, 7, 8)] {
+            let original = routed_unar_copy(counter, &keys, None, None, tail);
+            assert!(rx_effect(&mut session, &original, 30_000).is_some());
+            session.on_tx_result(TxOutcome::Sent, 30_000, &mut |_: &[u8]| {});
+            let retry = routed_unar_copy(counter, &keys, None, Some(&[3]), tail);
+            assert!(rx_effect(&mut session, &retry, 40_000).is_some());
+            let ack = session.tx_data().to_vec();
+            assert_eq!(
+                PacketHeader::parse(&ack)
+                    .unwrap()
+                    .flood_hops
+                    .map(|hops| hops.remaining()),
+                Some(expected),
+                "tail {tail}"
+            );
+            assert_eq!(ack_route_retry(&ack), 3);
+            session.on_tx_result(TxOutcome::Sent, 40_000, &mut |_: &[u8]| {});
+        }
+
+        session.attach(true);
+        assert_eq!(queue_count(&mut session), 3, "retries coalesce");
+    }
+
+    /// A Route Retry heard for the first time is acknowledged as any first
+    /// copy is, along the way its trace names, and carries its count.
+    #[test]
+    fn the_first_ack_of_a_route_retry_carries_its_count() {
+        let mut session = auto_ack_session();
+        let hints = [0xA1, 0xB2];
+        let retry = routed_unar_copy(1, &test_pairwise(), Some(&hints), Some(&[2]), 0);
+        assert_eq!(
+            rx_effect(&mut session, &retry, 0),
+            Some(Effect::StartTransmit)
+        );
+        let ack = session.tx_data();
+        assert_eq!(ack_route_options(ack), (Some(hints.to_vec()), true));
+        assert_eq!(ack_route_retry(ack), 2);
+    }
+
+    /// The device holds no counter for the host's identity, so a Route
+    /// Report Request gets the bare MAC ack any frame gets.
+    #[test]
+    fn a_delegated_ack_to_a_route_report_request_is_bare() {
+        let mut session = auto_ack_session();
+        let keys = test_pairwise();
+        let request = sealed_unar_carrying(1, &keys, false, &[2, 0x0E]);
+        let effect = rx_effect(&mut session, &request, 0);
+        expect_ack_transmit(
+            &mut session,
+            effect,
+            Some(expected_ack_trailer(&request, &keys)),
+        );
+    }
+
     /// A traced frame with signal: the earliest entry, how the first
     /// repeater heard the sender, decides the slack.
     #[test]
@@ -19800,7 +20849,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_source_route_tail_preserves_request_regions() {
+    fn a_delegated_ack_carries_no_region_option() {
         let mut session = auto_ack_session();
         let mut buf = [0u8; 128];
         let mut packet = PacketBuilder::new(&mut buf)
@@ -19811,8 +20860,7 @@ mod tests {
             .mic_size(MicSize::Mic8)
             .option(OptionNumber::SourceRoute, &[])
             .option(OptionNumber::Trace, &[0xFE, 1, 2])
-            .region_code([3, 4])
-            .region_code([5, 6])
+            .regions(&umsh_core::RegionList::from_slice(&[[3, 4], [5, 6]]).unwrap())
             .payload(&[3, 1, 2])
             .build()
             .unwrap();
@@ -19829,34 +20877,34 @@ mod tests {
         let regions: Vec<Vec<u8>> = umsh_core::iter_options(ack, header.options_range)
             .filter_map(|entry| {
                 let (number, value) = entry.unwrap();
-                (OptionNumber::from(number) == OptionNumber::RegionCode).then(|| value.to_vec())
+                (OptionNumber::from(number) == OptionNumber::Region).then(|| value.to_vec())
             })
             .collect();
-        assert_eq!(regions, vec![vec![3, 4], vec![5, 6]]);
+        assert!(regions.is_empty());
     }
 
-    /// A sealed multicast frame on `channel_key` (channel keys act as
+    /// A sealed multicast frame on `group_key` (group keys act as
     /// the pairwise keys for multicast sealing).
-    fn sealed_multicast(counter: u32, channel_key: &[u8; 32], fill: u8) -> Vec<u8> {
-        sealed_multicast_carrying(counter, channel_key, &[3, 0xFF, fill])
+    fn sealed_multicast(counter: u32, group_key: &[u8; 32], fill: u8) -> Vec<u8> {
+        sealed_multicast_carrying(counter, group_key, &[3, 0xFF, fill])
     }
 
-    fn sealed_multicast_carrying(counter: u32, channel_key: &[u8; 32], payload: &[u8]) -> Vec<u8> {
-        sealed_multicast_from(counter, channel_key, None, payload)
+    fn sealed_multicast_carrying(counter: u32, group_key: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        sealed_multicast_from(counter, group_key, None, payload)
     }
 
     /// An unsigned multicast naming its source by `full_source`, or by a
     /// hint without one.
     fn sealed_multicast_from(
         counter: u32,
-        channel_key: &[u8; 32],
+        group_key: &[u8; 32],
         full_source: Option<&PublicKey>,
         payload: &[u8],
     ) -> Vec<u8> {
         let engine = test_engine();
-        let derived = engine.derive_channel_keys(&ChannelKey(*channel_key));
+        let derived = engine.derive_group_keys(&GroupKey(*group_key));
         let mut buf = [0u8; 128];
-        let builder = PacketBuilder::new(&mut buf).multicast(derived.channel_id);
+        let builder = PacketBuilder::new(&mut buf).multicast(derived.group_hint);
         let builder = match full_source {
             Some(key) => builder.source_full(key),
             None => builder.source_hint(NodeHint([0x0A, 0x0A, 0x0A])),
@@ -19877,20 +20925,20 @@ mod tests {
 
     #[test]
     fn authenticated_multicast_duplicates_coalesce_queue_locally() {
-        let channel_key = [0x42u8; 32];
+        let group_key = [0x42u8; 32];
         let mut session = auto_ack_session();
         session.attach(true);
-        install_channel_key(&mut session, &channel_key);
+        install_group_key(&mut session, &group_key);
         session.detach(0);
 
         // Exact retransmissions of an authenticated multicast frame
         // coalesce; no ack is ever generated for multicast.
-        let frame = sealed_multicast(9, &channel_key, 0x11);
+        let frame = sealed_multicast(9, &group_key, 0x11);
         assert!(rx_effect(&mut session, &frame, 0).is_none());
         assert!(rx_effect(&mut session, &frame, 5).is_none());
         // Different counter or different content queue separately.
-        assert!(rx_effect(&mut session, &sealed_multicast(10, &channel_key, 0x11), 0).is_none());
-        assert!(rx_effect(&mut session, &sealed_multicast(11, &channel_key, 0x22), 0).is_none());
+        assert!(rx_effect(&mut session, &sealed_multicast(10, &group_key, 0x11), 0).is_none());
+        assert!(rx_effect(&mut session, &sealed_multicast(11, &group_key, 0x22), 0).is_none());
 
         session.attach(true);
         assert_eq!(queue_count(&mut session), 3);
@@ -19899,39 +20947,34 @@ mod tests {
         }
     }
 
-    // ─── Mute tables (PROP_HOST_MUTED_CHANNELS / _PEERS) ─────────────
-
-    /// The full identifier of a channel, the item form of
-    /// `PROP_HOST_MUTED_CHANNELS`.
-    fn channel_tag(channel_key: &[u8; 32]) -> [u8; CHANNEL_TAG_LEN] {
-        test_engine()
-            .derive_channel_tag(&ChannelKey(*channel_key))
-            .0
-    }
+    // ─── Mute tables (PROP_HOST_MUTED_GROUPS / _PEERS) ─────────────
 
     #[test]
     fn mute_tables_hold_their_items_verbatim() {
         let mut session = test_session();
-        let tag = channel_tag(&[0x42; 32]);
+        let muted = short_group_id(&[0x42; 32]);
 
-        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_CHANNELS, &tag);
+        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_GROUPS, &muted);
         let (key, reported) = parse_table_notice(&emitted[0], Cmd::PropInserted, 5);
-        assert_eq!(key, prop::HOST_MUTED_CHANNELS);
-        assert_eq!(reported, tag, "a mute item names no secret");
-        assert_eq!(get(&mut session, prop::HOST_MUTED_CHANNELS), tag);
+        assert_eq!(key, prop::HOST_MUTED_GROUPS);
+        assert_eq!(reported, muted, "a mute item names no secret");
+        assert_eq!(get(&mut session, prop::HOST_MUTED_GROUPS), muted);
 
         // A repeat is STATUS_ALREADY; removal takes the item as its
         // selector, and removing what is not there is ITEM_NOT_FOUND.
-        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_CHANNELS, &tag);
+        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_GROUPS, &muted);
         expect_status(&emitted[0], 5, Status::ALREADY);
-        let (emitted, _) = remove_item(&mut session, prop::HOST_MUTED_CHANNELS, &tag);
-        assert_eq!(parse_table_notice(&emitted[0], Cmd::PropRemoved, 6).1, tag);
-        assert!(get(&mut session, prop::HOST_MUTED_CHANNELS).is_empty());
-        let (emitted, _) = remove_item(&mut session, prop::HOST_MUTED_CHANNELS, &tag);
+        let (emitted, _) = remove_item(&mut session, prop::HOST_MUTED_GROUPS, &muted);
+        assert_eq!(
+            parse_table_notice(&emitted[0], Cmd::PropRemoved, 6).1,
+            muted
+        );
+        assert!(get(&mut session, prop::HOST_MUTED_GROUPS).is_empty());
+        let (emitted, _) = remove_item(&mut session, prop::HOST_MUTED_GROUPS, &muted);
         expect_status(&emitted[0], 6, Status::ITEM_NOT_FOUND);
 
         // Wrong-width items are refused on both tables.
-        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_CHANNELS, &[0x11; 15]);
+        let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_GROUPS, &[0x11; 15]);
         expect_status(&emitted[0], 5, Status::INVALID_ARGUMENT);
         let (emitted, _) = insert_item(&mut session, prop::HOST_MUTED_PEERS, &[0x11; 31]);
         expect_status(&emitted[0], 5, Status::INVALID_ARGUMENT);
@@ -19952,13 +20995,13 @@ mod tests {
         insert_item(&mut session, prop::HOST_MUTED_PEERS, &PEER_PUB);
         insert_item(
             &mut session,
-            prop::HOST_MUTED_CHANNELS,
-            &channel_tag(&[0x42; 32]),
+            prop::HOST_MUTED_GROUPS,
+            &short_group_id(&[0x42; 32]),
         );
 
         install_host_key(&mut session, &[0xAA; 32]);
         assert!(get(&mut session, prop::HOST_MUTED_PEERS).is_empty());
-        assert!(get(&mut session, prop::HOST_MUTED_CHANNELS).is_empty());
+        assert!(get(&mut session, prop::HOST_MUTED_GROUPS).is_empty());
     }
 
     #[test]
@@ -20041,62 +21084,62 @@ mod tests {
     }
 
     #[test]
-    fn a_muted_channel_is_matched_by_the_key_that_authenticated_it() {
-        let channel_key = [0x42u8; 32];
+    fn a_muted_group_is_matched_by_the_key_that_authenticated_it() {
+        let group_key = [0x42u8; 32];
         let other_key = [0x43u8; 32];
         let mut session = auto_ack_session();
         session.attach(true);
-        install_channel_key(&mut session, &channel_key);
-        install_channel_key(&mut session, &other_key);
-        // Muting names the full identifier, which is what tells two
-        // channels apart; the two-octet on-wire one cannot.
+        install_group_key(&mut session, &group_key);
+        install_group_key(&mut session, &other_key);
+        // Muting names the short group ID, which tells two groups apart
+        // where the two-octet hint cannot.
         insert_item(
             &mut session,
-            prop::HOST_MUTED_CHANNELS,
-            &channel_tag(&channel_key),
+            prop::HOST_MUTED_GROUPS,
+            &short_group_id(&group_key),
         );
         session.detach(0);
 
-        rx_effect(&mut session, &sealed_multicast(1, &channel_key, 0x11), 0);
+        rx_effect(&mut session, &sealed_multicast(1, &group_key, 0x11), 0);
         let notice = session.take_queued_notice().expect("queued");
         assert_eq!(notice.class, QueuedClass::Group);
         assert!(!notice.cue);
 
         rx_effect(&mut session, &sealed_multicast(2, &other_key, 0x11), 0);
         let notice = session.take_queued_notice().expect("queued");
-        assert!(notice.cue, "the other channel was never muted");
+        assert!(notice.cue, "the other group was never muted");
     }
 
-    /// A key other than `[0x42; 32]` with the same two-octet identifier:
+    /// A key other than `[0x42; 32]` with the same group hint:
     /// the first `n ‖ 77…77`, counting `n` up from zero, that has it.
     fn colliding_with_0x42() -> [u8; 32] {
         let mut key = [0x77; 32];
         key[..4].copy_from_slice(&0x2A2Du32.to_be_bytes());
         let engine = test_engine();
         assert_eq!(
-            engine.derive_channel_id(&ChannelKey(key)),
-            engine.derive_channel_id(&ChannelKey([0x42; 32]))
+            engine.derive_group_hint(&GroupKey(key)),
+            engine.derive_group_hint(&GroupKey([0x42; 32]))
         );
         key
     }
 
-    /// Keys that share an identifier are each tried, in either order, so
+    /// Keys that share a hint are each tried, in either order, so
     /// a frame is matched to the key that sealed it, and muting one leaves
     /// the other heard.
     #[test]
-    fn colliding_channels_are_told_apart_by_the_key_that_opened_the_frame() {
+    fn colliding_groups_are_told_apart_by_the_key_that_opened_the_frame() {
         let muted = [0x42u8; 32];
         let heard = colliding_with_0x42();
         for order in [[muted, heard], [heard, muted]] {
             let mut session = auto_ack_session();
             session.attach(true);
             for key in order {
-                install_channel_key(&mut session, &key);
+                install_group_key(&mut session, &key);
             }
             insert_item(
                 &mut session,
-                prop::HOST_MUTED_CHANNELS,
-                &channel_tag(&muted),
+                prop::HOST_MUTED_GROUPS,
+                &short_group_id(&muted),
             );
             session.detach(0);
 
@@ -20127,12 +21170,12 @@ mod tests {
 
     fn emergency_key() -> [u8; 32] {
         test_engine()
-            .derive_named_channel_key(umsh_text::emergency::CHANNEL_NAME)
+            .derive_public_group_key(umsh_text::emergency::GROUP_NAME)
             .unwrap()
             .0
     }
 
-    /// A key other than `EMERGENCY`'s with the same two-octet identifier:
+    /// A key other than `EMERGENCY`'s with the same group hint:
     /// the first `n ‖ 77…77`, counting `n` up from zero, that has it. The
     /// search takes a while in a debug build, so its result is written
     /// down and checked.
@@ -20141,19 +21184,19 @@ mod tests {
         key[..4].copy_from_slice(&0xB283u32.to_be_bytes());
         let engine = test_engine();
         assert_eq!(
-            engine.derive_channel_id(&ChannelKey(key)),
-            engine.derive_channel_id(&ChannelKey(emergency_key()))
+            engine.derive_group_hint(&GroupKey(key)),
+            engine.derive_group_hint(&GroupKey(emergency_key()))
         );
         key
     }
 
-    /// A detached session holding `channels`, with the signer provisioned
+    /// A detached session holding `groups`, with the signer provisioned
     /// as a peer beside the test peer.
-    fn signer_session(channels: &[[u8; 32]]) -> TestSession {
+    fn signer_session(groups: &[[u8; 32]]) -> TestSession {
         let mut session = auto_ack_session();
         session.attach(true);
-        for key in channels {
-            install_channel_key(&mut session, key);
+        for key in groups {
+            install_group_key(&mut session, key);
         }
         insert_item(
             &mut session,
@@ -20174,8 +21217,8 @@ mod tests {
         full_source: bool,
         /// Encrypt the body, which `EMERGENCY` forbids.
         encrypted: bool,
-        /// The channel whose commitment the signature covers, when not
-        /// the one the frame is sealed under.
+        /// The key of the group whose ID the signature covers, when that
+        /// is not the group the frame is sealed under.
         signed_on: Option<[u8; 32]>,
         /// Flip a signature bit before sealing, so the MIC still passes.
         corrupt: bool,
@@ -20194,16 +21237,15 @@ mod tests {
             }
         }
 
-        fn sealed_on(&self, channel_key: &[u8; 32]) -> Vec<u8> {
+        fn sealed_on(&self, group_key: &[u8; 32]) -> Vec<u8> {
             use ed25519_dalek::Signer;
             let engine = test_engine();
             let signing = ed25519_dalek::SigningKey::from_bytes(&self.seed);
             let public = PublicKey(signing.verifying_key().to_bytes());
-            let derived = engine.derive_channel_keys(&ChannelKey(*channel_key));
-            let commitment = engine
-                .derive_channel_commitment(&ChannelKey(self.signed_on.unwrap_or(*channel_key)));
+            let derived = engine.derive_group_keys(&GroupKey(*group_key));
+            let group_id = engine.derive_group_id(&GroupKey(self.signed_on.unwrap_or(*group_key)));
             let mut buf = [0u8; 256];
-            let builder = PacketBuilder::new(&mut buf).multicast(derived.channel_id);
+            let builder = PacketBuilder::new(&mut buf).multicast(derived.group_hint);
             let builder = if self.full_source {
                 builder.source_full(&public)
             } else {
@@ -20222,7 +21264,7 @@ mod tests {
                 &header,
                 packet.as_bytes(),
                 None,
-                Some(&commitment),
+                Some(&group_id),
                 &mut input,
             )
             .unwrap();
@@ -20362,7 +21404,7 @@ mod tests {
         assert!(!notice.cue, "encrypted");
         assert_eq!(notice.depth, 2);
 
-        // The same frames are ordinary chat on another channel.
+        // The same frames are ordinary chat on another group.
         let encrypted = SignedMulticast {
             encrypted: true,
             ..SignedMulticast::new(3, FIRE)
@@ -20437,13 +21479,13 @@ mod tests {
         assert!(queued_notice(&mut session, &next, 1_000).cue);
     }
 
-    /// A signature names the channel it was made for. One made for a
-    /// channel sharing `EMERGENCY`'s identifier and resealed under
+    /// A signature names the group it was made for. One made for a
+    /// group sharing `EMERGENCY`'s hint and resealed under
     /// `EMERGENCY` does not verify there; resealed the other way, it is a
-    /// message on the colliding channel, which asks for no signature.
+    /// message on the colliding group, which asks for no signature.
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn a_signature_transplanted_across_colliding_channels_does_not_cue_on_emergency() {
+    fn a_signature_transplanted_across_colliding_groups_does_not_cue_on_emergency() {
         let emergency = emergency_key();
         let colliding = colliding_with_emergency();
         for order in [[emergency, colliding], [colliding, emergency]] {
@@ -20477,7 +21519,7 @@ mod tests {
     #[test]
     fn public_chat_needs_a_full_source_and_no_signature() {
         let emergency = emergency_key();
-        let public = test_engine().derive_named_channel_key("public").unwrap().0;
+        let public = test_engine().derive_public_group_key("public").unwrap().0;
         let mut session = signer_session(&[emergency, public]);
         let sender = PublicKey(public_key_of(&STRANGER_SEED));
         let notice = queued_notice(
@@ -20495,13 +21537,13 @@ mod tests {
         assert_eq!(notice.depth, 2);
     }
 
-    /// Blind unicast on a well-known channel carries only repair requests,
+    /// Group unicast on a well-known group carries only repair requests,
     /// which are no one's to read: chat that comes that way raises no cue.
-    /// On any other channel it does.
+    /// On any other group it does.
     #[test]
-    fn blind_unicast_chat_on_a_well_known_channel_raises_no_cue() {
+    fn group_unicast_chat_on_a_well_known_group_raises_no_cue() {
         let emergency = emergency_key();
-        let public = test_engine().derive_named_channel_key("public").unwrap().0;
+        let public = test_engine().derive_public_group_key("public").unwrap().0;
         let other_key = [0x43u8; 32];
         let mut session = signer_session(&[emergency, public, other_key]);
         for (counter, key, cue) in [
@@ -20509,8 +21551,8 @@ mod tests {
             (2, public, false),
             (3, other_key, true),
         ] {
-            let blind = sealed_blind_carrying(counter, &key, true, FIRE);
-            let effect = rx_effect(&mut session, &blind, 0);
+            let frame = sealed_group_unicast_carrying(counter, &key, true, FIRE);
+            let effect = rx_effect(&mut session, &frame, 0);
             expect_ack_transmit(&mut session, effect, None);
             let notice = session.take_queued_notice().expect("queued for the host");
             assert_eq!(notice.class, QueuedClass::Direct);
@@ -20540,6 +21582,30 @@ mod tests {
         assert!(!booted.test_message_alerts());
     }
 
+    #[cfg(feature = "communicator")]
+    #[test]
+    fn refuse_strangers_is_a_saved_device_setting() {
+        let mut session = test_session();
+        session.attach(true);
+        assert_eq!(get(&mut session, prop::REFUSE_STRANGERS), [0]);
+        set(&mut session, prop::REFUSE_STRANGERS, &[1]);
+        assert!(session.refuse_strangers());
+        assert_eq!(get(&mut session, prop::REFUSE_STRANGERS), [1]);
+
+        save(&mut session);
+        let mut bytes = [0; SNAPSHOT_MAX];
+        let len = session.encode_snapshot(&mut bytes).unwrap();
+        let mut booted: TestSession =
+            Session::new(test_config(), Status::RESET_POWER_ON, test_engine());
+        booted.restore_at_boot(&bytes[..len]).unwrap();
+        assert!(booted.refuse_strangers());
+
+        // A snapshot from before it existed restores it clear.
+        let old = strip_snapshot_options(&bytes[..len], &[prop::REFUSE_STRANGERS]);
+        booted.restore_at_boot(&old).unwrap();
+        assert!(!booted.refuse_strangers());
+    }
+
     #[test]
     fn an_unattributed_frame_raises_no_cue() {
         // Accepted by an explicit filter with no key to open it: nothing
@@ -20553,8 +21619,8 @@ mod tests {
         );
         insert_item(
             &mut session,
-            prop::HOST_MUTED_CHANNELS,
-            &channel_tag(&[0x42; 32]),
+            prop::HOST_MUTED_GROUPS,
+            &short_group_id(&[0x42; 32]),
         );
         session.detach(0);
 
@@ -20566,7 +21632,7 @@ mod tests {
 
     #[test]
     fn unauthenticated_multicast_duplicates_occupy_separate_entries() {
-        // Accepted via an explicit packet-type filter with no channel
+        // Accepted via an explicit packet-type filter with no group
         // key: the device cannot authenticate, so no protocol-defined
         // duplicate detection applies.
         let mut session = test_session();
@@ -20650,7 +21716,7 @@ mod tests {
         let _ = session.reset(Status::RESET_SOFTWARE, &mut |_: &[u8]| {});
         assert_eq!(get(&mut session, prop::DEV_KEY), public_key);
 
-        // Replacing the identity is permitted; peer list and channel
+        // Replacing the identity is permitted; peer list and group
         // keys survive the replacement (they are not derived from it).
         insert_item(&mut session, prop::DEV_PEERS, &[0xD0; 32]);
         let replaced = provision_identity(&mut session, 3, &[0x22; 32]);
@@ -20704,7 +21770,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_and_dev_channel_writes_require_a_secure_link() {
+    fn identity_and_dev_group_writes_require_a_secure_link() {
         let mut session = test_session();
         session.attach(false);
 
@@ -20714,9 +21780,9 @@ mod tests {
             assert!(effect.is_none());
             expect_status(&emitted[0], 2, Status::INVALID_STATE);
         }
-        let (emitted, _) = insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &[0x42; 32]);
+        let (emitted, _) = insert_item(&mut session, prop::DEV_GROUP_KEYS, &[0x42; 32]);
         expect_status(&emitted[0], 5, Status::INVALID_STATE);
-        let (emitted, _) = set(&mut session, prop::DEV_CHANNEL_KEYS, &[0x42; 32]);
+        let (emitted, _) = set(&mut session, prop::DEV_GROUP_KEYS, &[0x42; 32]);
         expect_status(&emitted[0], 2, Status::INVALID_STATE);
 
         // Peer public keys carry no secret material: no gate, like
@@ -20728,18 +21794,18 @@ mod tests {
     }
 
     #[test]
-    fn dev_channel_keys_and_peers_lifecycle() {
+    fn dev_group_keys_and_peers_lifecycle() {
         let mut session = test_session();
-        let dev_channel = [0x66u8; 32];
-        let expected_id = channel_identifier(&dev_channel);
+        let dev_group = [0x66u8; 32];
+        let expected = short_group_id(&dev_group);
 
-        // Channel keys are reported as their derived identifier; the key
+        // Group keys are reported as their derived short group ID; the key
         // itself is never read back.
-        let (emitted, _) = insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        let (emitted, _) = insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         let (_, reported) = parse_table_notice(&emitted[0], Cmd::PropInserted, 5);
-        assert_eq!(reported, expected_id);
-        assert_eq!(get(&mut session, prop::DEV_CHANNEL_KEYS), expected_id);
-        let (emitted, _) = insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        assert_eq!(reported, expected);
+        assert_eq!(get(&mut session, prop::DEV_GROUP_KEYS), expected);
+        let (emitted, _) = insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         expect_status(&emitted[0], 5, Status::ALREADY);
 
         // Peers are reported as the item itself; duplicates collapse
@@ -20763,9 +21829,9 @@ mod tests {
         assert_eq!(digest, [0xD1; 32]);
         let (emitted, _) = remove_item(&mut session, prop::DEV_PEERS, &[0xD1; 32]);
         expect_status(&emitted[0], 6, Status::ITEM_NOT_FOUND);
-        let (emitted, _) = remove_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        let (emitted, _) = remove_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         let (_, digest) = parse_table_notice(&emitted[0], Cmd::PropRemoved, 6);
-        assert_eq!(digest, expected_id);
+        assert_eq!(digest, expected);
 
         // Capacity bounds.
         for seed in 0..MAX_DEV_PEERS as u8 {
@@ -20815,6 +21881,22 @@ mod tests {
         expect_status(&emitted[0], 5, Status::NOMEM);
     }
 
+    /// The name and the PHY settings are in what the device tells its
+    /// network about itself, which hears of changes by this version alone.
+    #[test]
+    fn a_rename_and_a_phy_change_move_the_dev_domain_version() {
+        let mut session = test_session();
+        for (key, value) in [
+            (prop::DEV_NAME, &b"Ridge"[..]),
+            (prop::PHY_LORA_SF, &[9]),
+            (prop::PHY_ENABLED, &[1]),
+        ] {
+            let before = session.dev_domain_version();
+            set(&mut session, key, value);
+            assert_ne!(session.dev_domain_version(), before, "{key}");
+        }
+    }
+
     /// Who may manage the device is device-domain state, so every change
     /// to it has to reach whatever answers management requests.
     #[test]
@@ -20859,50 +21941,47 @@ mod tests {
     fn dev_domain_version_tracks_node_table_changes() {
         let mut session = test_session();
         assert_eq!(session.dev_domain_version(), 0);
-        assert_eq!(session.dev_channel_keys().count(), 0);
+        assert_eq!(session.dev_group_keys().count(), 0);
         assert_eq!(session.dev_peers().count(), 0);
         assert!(session.dev_key().is_none());
 
         // Every successful device-table mutation moves the version and
         // is visible through the node-sync accessors.
-        let dev_channel = [0x66u8; 32];
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        let dev_group = [0x66u8; 32];
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         assert_eq!(session.dev_domain_version(), 1);
-        assert_eq!(
-            session.dev_channel_keys().collect::<Vec<_>>(),
-            [dev_channel]
-        );
+        assert_eq!(session.dev_group_keys().collect::<Vec<_>>(), [dev_group]);
         insert_item(&mut session, prop::DEV_PEERS, &[0xD0; 32]);
         assert_eq!(session.dev_domain_version(), 2);
         assert_eq!(session.dev_peers().collect::<Vec<_>>(), [[0xD0; 32]]);
 
         // Failed mutations do not: the node has nothing to re-sync.
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         remove_item(&mut session, prop::DEV_PEERS, &[0xEE; 32]);
         assert_eq!(session.dev_domain_version(), 2);
 
         // Neither do host-domain mutations—device and host tables are
         // independent surfaces.
-        insert_item(&mut session, prop::HOST_CHANNEL_KEYS, &[0x42; 32]);
+        insert_item(&mut session, prop::HOST_GROUP_KEYS, &[0x42; 32]);
         assert_eq!(session.dev_domain_version(), 2);
 
         // Whole-table set and remove bump.
         set(&mut session, prop::DEV_PEERS, &[0xD1; 32]);
         assert_eq!(session.dev_domain_version(), 3);
-        remove_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        remove_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         assert_eq!(session.dev_domain_version(), 4);
 
         // CMD_RST rebuilds the tables (from the snapshot when one is
         // saved, post-reset defaults otherwise)—always a re-sync.
         let _ = session.reset(Status::RESET_SOFTWARE, &mut |_: &[u8]| {});
         assert_eq!(session.dev_domain_version(), 5);
-        assert_eq!(session.dev_channel_keys().count(), 0);
+        assert_eq!(session.dev_group_keys().count(), 0);
         assert_eq!(session.dev_peers().count(), 0);
 
         // A boot restore replays the saved tables into a fresh session:
         // the version moves off its initial value so the firmware
         // publishes the restored tables to the node.
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         save(&mut session);
         let mut bytes = [0u8; SNAPSHOT_MAX];
         let len = session.encode_snapshot(&mut bytes).unwrap();
@@ -20911,31 +21990,31 @@ mod tests {
         assert_eq!(booted.dev_domain_version(), 0);
         booted.restore_at_boot(&bytes[..len]).unwrap();
         assert_ne!(booted.dev_domain_version(), 0);
-        assert_eq!(booted.dev_channel_keys().collect::<Vec<_>>(), [dev_channel]);
+        assert_eq!(booted.dev_group_keys().collect::<Vec<_>>(), [dev_group]);
     }
 
     #[test]
-    fn dev_channel_keys_do_not_create_host_receive_filters() {
+    fn dev_group_keys_do_not_create_host_receive_filters() {
         let mut session = test_session();
         enable(&mut session);
         // Host filtering is configured (host key present), and the
-        // device identity participates in its own channel.
+        // device identity participates in its own group.
         install_host_key(&mut session, &HOST_PUB);
-        let dev_channel = [0x66u8; 32];
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
-        let dev_id = test_engine().derive_channel_id(&ChannelKey(dev_channel)).0;
+        let dev_group = [0x66u8; 32];
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
+        let dev_hint = test_engine().derive_group_hint(&GroupKey(dev_group)).0;
 
-        // Traffic on the device channel reaches the host only through
+        // Traffic on the device group reaches the host only through
         // the host's own filtering—it is not queued.
         session.detach(0);
-        receive_detached(&mut session, &multicast_on(dev_id), 0);
+        receive_detached(&mut session, &multicast_on(dev_hint), 0);
         session.attach(true);
         assert_eq!(queue_count(&mut session), 0);
 
-        // The same frame with a matching *host* channel key queues.
-        install_channel_key(&mut session, &dev_channel);
+        // The same frame with a matching *host* group key queues.
+        install_group_key(&mut session, &dev_group);
         session.detach(0);
-        receive_detached(&mut session, &multicast_on(dev_id), 0);
+        receive_detached(&mut session, &multicast_on(dev_hint), 0);
         session.attach(true);
         assert_eq!(queue_count(&mut session), 1);
     }
@@ -20943,9 +22022,9 @@ mod tests {
     #[test]
     fn snapshot_carries_device_tables_but_never_the_identity() {
         let mut session = test_session();
-        let dev_channel = [0x66u8; 32];
-        let dev_id = channel_identifier(&dev_channel);
-        insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &dev_channel);
+        let dev_group = [0x66u8; 32];
+        let dev_short_id = short_group_id(&dev_group);
+        insert_item(&mut session, prop::DEV_GROUP_KEYS, &dev_group);
         insert_item(&mut session, prop::DEV_PEERS, &[0xD0; 32]);
         let public_key = provision_identity(&mut session, 7, &[0x11; 32]);
         save(&mut session);
@@ -20964,7 +22043,7 @@ mod tests {
             Session::new(test_config(), Status::RESET_POWER_ON, test_engine());
         booted.restore_at_boot(&bytes[..len]).unwrap();
         booted.attach(true);
-        assert_eq!(get(&mut booted, prop::DEV_CHANNEL_KEYS), dev_id);
+        assert_eq!(get(&mut booted, prop::DEV_GROUP_KEYS), dev_short_id);
         assert_eq!(get(&mut booted, prop::DEV_PEERS), [0xD0; 32]);
         assert!(get(&mut booted, prop::DEV_KEY).is_empty());
         booted.set_boot_identity(public_key);
@@ -20972,7 +22051,7 @@ mod tests {
 
         // Host replacement never touches the device domain.
         install_host_key(&mut booted, &[0xBB; 32]);
-        assert_eq!(get(&mut booted, prop::DEV_CHANNEL_KEYS), dev_id);
+        assert_eq!(get(&mut booted, prop::DEV_GROUP_KEYS), dev_short_id);
         assert_eq!(get(&mut booted, prop::DEV_PEERS), [0xD0; 32]);
         assert_eq!(get(&mut booted, prop::DEV_KEY), public_key);
     }
@@ -21049,10 +22128,10 @@ mod tests {
     #[test]
     fn lists_a_store_keeps_stay_out_of_the_snapshot() {
         static DEFAULTS: [[u8; 32]; 1] = [[0x5A; 32]];
-        let default_id = channel_identifier(&DEFAULTS[0]);
+        let default_short_id = short_group_id(&DEFAULTS[0]);
         let mut session = test_session();
         session.hold_lists(&DEFAULTS, None);
-        assert_eq!(get(&mut session, prop::DEV_CHANNEL_KEYS), default_id);
+        assert_eq!(get(&mut session, prop::DEV_GROUP_KEYS), default_short_id);
         assert!(get(&mut session, prop::DEV_PEERS).is_empty());
         let mut record = [0u8; HELD_LISTS_MAX];
         assert_eq!(session.lists_to_keep(&mut record), None, "nothing changed");
@@ -21078,7 +22157,7 @@ mod tests {
         booted.hold_lists(&DEFAULTS, Some(&record[..len]));
         booted.attach(true);
         assert_eq!(get(&mut booted, prop::DEV_PEERS), [0xD0; 32]);
-        assert_eq!(get(&mut booted, prop::DEV_CHANNEL_KEYS), default_id);
+        assert_eq!(get(&mut booted, prop::DEV_GROUP_KEYS), default_short_id);
 
         remove_item(&mut session, prop::DEV_PEERS, &[0xD0; 32]);
         let _ = restore(&mut session);
@@ -21106,7 +22185,7 @@ mod tests {
         assert_eq!(session.lists_to_keep(&mut record), None);
         let _ = session.reset(Status::RESET_SOFTWARE, &mut |_: &[u8]| {});
         assert!(get(&mut session, prop::DEV_PEERS).is_empty());
-        assert_eq!(get(&mut session, prop::DEV_CHANNEL_KEYS), default_id);
+        assert_eq!(get(&mut session, prop::DEV_GROUP_KEYS), default_short_id);
     }
 
     #[test]
@@ -21313,8 +22392,8 @@ mod tests {
         let len = frame::prop_insert(
             &mut buf,
             3,
-            prop::DEV_CHANNEL_KEYS,
-            &[7u8; items::CHANNEL_KEY_LEN],
+            prop::DEV_GROUP_KEYS,
+            &[7u8; items::GROUP_KEY_LEN],
         )
         .unwrap();
         let (emitted, _) = device(&mut session, &buf[..len]);
@@ -21481,7 +22560,7 @@ mod tests {
         let mut buf = [0u8; 64];
         for key in [
             prop::HOST_KEY,
-            prop::HOST_CHANNEL_KEYS,
+            prop::HOST_GROUP_KEYS,
             prop::HOST_PEER_KEYS,
             prop::HOST_RX_FILTERS,
             prop::HOST_AUTO_ACK,
@@ -21593,9 +22672,9 @@ mod tests {
         }
         let mut buf = [0u8; 64];
         for key in [
-            prop::HOST_CHANNEL_KEYS,
+            prop::HOST_GROUP_KEYS,
             prop::HOST_PEER_KEYS,
-            prop::HOST_MUTED_CHANNELS,
+            prop::HOST_MUTED_GROUPS,
             prop::HOST_MUTED_PEERS,
             prop::HOST_AUTO_ACK,
             prop::HOST_RX_QUEUE_COUNT,
@@ -21626,13 +22705,13 @@ mod tests {
         assert_eq!(session.host.queue.len, 0);
     }
 
-    /// A detached device holding channel and peer keys, with delegated
+    /// A detached device holding group and peer keys, with delegated
     /// acknowledgment on.
     fn custody_session() -> TestSession {
         let mut session = test_session();
         enable(&mut session);
         install_host_key(&mut session, &HOST_PUB);
-        install_channel_key(&mut session, &[0x42; 32]);
+        install_group_key(&mut session, &[0x42; 32]);
         insert_item(
             &mut session,
             prop::HOST_PEER_KEYS,
@@ -21652,7 +22731,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_message_outlasts_newer_channel_and_direct_traffic() {
+    fn a_held_message_outlasts_newer_multicast_and_direct_traffic() {
         let mut session = custody_session();
         let keys = test_pairwise();
         let first = sealed_unar(1, &keys, false);
@@ -21662,13 +22741,13 @@ mod tests {
                 rx_effect(&mut session, &sealed_multicast(counter, &[0x42; 32], 1), 0).is_none()
             );
         }
-        // Newer channel traffic displaces older channel traffic.
+        // Newer multicast traffic displaces older multicast traffic.
         for counter in 100..105 {
             assert!(
                 rx_effect(&mut session, &sealed_multicast(counter, &[0x42; 32], 2), 0).is_none()
             );
         }
-        // A newer direct message displaces channel traffic too.
+        // A newer direct message displaces multicast traffic too.
         let second = sealed_unar(2, &keys, false);
         acked(&mut session, &second, 0);
 
@@ -21703,7 +22782,7 @@ mod tests {
 
         session.attach(true);
         assert!(get(&mut session, prop::HOST_PEER_KEYS).is_empty());
-        assert!(get(&mut session, prop::HOST_CHANNEL_KEYS).is_empty());
+        assert!(get(&mut session, prop::HOST_GROUP_KEYS).is_empty());
         assert_eq!(get(&mut session, prop::HOST_KEY), HOST_PUB);
         let drained = drain(&mut session, 0);
         assert_eq!(drained[0].0, first);
@@ -21816,8 +22895,8 @@ mod tests {
         let len = frame::prop_insert(
             &mut buf,
             5,
-            prop::DEV_CHANNEL_KEYS,
-            &[7u8; items::CHANNEL_KEY_LEN],
+            prop::DEV_GROUP_KEYS,
+            &[7u8; items::GROUP_KEY_LEN],
         )
         .unwrap();
         let (emitted, _) = dispatch(&mut session, &buf[..len], 0);
@@ -21826,8 +22905,8 @@ mod tests {
         let len = frame::prop_insert(
             &mut buf,
             TID_UNSOLICITED,
-            prop::DEV_CHANNEL_KEYS,
-            &[7u8; items::CHANNEL_KEY_LEN],
+            prop::DEV_GROUP_KEYS,
+            &[7u8; items::GROUP_KEY_LEN],
         )
         .unwrap();
         let emitted = admin(&mut session, &buf[..len]);
@@ -23778,25 +24857,25 @@ mod tests {
         }
 
         #[test]
-        fn a_channel_is_named_by_its_identifier() {
+        fn a_group_is_named_by_its_short_group_id() {
             let mut session = node_msg_session();
-            insert_item(&mut session, prop::DEV_CHANNEL_KEYS, &[0x42; 32]);
-            let identifier: [u8; 16] = get(&mut session, prop::DEV_CHANNEL_KEYS)[..16]
+            insert_item(&mut session, prop::DEV_GROUP_KEYS, &[0x42; 32]);
+            let short_id: [u8; 16] = get(&mut session, prop::DEV_GROUP_KEYS)[..16]
                 .try_into()
                 .unwrap();
             let mut meta = SendMeta::new(Kind::Multicast);
-            meta.channel = Some(identifier);
+            meta.group = Some(short_id);
             let (_, effect) = dispatch(&mut session, &send_frame(1, &[3], &meta), 0);
             sent_id(effect);
             assert_eq!(
-                session.take_node_msg_request().unwrap().channel_key,
+                session.take_node_msg_request().unwrap().group_key,
                 Some([0x42; 32])
             );
 
-            meta.channel = Some([0x99; 16]);
+            meta.group = Some([0x99; 16]);
             let (emitted, effect) = dispatch(&mut session, &send_frame(2, &[3], &meta), 0);
             assert_eq!(effect, None);
-            expect_status(&emitted[0], 2, Status::CHANNEL_NOT_FOUND);
+            expect_status(&emitted[0], 2, Status::GROUP_NOT_FOUND);
         }
 
         #[test]
@@ -23906,6 +24985,436 @@ mod tests {
             session.end_admin_exchange();
             assert_eq!(effect, None);
             expect_status(&emitted[0], 2, Status::NOT_PERMITTED);
+        }
+    }
+
+    // ─── Limits ──────────────────────────────────────────────────────
+
+    #[cfg(feature = "limits")]
+    mod limits {
+        use super::*;
+        use crate::listeners::Mirrors;
+
+        const SALT: [u8; LIMITS_SALT_LEN] = [0x5a; LIMITS_SALT_LEN];
+        const PEER: [u8; 32] = [0x11; 32];
+        const OTHER: [u8; 32] = [0x22; 32];
+
+        fn device_set(session: &mut TestSession, key: u32, value: &[u8]) -> Vec<Vec<u8>> {
+            let mut buf = [0u8; 128];
+            let len = frame::prop_set(&mut buf, 3, key, value).unwrap();
+            let (emitted, effect) = device(session, &buf[..len]);
+            assert!(
+                !matches!(effect, Some(Effect::SetLimitsPin { .. })),
+                "use device_pin"
+            );
+            emitted
+        }
+
+        fn device_status(session: &mut TestSession, key: u32, value: &[u8]) -> Status {
+            status_of(&device_set(session, key, value)[0])
+        }
+
+        fn status_of(answer: &[u8]) -> Status {
+            let (_, key, value) = parse_prop_is(answer);
+            if key == prop::LAST_STATUS {
+                Status(pui::decode(&value).unwrap().0)
+            } else {
+                Status::OK
+            }
+        }
+
+        fn device_item(session: &mut TestSession, insert: bool, key: u32, item: &[u8]) -> Status {
+            let mut buf = [0u8; 128];
+            let len = if insert {
+                frame::prop_insert(&mut buf, 4, key, item).unwrap()
+            } else {
+                frame::prop_remove(&mut buf, 4, key, item).unwrap()
+            };
+            let (emitted, _) = device(session, &buf[..len]);
+            let parsed = Frame::parse(&emitted[0]).unwrap();
+            if parsed.command() == Some(Cmd::PropIs) {
+                status_of(&emitted[0])
+            } else {
+                Status::OK
+            }
+        }
+
+        /// Set the PIN from the device's own interface, the way the
+        /// driver completes it.
+        fn device_pin(session: &mut TestSession, pin: &[u8]) -> Vec<Vec<u8>> {
+            let mut buf = [0u8; 32];
+            let len = frame::prop_set(&mut buf, 6, prop::LIMITS_PIN, pin).unwrap();
+            let mut emitted = Vec::new();
+            let effect = session.handle_device_frame(&buf[..len], 0, &mut |bytes: &[u8]| {
+                emitted.push(bytes.to_vec())
+            });
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 6 }));
+            assert!(emitted.is_empty(), "nothing until the salt");
+            emitted.extend(settle_pin(session, 6, true));
+            session.end_admin_exchange();
+            emitted
+        }
+
+        /// Complete a deferred PIN write the way the driver does, with
+        /// the store keeping the record or refusing it.
+        fn settle_pin(session: &mut TestSession, tid: u8, keeps: bool) -> Vec<Vec<u8>> {
+            let mut emitted = Vec::new();
+            let mut record = [0u8; crate::LIMITS_RECORD_MAX];
+            let kept = session.apply_limits_pin(tid, Ok(SALT))
+                && (session.limits_to_keep(&mut record).is_none() || keeps);
+            if kept {
+                session.note_limits_kept();
+            }
+            session.respond_limits_pin(tid, kept, &mut |bytes: &[u8]| emitted.push(bytes.to_vec()));
+            emitted
+        }
+
+        /// A device limited at `level` behind the PIN 2468, locked.
+        fn limited(level: u8) -> TestSession {
+            let mut session = test_session();
+            session.open_device_interface();
+            device_pin(&mut session, b"2468");
+            assert_eq!(
+                device_status(&mut session, prop::LIMITS, &[level]),
+                Status::OK
+            );
+            session.limits_relock();
+            session
+        }
+
+        fn device_command(
+            session: &mut TestSession,
+            build: fn(&mut [u8], u8) -> Result<usize, frame::WriteError>,
+        ) -> (Vec<Vec<u8>>, Option<Effect>) {
+            let mut buf = [0u8; 16];
+            let len = build(&mut buf, 7).unwrap();
+            device(session, &buf[..len])
+        }
+
+        #[test]
+        fn the_pin_is_written_and_never_read_back_or_mirrored() {
+            let mut session = test_session();
+            session.open_device_interface();
+            let emitted = device_pin(&mut session, b"0123");
+            assert_eq!(emitted.len(), 1);
+            expect_status(&emitted[0], 6, Status::OK);
+            assert!(Mirrors::new(&emitted[0]).next().is_none(), "told to no one");
+            assert!(session.limits_pin_set());
+
+            let mut buf = [0u8; 16];
+            let len = frame::prop_get(&mut buf, 1, prop::LIMITS_PIN).unwrap();
+            let (emitted, _) = dispatch(&mut session, &buf[..len], 0);
+            expect_status(&emitted[0], 1, Status::UNIMPLEMENTED);
+
+            for bad in [&b"123"[..], b"123456789", b"12a4", b" 1234"] {
+                let (emitted, effect) = set(&mut session, prop::LIMITS_PIN, bad);
+                assert_eq!(effect, None);
+                expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
+            }
+            // The host removes it, status-only too.
+            let (emitted, effect) = set(&mut session, prop::LIMITS_PIN, &[]);
+            assert!(emitted.is_empty());
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            let emitted = settle_pin(&mut session, 2, true);
+            expect_status(&emitted[0], 2, Status::OK);
+            assert!(!session.limits_pin_set());
+        }
+
+        #[test]
+        fn a_pin_is_acknowledged_only_once_it_is_kept() {
+            let mut session = limited(limit_level::SETTINGS);
+            session.note_limits_kept();
+            let (_, effect) = set(&mut session, prop::LIMITS_PIN, b"1111");
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            let emitted = settle_pin(&mut session, 2, false);
+            expect_status(&emitted[0], 2, Status::INTERNAL_ERROR);
+            let mut record = [0u8; crate::LIMITS_RECORD_MAX];
+            assert_eq!(session.limits_to_keep(&mut record), None);
+            assert_eq!(session.limits_unlock(b"1111", 0), Unlock::Wrong);
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+
+            let (_, effect) = set(&mut session, prop::LIMITS_PIN, &[]);
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            let emitted = settle_pin(&mut session, 2, false);
+            expect_status(&emitted[0], 2, Status::INTERNAL_ERROR);
+            assert!(session.limits_pin_set());
+        }
+
+        #[test]
+        fn a_salt_the_platform_cannot_draw_sets_nothing() {
+            let mut session = test_session();
+            let (_, effect) = set(&mut session, prop::LIMITS_PIN, b"1234");
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            // One at a time.
+            let (emitted, effect) = set(&mut session, prop::LIMITS_PIN, b"5678");
+            assert_eq!(effect, None);
+            expect_status(&emitted[0], 2, Status::BUSY);
+            assert!(!session.apply_limits_pin(2, Err(())));
+            let mut emitted = Vec::new();
+            session.respond_limits_pin(2, false, &mut |bytes: &[u8]| emitted.push(bytes.to_vec()));
+            expect_status(&emitted[0], 2, Status::INTERNAL_ERROR);
+            assert!(!session.limits_pin_set());
+        }
+
+        #[test]
+        fn the_level_is_a_byte_and_the_device_needs_a_pin_to_raise_it() {
+            let mut session = test_session();
+            session.open_device_interface();
+            assert_eq!(get(&mut session, prop::LIMITS), [0]);
+            assert!(capabilities(&mut session).contains(&cap::LIMITS));
+            assert_eq!(
+                device_status(&mut session, prop::LIMITS, &[1]),
+                Status::INVALID_STATE
+            );
+            let (emitted, _) = set(&mut session, prop::LIMITS, &[3]);
+            expect_status(&emitted[0], 2, Status::INVALID_ARGUMENT);
+            // The host may, PIN or not.
+            let (emitted, _) = set(&mut session, prop::LIMITS, &[2]);
+            assert_eq!(parse_prop_is(&emitted[0]), (2, prop::LIMITS, vec![2]));
+            assert_eq!(session.limits_level(), 2);
+            // And then the device cannot remove a PIN it would need.
+            let (emitted, _) = set(&mut session, prop::LIMITS, &[0]);
+            assert_eq!(parse_prop_is(&emitted[0]).2, [0]);
+            device_pin(&mut session, b"1357");
+            assert_eq!(device_status(&mut session, prop::LIMITS, &[1]), Status::OK);
+            assert!(session.limits_unlock(b"1357", 0) == Unlock::Ok);
+            assert_eq!(
+                device_status(&mut session, prop::LIMITS_PIN, &[]),
+                Status::INVALID_STATE
+            );
+        }
+
+        #[test]
+        fn settings_cover_the_device_but_not_how_it_looks() {
+            let mut session = limited(limit_level::SETTINGS);
+            for key in [prop::DEV_NAME, prop::LIMITS, prop::REFUSE_STRANGERS] {
+                assert_eq!(
+                    device_status(&mut session, key, &[0]),
+                    Status::NOT_PERMITTED,
+                    "prop {key}"
+                );
+            }
+            assert_eq!(
+                device_status(&mut session, prop::LIMITS_PIN, b"9999"),
+                Status::NOT_PERMITTED
+            );
+            assert_eq!(
+                device_status(&mut session, prop::TEST_MESSAGE_ALERTS, &[1]),
+                Status::OK
+            );
+            // Peers are free below Supervised.
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::OK
+            );
+            assert_eq!(
+                device_item(&mut session, false, prop::DEV_PEERS, &PEER),
+                Status::OK
+            );
+            // Reads never are.
+            assert_eq!(get(&mut session, prop::LIMITS), [1]);
+
+            assert_eq!(session.limits_unlock(b"2460", 0), Unlock::Wrong);
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+            assert_eq!(
+                device_status(&mut session, prop::DEV_NAME, b"Mine"),
+                Status::OK
+            );
+            session.limits_relock();
+            assert_eq!(
+                device_status(&mut session, prop::DEV_NAME, b"Yours"),
+                Status::NOT_PERMITTED
+            );
+        }
+
+        #[test]
+        fn hosts_and_administrators_are_never_limited() {
+            let mut session = limited(limit_level::SUPERVISED);
+            let (emitted, _) = set(&mut session, prop::DEV_NAME, b"Host");
+            assert_eq!(parse_prop_is(&emitted[0]).1, prop::DEV_NAME);
+
+            let mut buf = [0u8; 32];
+            let len = frame::prop_set(&mut buf, 0, prop::MAC_REPEATER_MODE, &[1]).unwrap();
+            let emitted = admin(&mut session, &buf[..len]);
+            assert_eq!(
+                parse_prop_is(&emitted[0]),
+                (0, prop::MAC_REPEATER_MODE, vec![1])
+            );
+
+            // An administrator lifting the limits relocks nothing that
+            // matters; raising them again needs the PIN anew.
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+            let len = frame::prop_set(&mut buf, 0, prop::LIMITS, &[1]).unwrap();
+            let emitted = admin(&mut session, &buf[..len]);
+            assert_eq!(parse_prop_is(&emitted[0]).2, [1]);
+            assert!(!session.limits_unlocked());
+        }
+
+        #[test]
+        fn a_pin_changed_from_elsewhere_is_entered_anew() {
+            let mut session = limited(limit_level::SETTINGS);
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+            let (_, effect) = set(&mut session, prop::LIMITS_PIN, b"1111");
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            assert!(!session.limits_unlocked());
+            settle_pin(&mut session, 2, true);
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Wrong);
+            assert_eq!(session.limits_unlock(b"1111", 0), Unlock::Ok);
+            // Removed from elsewhere, nothing lifts the limits at the device.
+            let (_, effect) = set(&mut session, prop::LIMITS_PIN, &[]);
+            assert_eq!(effect, Some(Effect::SetLimitsPin { tid: 2 }));
+            let emitted = settle_pin(&mut session, 2, true);
+            expect_status(&emitted[0], 2, Status::OK);
+            assert!(!session.limits_unlocked());
+            assert_eq!(session.limits_unlock(b"1111", 0), Unlock::Wrong);
+        }
+
+        #[test]
+        fn commands_that_erase_or_roll_back_need_the_pin() {
+            let mut session = limited(limit_level::SETTINGS);
+            for build in [frame::factory_reset, frame::clear, frame::restore] {
+                let (emitted, effect) = device_command(&mut session, build);
+                assert_eq!(effect, None);
+                expect_status(&emitted[0], 7, Status::NOT_PERMITTED);
+            }
+            let (emitted, effect) =
+                device_command(&mut session, |buf, tid| frame::dfu(buf, tid, None));
+            assert_eq!(effect, None);
+            expect_status(&emitted[0], 7, Status::NOT_PERMITTED);
+            let (_, effect) = device_command(&mut session, frame::save);
+            assert_eq!(effect, Some(Effect::SaveSnapshot { tid: 7 }));
+            let (_, effect) = device_command(&mut session, frame::reboot);
+            assert_eq!(effect, Some(Effect::Reboot));
+
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+            let (_, effect) = device_command(&mut session, frame::clear);
+            assert_eq!(effect, Some(Effect::ClearSaved { tid: 7 }));
+        }
+
+        #[test]
+        fn supervised_peers_take_a_meeting_once() {
+            let mut session = limited(limit_level::SUPERVISED);
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::NOT_PERMITTED
+            );
+            session.limits_admit_peer(PEER);
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &OTHER),
+                Status::NOT_PERMITTED
+            );
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::OK
+            );
+            // Saved already: saving it again is the insert's to answer.
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::ALREADY
+            );
+            assert_eq!(
+                device_item(&mut session, false, prop::DEV_PEERS, &PEER),
+                Status::NOT_PERMITTED
+            );
+            // The admission was spent.
+            let (emitted, _) = remove_item(&mut session, prop::DEV_PEERS, &PEER);
+            assert_eq!(
+                Frame::parse(&emitted[0]).unwrap().command(),
+                Some(Cmd::PropRemoved)
+            );
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::NOT_PERMITTED
+            );
+            // Locking or closing Meet takes an unspent one away.
+            session.limits_admit_peer(PEER);
+            session.limits_relock();
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::NOT_PERMITTED
+            );
+            session.limits_admit_peer(PEER);
+            session.limits_clear_admission();
+            assert_eq!(
+                device_item(&mut session, true, prop::DEV_PEERS, &PEER),
+                Status::NOT_PERMITTED
+            );
+            // The whole table is covered too.
+            assert_eq!(
+                device_status(&mut session, prop::DEV_PEERS, &[]),
+                Status::NOT_PERMITTED
+            );
+        }
+
+        #[cfg(feature = "communicator")]
+        #[test]
+        fn supervised_refuses_strangers_without_saying_so() {
+            let mut session = limited(limit_level::SUPERVISED);
+            assert!(session.refuses_strangers());
+            assert!(!session.refuse_strangers());
+            assert_eq!(get(&mut session, prop::REFUSE_STRANGERS), [0]);
+            let before = session.dev_domain_version();
+            set(&mut session, prop::LIMITS, &[1]);
+            assert!(!session.refuses_strangers());
+            assert_ne!(session.dev_domain_version(), before, "the node hears of it");
+        }
+
+        #[test]
+        fn the_device_switches_obey_the_limits() {
+            let mut session = limited(limit_level::SETTINGS);
+            let ble = session.ble_enabled();
+            assert_eq!(session.toggle_ble(&mut |_: &[u8]| {}), None);
+            assert_eq!(session.ble_enabled(), ble);
+            assert!(session.toggle_radio(&mut |_: &[u8]| {}).is_none());
+            assert_eq!(session.toggle_repeater(&mut |_: &[u8]| {}), None);
+            assert_eq!(session.toggle_gnss(&mut |_: &[u8]| {}), None);
+            assert_eq!(session.limits_unlock(b"2468", 0), Unlock::Ok);
+            assert_eq!(session.toggle_ble(&mut |_: &[u8]| {}), Some(!ble));
+        }
+
+        #[test]
+        fn the_record_is_kept_apart_from_the_snapshot() {
+            assert!(!is_saved(prop::LIMITS));
+            assert!(!is_saved(prop::LIMITS_PIN));
+            let mut session = limited(limit_level::SETTINGS);
+            let mut record = [0u8; crate::LIMITS_RECORD_MAX];
+            let len = session.limits_to_keep(&mut record).expect("changed");
+            session.note_limits_kept();
+            assert_eq!(
+                session.limits_to_keep(&mut [0u8; crate::LIMITS_RECORD_MAX]),
+                None
+            );
+
+            // A wrong PIN is kept at once.
+            assert_eq!(session.limits_unlock(b"0000", 0), Unlock::Wrong);
+            assert!(
+                session
+                    .limits_to_keep(&mut [0u8; crate::LIMITS_RECORD_MAX])
+                    .is_some()
+            );
+
+            // CMD_RST and CMD_RESTORE leave it alone.
+            let mut buf = [0u8; 8];
+            let len_save = frame::save(&mut buf, 1).unwrap();
+            let (_, effect) = dispatch(&mut session, &buf[..len_save], 0);
+            assert_eq!(effect, Some(Effect::SaveSnapshot { tid: 1 }));
+            let len_reset = frame::reset(&mut buf, 1).unwrap();
+            dispatch(&mut session, &buf[..len_reset], 0);
+            assert_eq!(session.limits_level(), limit_level::SETTINGS);
+            assert!(session.limits_pin_set());
+
+            // A device that boots with the record is limited behind the
+            // same PIN.
+            let mut booted = test_session();
+            booted.hold_limits(Some(&record[..len]), 0);
+            assert_eq!(booted.limits_level(), limit_level::SETTINGS);
+            assert!(!booted.limits_unlocked());
+            assert_eq!(booted.limits_to_keep(&mut [0u8; 64]), None);
+            assert_eq!(booted.limits_unlock(b"2468", 0), Unlock::Ok);
+            // One with none is not limited.
+            let mut bare = test_session();
+            bare.hold_limits(None, 0);
+            assert_eq!(bare.limits_level(), limit_level::OFF);
         }
     }
 }

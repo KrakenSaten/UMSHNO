@@ -34,6 +34,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -48,7 +55,11 @@ import com.voria.umsh.R
 import com.voria.umsh.app.Tags
 import com.voria.umsh.designsystem.LocalFixedColors
 import com.voria.umsh.designsystem.MessageSecurity
+import com.voria.umsh.designsystem.hasHardwareKeyboard
 import com.voria.umsh.designsystem.userIsolated
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import com.voria.umsh.designsystem.rowReflows
 
 /**
  * The composer (`composer.svg`): a pill field named for the conversation,
@@ -88,21 +99,38 @@ internal fun Composer(
     val field = if (editing) editText else draft
     Column(modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp).testTag(Tags.COMPOSER)) {
         if (state == ComposerState.Blocked) {
-            Row(
-                Modifier.padding(start = 4.dp, bottom = 8.dp).heightIn(min = 36.dp).testTag(Tags.COMPOSER_BLOCKED),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_sensors_off), contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(20.dp))
-                Text(
-                    stringResource(R.string.composer_blocked),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (onConnectRadio != null) {
-                    TextButton(onClick = onConnectRadio, modifier = Modifier.testTag(Tags.COMPOSER_CONNECT_RADIO)) {
-                        Text(stringResource(R.string.composer_connect_radio))
+            BoxWithConstraints {
+                // Where rows reflow, Connect radio moves under the notice, at its start (`large-text.svg` AQ-7).
+                val reflowed = rowReflows(maxWidth, LocalDensity.current.fontScale)
+                val connect: @Composable () -> Unit = {
+                    if (onConnectRadio != null) {
+                        TextButton(onClick = onConnectRadio, modifier = Modifier.testTag(Tags.COMPOSER_CONNECT_RADIO)) {
+                            Text(stringResource(R.string.composer_connect_radio))
+                        }
+                    }
+                }
+                Row(
+                    Modifier.padding(start = 4.dp, bottom = 8.dp).heightIn(min = 36.dp).testTag(Tags.COMPOSER_BLOCKED),
+                    verticalAlignment = if (reflowed) Alignment.Top else Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_sensors_off),
+                        contentDescription = null,
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(top = if (reflowed) 2.dp else 0.dp).size(20.dp),
+                    )
+                    val notice: @Composable () -> Unit = {
+                        Text(stringResource(R.string.composer_blocked), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    }
+                    if (reflowed) {
+                        Column {
+                            notice()
+                            connect()
+                        }
+                    } else {
+                        Box(Modifier.weight(1f, fill = false)) { notice() }
+                        connect()
                     }
                 }
             }
@@ -127,6 +155,9 @@ internal fun Composer(
         Row(verticalAlignment = Alignment.Bottom) {
             val placeholder = stringResource(R.string.composer_placeholder, userIsolated(title))
             val empty = field.text.isEmpty()
+            val hardwareKeyboard = hasHardwareKeyboard()
+            // What Send does, when Send would answer: Enter never sends what Send could not.
+            val sendsNow = field.text.isNotBlank() && state != ComposerState.Blocked && !sending
             BasicTextField(
                 state = field,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
@@ -139,6 +170,11 @@ internal fun Composer(
                     // preview never takes focus, or the keyboard with it, and
                     // a focused field that stops being shown lets go of both.
                     .focusProperties { canFocus = focusable }
+                    // With a hardware keyboard, Enter sends and Shift+Enter starts a
+                    // new line (D26); never while the IME is still composing a word.
+                    .onPreviewKeyEvent { event ->
+                        enterSends(event, hardwareKeyboard, composing = field.composition != null) { if (sendsNow) onSend() }
+                    }
                     // Named while empty only: a description on a field with text
                     // would be read in place of the draft.
                     .semantics { if (empty) contentDescription = placeholder }
@@ -243,6 +279,18 @@ private fun Strip(heading: String, line: String, accent: androidx.compose.ui.gra
             Icon(painterResource(R.drawable.ic_close), contentDescription = closeLabel)
         }
     }
+}
+
+/**
+ * Whether [event] is Enter taken to send: only with a hardware keyboard,
+ * never with Shift held (a new line) or during a composition. On the key's
+ * press [send] runs; its release is taken too, so no newline follows.
+ */
+internal fun enterSends(event: KeyEvent, hardwareKeyboard: Boolean, composing: Boolean, send: () -> Unit): Boolean {
+    if (!hardwareKeyboard || composing || event.isShiftPressed) return false
+    if (event.key != Key.Enter && event.key != Key.NumPadEnter) return false
+    if (event.type == KeyEventType.KeyDown) send()
+    return true
 }
 
 private const val DIMMED_ALPHA = 0.38f

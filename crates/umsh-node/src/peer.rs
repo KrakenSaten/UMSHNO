@@ -16,6 +16,12 @@ use umsh_mac::SendOptions;
 /// 16-byte MIC.
 pub const PING_MIC_SIZE: MicSize = MicSize::Mic8;
 
+/// How long after asking a peer for its peer repeaters its page is taken
+/// whatever the node's sender admission says: long enough for a flooded
+/// request and its answer to cross the mesh.
+#[cfg(feature = "sender-admission")]
+pub const PEER_REPEATERS_ANSWER_MS: u64 = 120_000;
+
 use crate::node::{LocalNode, NodeError, Subscription, SubscriptionHandle};
 use crate::receive::ReceivedPacketRef;
 use crate::ticket::SendProgressTicket;
@@ -24,7 +30,7 @@ use crate::transport::Transport;
 /// Relationship with one remote peer, bound to a transport context.
 ///
 /// Generic over `T: Transport`—works with `LocalNode` (unicast) or
-/// `BoundChannel` (blind unicast) identically.
+/// `BoundGroup` (group unicast) identically.
 #[derive(Clone)]
 pub struct PeerConnection<T: Transport> {
     transport: T,
@@ -54,7 +60,7 @@ impl<T: Transport> PeerConnection<T> {
 
 /// Everything a peer relationship needs from the node behind its transport.
 ///
-/// Implemented once for both carriages: a peer reached through a channel gets
+/// Implemented once for both carriages: a peer reached through a group gets
 /// the same pings, subscriptions, and identity requests as one reached by
 /// plain unicast, and each frame goes out over the transport it was built on.
 impl<M, T> PeerConnection<T>
@@ -274,7 +280,10 @@ where
     /// `options` is honored as given, so a ping travels the same way the
     /// traffic it is measuring would: same MIC size, same encryption, same
     /// routing and region options. Only `ack_requested` and
-    /// `reachability_test` are overridden.
+    /// `reachability_test` are overridden, and `full_source` is added until
+    /// the peer has acknowledged this node, and again after a ping to it
+    /// goes unanswered: a peer that cannot resolve our hint would drop the
+    /// ping silently.
     ///
     /// `padding` is how many filler bytes follow the command. Padding
     /// matters for the same reason the MIC size does: packet error rate rises
@@ -288,15 +297,50 @@ where
     ///
     /// A new ping cancels any ping to this peer still waiting for an answer:
     /// its send is canceled, and nothing more is reported of it.
-    pub async fn ping(
+    // Returns the future rather than awaiting it: an `async fn` here would
+    // build a state machine only to poll another one.
+    pub fn ping(
         &self,
         padding: usize,
         options: &SendOptions,
+    ) -> impl Future<Output = Result<crate::ticket::SendProgressTicket, NodeError<M>>> {
+        self.send_ping(crate::mac_command::CommandId::Noop, padding, options)
+    }
+
+    /// Ping this peer as [`Self::ping`] does, with a Route Report Request
+    /// in place of the No-Op: a peer that implements it acknowledges with a
+    /// Route Report, and the pong's
+    /// [`forward`](crate::PongMetadata::forward) says how the ping went
+    /// out. A peer that does not answers with a bare acknowledgment, which
+    /// answers the ping all the same.
+    ///
+    /// The request always carries a trace, which is what the report
+    /// echoes back.
+    #[cfg(feature = "route-report-requester")]
+    pub fn ping_with_report(
+        &self,
+        padding: usize,
+        options: &SendOptions,
+    ) -> impl Future<Output = Result<crate::ticket::SendProgressTicket, NodeError<M>>> {
+        self.send_ping(
+            crate::mac_command::CommandId::RouteReportRequest,
+            padding,
+            options,
+        )
+    }
+
+    /// Send `command`, followed by `padding` bytes of filler, as a ping.
+    async fn send_ping(
+        &self,
+        command: crate::mac_command::CommandId,
+        padding: usize,
+        options: &SendOptions,
     ) -> Result<crate::ticket::SendProgressTicket, NodeError<M>> {
-        // A destination ignores whatever follows a No-Op's command byte.
+        // A destination ignores whatever follows a No-Op's or a Route
+        // Report Request's command byte.
         let mut payload = alloc::vec![0xA5u8; 2 + padding];
         payload[0] = umsh_core::PayloadType::MacCommand as u8;
-        payload[1] = crate::mac_command::CommandId::Noop as u8;
+        payload[1] = command as u8;
 
         let node = self.transport.local_node();
         if let Some(superseded) = node.take_ping(self.peer) {
@@ -305,14 +349,23 @@ where
 
         // The caller's options carry through unchanged: a ping that is
         // secured, sized or routed differently from real traffic measures a
-        // link the real traffic will not use. Only the ack request is
-        // forced, because the ack is what answers it, and with it the Route
+        // link the real traffic will not use. Apart from the source form
+        // below, only the ack request is forced, because the ack is what answers it, and with it the Route
         // Retry that a lost ack needs. Neither changes the frame.
         let sent_at_ms = node.now_ms().await;
-        let opts = options
+        let mut opts = options
             .clone()
             .with_ack_requested(true)
             .as_reachability_test();
+        // A report echoes the trace its request arrived with.
+        if command == crate::mac_command::CommandId::RouteReportRequest {
+            opts = opts.with_trace();
+        }
+        // A peer without our key drops a ping it cannot attribute, which
+        // reads as a dead path; naming this node in full lets it answer.
+        if node.ping_needs_full_source(&self.peer).await {
+            opts = opts.with_full_source();
+        }
         let ticket = self.send(&payload, &opts).await?;
         // Recorded before anything else can run: no answer arrives before
         // the ping has aired, and it has not even been handed over yet.
@@ -330,12 +383,15 @@ where
         Ok(ticket)
     }
 
-    /// Solicit this peer's current identity by sending a targeted MAC
-    /// Identity Request (command 1). Because the request is a unicast to a
-    /// specific peer, no filter options are needed—filters exist only to
-    /// narrow a broadcast solicitation. A random NONCE is included so the
-    /// peer echoes it in its identity response, matching the responder's
-    /// correlation contract.
+    /// Ask this peer for its current identity: a targeted Identity Request
+    /// (command 1), with a random NONCE for the answer to echo. A request
+    /// aimed at one peer needs no filter.
+    ///
+    /// The request always names this node by its full key, whatever
+    /// `options` say: a peer that has never stored it can neither open nor
+    /// answer a request that names it by hint. Under a session with forward
+    /// secrecy the session's own addresses are used instead, which both
+    /// ends already hold.
     ///
     /// The response arrives asynchronously as a `PayloadType::NodeIdentity`
     /// frame on the normal receive path, not as the return value here.
@@ -360,7 +416,8 @@ where
         buf[0] = umsh_core::PayloadType::MacCommand as u8;
         let n = crate::mac_command::encode(&cmd, &mut buf[1..])? + 1;
 
-        self.send(&buf[..n], options).await
+        self.send(&buf[..n], &options.clone().with_full_source())
+            .await
     }
 
     /// Ask this peer for one page of its known peer repeaters (command 10).
@@ -390,6 +447,13 @@ where
         buf[0] = umsh_core::PayloadType::MacCommand as u8;
         let n = crate::mac_command::encode(&cmd, &mut buf[1..])? + 1;
 
+        // Its page asks to be acknowledged, and a repeater asked for its
+        // list is seldom a peer the node otherwise takes frames from.
+        #[cfg(feature = "sender-admission")]
+        self.transport
+            .local_node()
+            .solicit(self.peer, PEER_REPEATERS_ANSWER_MS)
+            .await;
         self.send(&buf[..n], options).await
     }
 
@@ -416,10 +480,12 @@ where
     }
 }
 
-/// Forward secrecy is negotiated between two nodes, not inside a channel: the
+/// Forward secrecy is negotiated between two nodes, not inside a group: the
 /// session it establishes replaces the pairwise keys a unicast is sealed with.
 /// These stay on the plain-unicast transport.
 impl<M: crate::mac::MacBackend> PeerConnection<LocalNode<M>> {
+    /// Asks this peer for a session with forward secrecy: see
+    /// [`LocalNode::request_pfs`].
     #[cfg(feature = "software-crypto")]
     pub async fn request_pfs(
         &self,

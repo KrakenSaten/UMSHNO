@@ -23,6 +23,8 @@ pub const fn property_name(key: u32) -> Option<&'static str> {
         prop::INTERFACE_TYPE => "PROP_INTERFACE_TYPE",
         prop::CAPS => "PROP_CAPS",
         prop::UPTIME => "PROP_UPTIME",
+        prop::RESET_REASON => "PROP_RESET_REASON",
+        prop::PANIC_MESSAGE => "PROP_PANIC_MESSAGE",
         prop::PHY_ENABLED => "PROP_PHY_ENABLED",
         prop::PHY_FREQ => "PROP_PHY_FREQ",
         prop::PHY_TX_POWER => "PROP_PHY_TX_POWER",
@@ -39,7 +41,7 @@ pub const fn property_name(key: u32) -> Option<&'static str> {
         prop::SAVED => "PROP_SAVED",
         prop::DEV_KEY => "PROP_DEV_KEY",
         prop::DEV_PRIVATE_KEY => "PROP_DEV_PRIVATE_KEY",
-        prop::DEV_CHANNEL_KEYS => "PROP_DEV_CHANNEL_KEYS",
+        prop::DEV_GROUP_KEYS => "PROP_DEV_GROUP_KEYS",
         prop::DEV_PEERS => "PROP_DEV_PEERS",
         prop::DEV_NAME => "PROP_DEV_NAME",
         prop::BATTERY => "PROP_BATTERY",
@@ -88,14 +90,14 @@ pub const fn property_name(key: u32) -> Option<&'static str> {
         prop::TEMPERATURES => "PROP_TEMPERATURES",
         prop::TEMPERATURE_NAMES => "PROP_TEMPERATURE_NAMES",
         prop::HOST_KEY => "PROP_HOST_KEY",
-        prop::HOST_CHANNEL_KEYS => "PROP_HOST_CHANNEL_KEYS",
+        prop::HOST_GROUP_KEYS => "PROP_HOST_GROUP_KEYS",
         prop::HOST_PEER_KEYS => "PROP_HOST_PEER_KEYS",
         prop::HOST_RX_FILTERS => "PROP_HOST_RX_FILTERS",
         prop::HOST_AUTO_ACK => "PROP_HOST_AUTO_ACK",
         prop::HOST_RX_QUEUE_COUNT => "PROP_HOST_RX_QUEUE_COUNT",
         prop::HOST_RX_QUEUE_CAPACITY => "PROP_HOST_RX_QUEUE_CAPACITY",
         prop::HOST_RX_QUEUE_DROPPED => "PROP_HOST_RX_QUEUE_DROPPED",
-        prop::HOST_MUTED_CHANNELS => "PROP_HOST_MUTED_CHANNELS",
+        prop::HOST_MUTED_GROUPS => "PROP_HOST_MUTED_GROUPS",
         prop::HOST_MUTED_PEERS => "PROP_HOST_MUTED_PEERS",
         prop::PHY_DUTY_NOW => "PROP_PHY_DUTY_NOW",
         prop::PHY_RX_DUTY => "PROP_PHY_RX_DUTY",
@@ -145,6 +147,9 @@ pub const fn property_name(key: u32) -> Option<&'static str> {
         prop::SOUND_VOLUME => "PROP_SOUND_VOLUME",
         prop::SETUP_COMPLETE => "PROP_SETUP_COMPLETE",
         prop::TEST_MESSAGE_ALERTS => "PROP_TEST_MESSAGE_ALERTS",
+        prop::REFUSE_STRANGERS => "PROP_REFUSE_STRANGERS",
+        prop::LIMITS => "PROP_LIMITS",
+        prop::LIMITS_PIN => "PROP_LIMITS_PIN",
         prop::WIFI_ENABLED => "PROP_WIFI_ENABLED",
         prop::BRIDGE_ENABLED => "PROP_BRIDGE_ENABLED",
         prop::BRIDGE_HOST => "PROP_BRIDGE_HOST",
@@ -199,6 +204,8 @@ pub const PROPERTIES: &[u32] = &[
     prop::INTERFACE_TYPE,
     prop::CAPS,
     prop::UPTIME,
+    prop::RESET_REASON,
+    prop::PANIC_MESSAGE,
     prop::PHY_ENABLED,
     prop::PHY_FREQ,
     prop::PHY_TX_POWER,
@@ -215,7 +222,7 @@ pub const PROPERTIES: &[u32] = &[
     prop::SAVED,
     prop::DEV_KEY,
     prop::DEV_PRIVATE_KEY,
-    prop::DEV_CHANNEL_KEYS,
+    prop::DEV_GROUP_KEYS,
     prop::DEV_PEERS,
     prop::DEV_NAME,
     prop::BATTERY,
@@ -261,14 +268,14 @@ pub const PROPERTIES: &[u32] = &[
     prop::TEMPERATURES,
     prop::TEMPERATURE_NAMES,
     prop::HOST_KEY,
-    prop::HOST_CHANNEL_KEYS,
+    prop::HOST_GROUP_KEYS,
     prop::HOST_PEER_KEYS,
     prop::HOST_RX_FILTERS,
     prop::HOST_AUTO_ACK,
     prop::HOST_RX_QUEUE_COUNT,
     prop::HOST_RX_QUEUE_CAPACITY,
     prop::HOST_RX_QUEUE_DROPPED,
-    prop::HOST_MUTED_CHANNELS,
+    prop::HOST_MUTED_GROUPS,
     prop::HOST_MUTED_PEERS,
     prop::PHY_DUTY_NOW,
     prop::PHY_RX_DUTY,
@@ -318,6 +325,9 @@ pub const PROPERTIES: &[u32] = &[
     prop::SOUND_VOLUME,
     prop::SETUP_COMPLETE,
     prop::TEST_MESSAGE_ALERTS,
+    prop::REFUSE_STRANGERS,
+    prop::LIMITS,
+    prop::LIMITS_PIN,
     prop::WIFI_ENABLED,
     prop::WIFI_NETWORKS,
     prop::WIFI_NETWORK,
@@ -382,7 +392,7 @@ pub enum PropertyType {
     I32,
     /// UTF-8, NUL-terminated on the wire.
     Text,
-    /// A 32-octet Ed25519 public key or channel key.
+    /// A 32-octet Ed25519 public key or group key.
     Key32,
     /// A status code in PUI form.
     Status,
@@ -407,10 +417,12 @@ pub const fn property_type(key: u32) -> Option<PropertyType> {
         // `i2c::devices`.
         prop::I2C_BUSES | prop::I2C_DEVICES => Bytes,
         prop::TEMPERATURES | prop::TEMPERATURE_NAMES => Bytes,
-        prop::LAST_STATUS => Status,
+        // A reset code, then optionally text; the code is what a scalar
+        // reading shows.
+        prop::LAST_STATUS | prop::RESET_REASON => Status,
         // Major and minor, one octet each.
         prop::PROTOCOL_VERSION => Bytes,
-        prop::DEV_VERSION | prop::DEV_MODEL | prop::DEV_NAME => Text,
+        prop::DEV_VERSION | prop::DEV_MODEL | prop::DEV_NAME | prop::PANIC_MESSAGE => Text,
         prop::INTERFACE_TYPE => U32,
         // A list of capability codes in PUI form.
         prop::CAPS => Bytes,
@@ -425,12 +437,12 @@ pub const fn property_type(key: u32) -> Option<PropertyType> {
         prop::SAVED => U8,
         prop::DEV_KEY | prop::DEV_PRIVATE_KEY | prop::HOST_KEY => Key32,
         // Multiple-value tables, reported as digests.
-        prop::DEV_CHANNEL_KEYS
+        prop::DEV_GROUP_KEYS
         | prop::DEV_PEERS
         | prop::DEV_ADMINS
-        | prop::HOST_CHANNEL_KEYS
+        | prop::HOST_GROUP_KEYS
         | prop::HOST_PEER_KEYS
-        | prop::HOST_MUTED_CHANNELS
+        | prop::HOST_MUTED_GROUPS
         | prop::HOST_MUTED_PEERS
         | prop::HOST_RX_FILTERS => Bytes,
         // A flags octet followed by whichever components it claims.
@@ -466,6 +478,10 @@ pub const fn property_type(key: u32) -> Option<PropertyType> {
         prop::SOUND_VOLUME => U8,
         prop::SETUP_COMPLETE => Bool,
         prop::TEST_MESSAGE_ALERTS => Bool,
+        prop::REFUSE_STRANGERS => Bool,
+        prop::LIMITS => U8,
+        // Digits as text: a leading zero is part of the PIN.
+        prop::LIMITS_PIN => Text,
         prop::GNSS_ALTITUDE => I32,
         prop::GNSS_FIX => U8,
         prop::GNSS_PRECISION => U16,
@@ -586,6 +602,7 @@ pub const fn capability_name(code: u32) -> Option<&'static str> {
         cap::I2C => "I2C",
         cap::MESHCORE_FORWARDER => "MESHCORE_FORWARDER",
         cap::LAN_BEARER => "LAN_BEARER",
+        cap::LIMITS => "LIMITS",
         cap::NODE_MSG => "NODE_MSG",
         _ => return None,
     })
@@ -696,7 +713,7 @@ impl fmt::Display for FrameDescription<'_> {
                     request.kind,
                     request.flood_hops,
                     request.full_source,
-                    if request.channel.is_some() {
+                    if request.group.is_some() {
                         "multicast"
                     } else {
                         "broadcast"
@@ -819,6 +836,23 @@ mod tests {
         assert_eq!(property_name(4894), Some("PROP_TEST_MESSAGE_ALERTS"));
         assert_eq!(property_type(4894), Some(PropertyType::Bool));
         assert!(PROPERTIES.contains(&4894));
+    }
+
+    #[test]
+    fn the_refuse_strangers_property_has_a_name_and_type() {
+        assert_eq!(property_name(4906), Some("PROP_REFUSE_STRANGERS"));
+        assert_eq!(property_type(4906), Some(PropertyType::Bool));
+        assert!(PROPERTIES.contains(&4906));
+    }
+
+    #[test]
+    fn the_limits_properties_have_names_and_types() {
+        assert_eq!(property_name(4907), Some("PROP_LIMITS"));
+        assert_eq!(property_type(4907), Some(PropertyType::U8));
+        assert!(PROPERTIES.contains(&4907));
+        assert_eq!(property_name(4908), Some("PROP_LIMITS_PIN"));
+        assert_eq!(property_type(4908), Some(PropertyType::Text));
+        assert!(PROPERTIES.contains(&4908));
     }
 
     #[test]
@@ -963,8 +997,9 @@ mod tests {
             Some("MESHCORE_FORWARDER")
         );
         assert_eq!(capability_name(cap::LAN_BEARER), Some("LAN_BEARER"));
+        assert_eq!(capability_name(cap::LIMITS), Some("LIMITS"));
         // Retired codes have no name either.
-        for retired in 64..=66 {
+        for retired in 65..=66 {
             assert_eq!(capability_name(retired), None);
         }
         assert_eq!(capability_name(cap::NODE_MSG), Some("NODE_MSG"));

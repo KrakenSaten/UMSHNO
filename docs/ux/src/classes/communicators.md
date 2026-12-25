@@ -14,7 +14,7 @@ recovery. Their default screen should answer:
 1. **Home / Inbox**—conversations, unread state, delivery summary
 2. **Conversation**—message history and compose entry
 3. **Nodes / Contacts**—reachable identities and details
-4. **Channels**—membership and channel activity
+4. **Groups**—membership and group activity
 5. **Device status**—radio, location, battery, storage, companion state
 6. **Settings**—notifications, display, input, radio policy
 7. **Maintenance**—pairing, diagnostics, firmware update, destructive resets
@@ -24,19 +24,20 @@ Maintenance actions should not compete visually with messaging.
 ## Composition
 
 - Preserve drafts when leaving a conversation accidentally.
-- Make recipient/channel and Send state visible while composing.
+- Make recipient/group and Send state visible while composing.
 - Distinguish queued, transmitted, acknowledged, delivered (if the protocol
   can prove it), and failed. Never invent a stronger delivery claim.
 - Provide an explicit cancel path for queued work when technically possible.
 
 The first transmission on `EMERGENCY` after each boot opens a warning
 instead, whether it is a message, a reaction, a resend, a deletion, or a
-request for a missing message: the channel is for genuine emergencies only,
-and it is unencrypted and names the sender. It is drawn in the channel's red,
-unlike any other confirmation, and starts on **Cancel**. Before a message,
-Cancel leaves the channel with the draft kept; before anything else, it
-drops the action. **Certify and Send** (or **Certify**) goes ahead, and the
-channel asks no more until the next boot. Nothing about it is saved.
+request for a missing message: the group is for genuine emergencies only,
+and its traffic is unencrypted and names the sender. The warning is drawn in
+the group's red, unlike any other confirmation, and starts on **Cancel**.
+Before a message, Cancel leaves the conversation with the draft kept; before
+anything else, it drops the action. **Certify and Send** (or **Certify**) goes
+ahead, and the group asks no more until the next boot. Nothing about it is
+saved.
 
 ## Editing and deleting
 
@@ -59,78 +60,126 @@ draw it. The rules match the phones.
 
 ## Missing parts
 
-A long message arrives in parts, and some may never come. Its menu offers
-**Ask for missing parts** after Reply while its sender can be asked: their
-full address is known, and the message is recent enough for them to keep
-it. One press asks for every missing part, as the
-[missing parts mockups](../hardware/mockups/communicator-repair.svg) draw it.
-The missing dots go back to waiting while the answers come; if none does,
-they go back to missing. On EMERGENCY, asking waits on its warning.
+A long message arrives in parts, and some may never come. Its bubble is torn
+where a part is missing, with **Part missing** at the tear, or three moving
+dots while the part is still to come. A status message, with no bubble to
+tear, has a jagged line there.
+
+The message's menu offers **Ask for missing parts** after Reply while its
+sender can be asked: their full address is known, the message is recent
+enough for them to keep it, and some of what is missing may still be had
+from them. The label is then in the accent color, with an arrow, at each
+tear whose part can still be asked for; at one whose part the sender said is
+gone, it stays gray. One press asks for every missing part, from the menu in
+the [missing parts mockups](../hardware/mockups/communicator-repair.svg).
+The dots show while the answers come; if none does, the label is back. On
+EMERGENCY, asking waits on its warning.
 
 ## Adding peers
 
 Every communicator adds peers without anyone typing an address. A board
 without a feature, such as NFC, leaves out the parts that use it and nothing
 else changes. The screens are in the
-[T-LoRa Pager mockups](../hardware/mockups/tlora-pager-messenger.svg),
-Peers section.
+[Add peer mockups](../hardware/mockups/communicator-add-peer.svg).
 
-**Add peer** heads the Peers list. It opens on **Nearby**, followed by
-**Enter an address** and **Show my code**.
+**Add peer** heads the Peers list. It opens on a radar: this device in the
+middle, in its color for this visit, and around it the devices that also
+have Add peer open. Beside the radar, a caption says what to do, and below
+it are the other ways, **My code** and **Enter address**.
 
-| | |
-|---|---|
-| ![Add peer](../hardware/mockups/tlora-pager-native/34-add-peer.png) | ![Asked to exchange](../hardware/mockups/tlora-pager-native/35-asked-to-exchange.png) |
-
-- **Nearby** lists the devices that also have Add peer open, nearest first.
-  A device is discoverable only while this screen is open.
-- **Nothing identifying is sent before both people agree.** Each row shows
-  only the device's model and a color, never a name, address, hint or
+- A device shows on the radar only while Add peer is open. Discover nearby
+  is another matter: a device answers it with its identity unless an
+  attached phone turned that off.
+- **On the radar, nothing identifying is sent before both people agree.** A
+  device on the radar shows only its model and a color, never a name, address, hint or
   avatar. The color comes from a session key made fresh each time Add peer
   opens, so it identifies nothing afterward. The header shows this device's
   own color beside **You**, so two people holding the same model can tell
-  which row is whose.
-- The person is the identification. Pressing a row asks that device to
-  exchange; its holder sees **Exchange contacts?** and knows who asked by
-  who is standing there.
+  which is whose.
+- Each device keeps its place around the radar for as long as it is listed;
+  nearness only nudges how far out it sits. Turning walks the devices
+  clockwise from the top, then the other ways, and wraps. The first device
+  to appear takes focus unless the holder has turned; with nobody nearby,
+  focus rests on My code.
+- Past six devices, rows take the radar's place, and the radar comes back
+  below four. Focus stays where it was.
 
-| | |
-|---|---|
-| ![Compare](../hardware/mockups/tlora-pager-native/36-compare.png) | ![Waiting](../hardware/mockups/tlora-pager-native/37-waiting.png) |
+**Asking.** The person is the identification: each holder picks the other's
+color.
 
-- After **Exchange**, both screens show a six-digit code. The codes match
-  only if nobody is in the middle, and both people must press **Same**.
+- Pressing a device asks it to exchange, and a turning arc around it shows
+  the wait. Pressing it again withdraws the ask. Picking another device
+  asks that one instead, so this device has one ask out at most.
+- Any number of devices can ask at once. Each hops in place, one at a
+  time, and in rows each glows. The caption shows the color of the one
+  asking, or says to pick a hopping (in rows, glowing) color when several
+  are; it outranks the wait for this device's own ask. A new asker chimes or buzzes, and
+  focus jumps to it unless it is already on an asker; a press just after
+  the jump is ignored.
+- Pressing an asker accepts it, and the exchange begins: the other askers
+  are told this device is busy, and the radar waits for the asker to go
+  on to the code. Two devices that ask each other agree without another
+  press.
+- A device whose ask was withdrawn or ended is not asked again for a few
+  seconds.
+- Backspace declines the asker focused, else withdraws this device's ask,
+  else backs out of an exchange just accepted, and stays. It leaves Add
+  peer only when none of these is under way, so a double press never
+  leaves by surprise. On the T-Deck, touching a device picks it, and the
+  header's back arrow acts as Backspace.
+
+**Comparing.** Once both agree and there is a code, both screens show it,
+with both colors in the header. The codes match only if nobody is in the
+middle, and both people must press **Same**.
+
 - Each device sends its address and name when its holder presses Same.
-  Once both have, each shows the other on the ordinary sheet for a peer
-  who is not saved: it opens on Message, and Save peer is one turn down.
-  Nothing is saved until Save peer is pressed.
+  Once both have, each shows the other's page, unsaved: it opens on
+  Message, and Save peer is one turn down. Nothing is saved until Save
+  peer is pressed.
 - **Different** on either side ends it for both, and a device whose holder
-  presses Different drops whatever it received. Nothing is saved. Leaving
-  the code screen cancels the same way.
+  presses Different drops whatever it received. Nothing is saved. Backing
+  out of the code ends it the same way and returns to the radar.
 
-| | |
-|---|---|
-| ![Codes differ](../hardware/mockups/tlora-pager-native/38-codes-differ.png) | ![Exchanged](../hardware/mockups/tlora-pager-native/39-exchanged.png) |
+![Exchanged](../hardware/mockups/tlora-pager-native/39-exchanged.png)
+
+**Endings.** When this device's ask ends without an exchange, because it
+was declined, the other device was busy or left, or nobody answered, a
+notice over the radar names the device by its color and says why for
+about three seconds. The radar goes on in the same color; a device that
+was busy or left is no longer listed. When an exchange ends without
+contacts, because it timed out, the codes differed or the other device
+left, the notice says so and nothing is saved; then the radar is back,
+and this device's new color grows in over the old one. A key or a touch
+dismisses a notice early and does nothing else, except Backspace and the
+T-Deck's back arrow: they first decline, withdraw or back out as above.
+When Add peer cannot start at all, the caption says so and nothing
+retries until it is opened again.
 
 **Tap.** On boards with NFC, holding two devices back to back while both
 have Add peer open exchanges contacts with no code: the touch is the
-agreement. Both land on the same unsaved-peer sheet. A tag carrying a
-channel invitation opens Join channel, naming the card in its warning. A
-phone tapping the device reads its link only while Show my code is open;
-Add peer never serves it.
+agreement. Both land on the same unsaved peer's page. A tag carrying a
+group invitation opens Join group, naming the card in its warning. A
+phone tapping the device reads its link only while My code is open; the
+radar never serves it.
 
-![Channel card](../hardware/mockups/tlora-pager-native/30-channel-card.png)
+![Group card](../hardware/mockups/tlora-pager-native/30-group-card.png)
 
 **Introductions.** A message whose whole body is a `umsh:n:` link is a
-contact card, as an invitation is for a channel. Pressing it opens the same
-unsaved-peer sheet. A saved peer's page has **Share contact**, which sends
+contact card, as an invitation is for a group. Pressing it opens that
+peer's page, saved or not. A peer's page has **Share contact**, which sends
 that contact to a chosen chat.
+
+**Unsaved peers.** A peer who is not saved has the same page as one who
+is, with **Save peer** under Message, and neither Automatic PFS nor Forget.
+A Group Chat sender opens on what the group says of them instead; once
+their address is known, **Open peer** there goes to their page.
 
 **Names.** A peer goes by the name its latest identity gives, which
 replaces whatever it was called before, the name it was saved by included.
-**Alias** on a saved peer's page is what it is called here, edited where it
+**Alias** on a peer's page is what it is called here, edited where it
 stands: it goes before the peer's own name everywhere, its chat and its
-channel messages included, and nothing the peer advertises replaces it.
+Group Chat messages included, and nothing the peer advertises replaces it.
+Setting one on a peer not saved saves them.
 While an alias hides a different name, **Advertised name** shows that one.
 Emptied, the alias goes, and the peer's own name is back.
 
@@ -142,8 +191,23 @@ stay.
 |---|---|
 | ![Contact in a chat](../hardware/mockups/tlora-pager-native/43-contact-in-a-chat.png) | ![Contact opened](../hardware/mockups/tlora-pager-native/44-contact-opened.png) |
 
-**Enter an address** still takes a 44-character address or a `umsh:n:`
-invitation, for when nobody is nearby.
+**Enter address** takes a 44-character address or a `umsh:n:` invitation,
+for when nobody is nearby.
+
+**Heard.** Below the saved peers, under a **Heard** label, are the nodes
+heard in the past day that are not saved, most recently heard first, in the
+same rows. A press opens the peer's page; holding the wheel, or a finger,
+opens a menu with **Message**, **Save peer**, and **Show on map** for a node
+that placed itself. Saving moves the node up among the saved peers.
+
+**Discover nearby** heads the section. It asks All nodes, or one kind:
+Repeaters, Chat devices, Trackers or Sensors. One Identity Request goes
+out that no repeater carries, and the nodes in range answer over the next
+half minute, each landing at the top of the section with its time in the
+accent. The device then waits 40 seconds before it asks again; the row
+dims and counts down meanwhile. With nothing heard, the section holds
+Discover nearby and **Nothing heard yet**. The screens are in the
+[Discover mockups](../hardware/mockups/communicator-discover.svg).
 
 ## Route and ping
 
@@ -157,6 +221,21 @@ and the next message floods.
 **Ping** opens a screen of its own and sends one. The answer shows the round
 trip and the path it took, with how each hop was heard. **Ping again** keeps
 the earlier results below.
+
+### Two-way ping
+
+The Ping screen shows the way out as well as the way back, as the phones do
+and the
+[two-way ping mockups](../hardware/mockups/communicator-two-way-ping.svg)
+draw it. The way out runs down the left rail and the way back up the right. A
+repeater both ways crossed is one row tied to both rails; any other sits
+beside its own rail. Each hop is a numbered triangle pointing the way it was
+sent, just before the stop that heard it, with that reading beside it. The
+wheel walks the repeaters, and focus rings the name, since the rails run
+through every row. An unmatched hint asks who it is by way of the repeaters
+before it; one only a way out that lost its start names has no such way, so
+it takes no focus, as on the phones. A node that answers with a plain ack
+leaves the way out a dotted rail with a question mark.
 
 ### Manual route
 
@@ -252,7 +331,7 @@ a shape of its own, so they can be told apart from a pocket:
 | Event | Shape |
 |---|---|
 | A direct message arrives | Four notes running up |
-| A channel message arrives | Two notes falling |
+| A Group Chat message arrives | Two notes falling |
 | A message arrives in the conversation being read | One quiet pip |
 | A message is sent | One quiet pip |
 | A message is delivered | One soft, low thump |
@@ -260,7 +339,7 @@ a shape of its own, so they can be told apart from a pocket:
 
 A muted chat's arrivals make no sound; what becomes of my own messages in it
 still does. Of several events at once, only the one that matters most sounds:
-a direct message, then an unconfirmed message, then a channel message.
+a direct message, then an unconfirmed message, then a Group Chat message.
 
 **Device → Sounds** turns them all off, and sets their volume; changing the
 volume plays a direct message's sound at each level. While they are off, the
@@ -286,6 +365,55 @@ wakes to the lock screen. Holding it still shuts down.
 - **While locked**, the screen stays lit 15 s, then fades and goes dark. Every
   message that would alert lights it again, with its tick, and restarts the
   15 s.
+
+## Limits
+
+**Device › Limits** puts settings, and under Supervised the peers, behind a
+PIN, for a radio handed to a child, lent out at an event, or issued to a
+troop. The row comes after Battery, its value the level, as the [Limits
+mockups](../hardware/mockups/communicator-limits.svg) draw it. The device
+session enforces them (`PROP_LIMITS`, in ULCP's Device Domain), so a screen
+that forgets a padlock still cannot write.
+
+- **Off** limits nothing. **Settings** covers every setting except how the
+  device looks, sounds and types: Display, Keyboard, Sounds, Trackball and
+  12/24-hour stay free, and so do a group's Notifications, saving and
+  forgetting peers, Shut down and Restart. Factory reset, joining and
+  leaving groups, and Limits itself are covered. **Supervised** covers that
+  and the peers too.
+- **A covered row** keeps its value and wears a padlock before its chevron.
+  Pressing it opens **Enter PIN**, named for where it leads, and then goes
+  there. The PIN is 4 to 8 digits, drawn as dots, never shown.
+- **Entering the PIN** lifts every limit, hidden rows included, until the
+  device next locks; a green open padlock leads the status strip meanwhile.
+  Every way of locking puts the limits back and closes covered pages.
+- **A wrong PIN** empties the dots. Five go free; after that each one doubles
+  a wait from 30 s up to an hour, shown as **Try again in m:ss**. The count
+  survives a restart, and the wait for it starts over.
+- **Choosing a level** with no PIN set asks for a new one first, typed twice.
+  **Change PIN** asks the same way. A level an administrator set with no PIN
+  can be lifted only by an administrator, and the PIN screen says so.
+- **Administrators** lists the nodes that may manage the device over the
+  mesh (`PROP_DEV_ADMINS`) by saved-peer name; **Add administrator** picks
+  from saved peers. Limits never apply to them: a forgotten PIN is replaced
+  remotely, from a phone's remote management or another administrator.
+
+**Supervised** trusts saved peers and joined groups, the Public group and
+`EMERGENCY` included:
+
+- **Direct messages** from unsaved senders are refused, whatever **Refuse
+  strangers** says. Turning Supervised off restores that setting's own effect.
+  Chats with unsaved peers from before are hidden, not erased, and left out
+  of unread counts and the lock screen.
+- **Hidden:** the Heard section, Discover nearby, Enter address, Requests,
+  and Message, Save peer and Request identity on an unsaved node's page,
+  map pins included.
+- **Padlocked:** contacts in chats and Forget peer. Group invitations, and
+  adding or leaving a group, are padlocked from Settings up, since joining
+  writes group keys.
+- **Adding a peer in person** still works: a completed exchange admits that
+  one key, once, and Save peer saves it. My code and Share contact stay
+  free.
 
 ## Clock
 
@@ -340,7 +468,7 @@ the device is on.
   is failing. Searching and Disconnected show none. It says nothing about the
   Internet or a bridge.
 
-## Identity and channels
+## Identity and groups
 
 **Device › Identity** is this device's own sheet, laid out as a saved peer's:
 its avatar, name, and whole address, then **Name**, edited where it stands,
@@ -348,12 +476,12 @@ and **View QR code**, which opens its code alone. The code carries its
 address and its signed contact (`PROP_IDENT_CONTACT`), which leaves out where
 a mobile node is.
 
-A joined channel has a sheet of its own, from its row in **Device ›
-Channels** or from its chat's menu (holding the wheel on its row, as a direct
-chat's opens **Show peer**):
+A joined group has a sheet of its own, from its row in **Device ›
+Groups** or from **Show group** in its chat's menu (holding the wheel on its
+row, as for a direct chat's **Show peer**):
 
 - **Message** opens its conversation.
-- **View QR code** shows its invitation, or its name for a public channel.
+- **View QR code** shows its invitation, or its name for a public group.
 - **Name** is what it is called here, edited where it stands. Emptied, it goes
   by its own name again.
 - **Notifications** decides whether its messages interrupt with a banner.
@@ -362,7 +490,7 @@ chat's opens **Show peer**):
   nothing, and count as read.
 - **Clear messages**, confirmed, empties its chat on this device.
 - **Leave**, last and confirmed, lets go of its key and its chat. Rejoining a
-  private channel takes a new invitation.
+  private group takes a new invitation.
 
 ## About
 

@@ -8,8 +8,8 @@ crates.io, pinned by `Cargo.lock` with checksums.
 | Dependency | Source | Pinned commit | Used by | Fork vs. its upstream (2026-12-01) |
 |---|---|---|---|---|
 | `lora-phy`, `lora-modulation` | `darconeous/lora-rs` | `0a97a66d2c63` | Both workspaces (`[patch.crates-io]`) | 11 ahead, 270 behind `lora-rs/lora-rs` |
-| `trouble-host` (BLE host stack, pairing) | `KrakenSaten/trouble`, a UMSHNO mirror of `darconeous/trouble` | `993cc5132b3a` | Both workspaces | `darconeous/trouble` `9c4f8c0fbfd1` plus one commit from `embassy-rs/trouble`; that base is 4 ahead, 156 behind `embassy-rs/trouble` |
-| `esp-hal` and siblings | `darconeous/esp-hal` | `6477a7b71ef8` | `firmware-esp32` | 7 ahead, 348 behind `esp-rs/esp-hal` |
+| `trouble-host` (BLE host stack, pairing) | `darconeous/trouble` | `bd44f6ec51ed` | Both workspaces | `9c4f8c0fbfd1` plus four commits: the short ATT PDU fix the UMSHNO mirror carried as `993cc5132b3a`, and three that gate and shrink the host for peripheral-only controllers, which the nRF52840 images now need |
+| `esp-hal` and siblings | `darconeous/esp-hal` | `ec2b0160f903` | `firmware-esp32` | Two Xtensa startup fixes on `6477a7b71ef8`, which was 7 ahead, 348 behind `esp-rs/esp-hal` |
 | `nrf-sdc`, `nrf-mpsl` | `alexmoon/nrf-sdc` | `abe49d22ebfc` | nRF52840 firmware | Upstream project itself, 19 commits since |
 | `esp32*` PACs | `esp-rs/esp-pacs` | `33d9b665f3f9` | `firmware-esp32` | Upstream project itself, 24 commits since |
 
@@ -24,7 +24,8 @@ fails the build instead.
 
 1. **Availability.** Two of the five live on one person's GitHub account. If a fork is
    deleted or its history rewritten and garbage-collected, a clean checkout stops building,
-   firmware included. Only `trouble` builds from a UMSHNO-controlled copy.
+   firmware included. None builds from a UMSHNO-controlled copy since the sync of
+   2026-12-25; `KrakenSaten/trouble` does not carry the commit now pinned.
 2. **Stale security fixes.** The forks are far behind their upstreams. `trouble` matters
    most: it implements BLE pairing and bonding, the boundary security finding S4 is about.
    Its fork branched on 2026-07-13, and none of its four private commits is a fix.

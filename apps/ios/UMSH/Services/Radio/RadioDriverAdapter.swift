@@ -208,10 +208,6 @@ class RadioDriverAdapter: NSObject, @unchecked Sendable {
 // ----------------------------------------------------------------------
 
 extension RadioDriverAdapter {
-    func claimForCurrentIdentity() async throws {
-        try await call(mapping: Self.claimError) { try await driver.claim() }
-    }
-
     /// Hand the radio back before the user disconnects from it, forgets it,
     /// or moves to another: clear this phone's host key, so the radio stops
     /// queueing and acknowledging for a phone that has let it go. A link
@@ -314,16 +310,6 @@ extension RadioDriverAdapter {
     static func immediateError(_ error: MobileRadioError) -> any Error {
         switch error {
         case .RadioUnavailable, .Stopped, .LinkFailed: RadioConnectionError.radioNotFound
-        default: RadioConnectionError.incompatibleProtocol
-        }
-    }
-
-    /// For a claim. The driver has already put the failure on the banner.
-    static func claimError(_ error: MobileRadioError) -> any Error {
-        switch error {
-        case .IdentityUnavailable: RadioConnectionError.identityUnavailable
-        case .TakeoverNotAllowed: RadioConnectionError.takeoverNotAllowed
-        case .Stopped, .LinkFailed: RadioConnectionError.radioNotFound
         default: RadioConnectionError.incompatibleProtocol
         }
     }
@@ -434,7 +420,7 @@ extension RadioProvisioningSummary {
             queuedFrames: sync.queuedFrames.map(Int.init),
             droppedFrames: sync.droppedFrames,
             filterCount: sync.filterCount.map(Int.init),
-            hostChannelCount: sync.hostChannelCount.map(Int.init),
+            hostGroupCount: sync.hostGroupCount.map(Int.init),
             hostPeerCount: sync.hostPeerCount.map(Int.init),
             autoAcknowledgmentEnabled: sync.autoAck,
             supportsDeviceIdentity: sync.supportsDeviceIdentity,
@@ -447,7 +433,7 @@ extension RadioProvisioningSummary {
             // The host key tables are read exactly when the radio
             // advertises CAP_HOST_KEYS, so a reported count is the
             // capability.
-            supportsHostKeys: sync.hostChannelCount != nil,
+            supportsHostKeys: sync.hostGroupCount != nil,
             supportsTime: sync.supportsTime,
             supportsGnss: sync.supportsGnss,
             supportsAdvert: sync.supportsAdvert,

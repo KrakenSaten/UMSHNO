@@ -58,13 +58,13 @@ struct Args {
     #[arg(long, value_enum, default_value_t = BoardName::Tdeck)]
     board: BoardName,
 
-    /// Join the group on this interface's address, not the one the
-    /// routing table picks.
+    /// Join the multicast group on this interface's address, not the one
+    /// the routing table picks.
     #[arg(long, value_name = "ADDRESS", conflicts_with_all = ["host_local", "demo"])]
     interface: Option<Ipv4Addr>,
 
-    /// Join the group on the loopback interface: reach only the other
-    /// devices on this computer.
+    /// Join the multicast group on the loopback interface: reach only the
+    /// other devices on this computer.
     #[arg(long, conflicts_with = "demo")]
     host_local: bool,
 
@@ -76,7 +76,7 @@ struct Args {
     #[arg(long)]
     demo: bool,
 
-    /// With --demo, a public channel several hundred messages long.
+    /// With --demo, a Public group several hundred messages long.
     #[arg(long, requires = "demo")]
     long_history: bool,
 
@@ -227,8 +227,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // A script runs the demo unless it names a device, and a device it
-    // runs never joins its group, so that what it shows is only what it
-    // did.
+    // runs never joins its multicast group, so that what it shows is only
+    // what it did.
     let named = args.name.is_some() || args.data_dir.is_some();
     let demo = args.demo || (args.script.is_some() && !named);
     let (backend, name) = if demo {
@@ -265,6 +265,9 @@ fn main() -> ExitCode {
         match board::Board::start(&dir, name.clone().leak(), network, args.reset) {
             Ok(device) => {
                 device.node.set_model(board.model);
+                device
+                    .node
+                    .publish_accepted(umsh_ulcp_runtime::device_node::accept_senders);
                 (Backend::Device(Box::leak(Box::new(device))), name)
             }
             Err(board::BootError::Running) => {
@@ -531,20 +534,49 @@ fn headless(
                 let Backend::Demo(store) = backend else {
                     return Err(format!("line {}: meet needs the demo", number + 1));
                 };
-                store.meet_peer(match rest {
-                    "asks" => MeetStep::Asks,
-                    "accepts" => MeetStep::Answers(true),
-                    "declines" => MeetStep::Answers(false),
-                    "same" => MeetStep::Same,
-                    "different" => MeetStep::Different,
-                    "leaves" => MeetStep::Leaves,
-                    _ => {
-                        return Err(format!(
-                            "line {}: meet asks, accepts, declines, same, different, or leaves",
-                            number + 1
-                        ));
+                let (verb, count) = rest.split_once(' ').unwrap_or((rest, ""));
+                match verb {
+                    "hears" => {
+                        let count = count.parse().map_err(|_| {
+                            format!("line {}: meet hears needs a count", number + 1)
+                        })?;
+                        store.meet_hears(count);
                     }
-                });
+                    "quiet" => store.meet_quiet(true),
+                    "defers" => store.defer_meet_open(true),
+                    "fails" => store.fail_meet_open(true),
+                    "asks" | "gives-up" if !count.is_empty() => {
+                        let id = count.parse().map_err(|_| {
+                            format!("line {}: meet {verb} needs a device id", number + 1)
+                        })?;
+                        store.meet_peer(if verb == "asks" {
+                            MeetStep::AsksFrom(id)
+                        } else {
+                            MeetStep::GivesUp(id)
+                        });
+                    }
+                    _ => store.meet_peer(match rest {
+                        "asks" => MeetStep::Asks,
+                        "asks-before-hello" => MeetStep::AsksBeforeHello,
+                        "accepts" => MeetStep::Answers(true),
+                        "reveals" => MeetStep::Reveals,
+                        "declines" => MeetStep::Answers(false),
+                        "busy" => MeetStep::Busy,
+                        "times-out" => MeetStep::TimesOut,
+                        "opened" => MeetStep::Opened,
+                        "same" => MeetStep::Same,
+                        "different" => MeetStep::Different,
+                        "leaves" => MeetStep::Leaves,
+                        _ => {
+                            return Err(format!(
+                                "line {}: meet asks [ID], gives-up ID, asks-before-hello, accepts, \
+                                 reveals, declines, busy, times-out, opened, same, different, leaves, \
+                                 hears N, quiet, defers, or fails",
+                                number + 1
+                            ));
+                        }
+                    }),
+                }
                 vec![]
             }
             "wait" => {
@@ -557,6 +589,28 @@ fn headless(
                 app.set_time(app.elapsed() + std::time::Duration::from_secs(seconds));
                 app.finalize_view();
                 expire(&mut app, clock);
+                vec![]
+            }
+            "limits" => {
+                // `limits off|settings|supervised [PIN]`, locked, as an
+                // administrator could set them from elsewhere.
+                use umsh_ux_communicator::model::LimitsLevel;
+                let Backend::Demo(store) = backend else {
+                    return Err(format!("line {}: limits needs the demo", number + 1));
+                };
+                let mut words = rest.split_whitespace();
+                let level = match words.next() {
+                    Some("off") => LimitsLevel::Off,
+                    Some("settings") => LimitsLevel::Settings,
+                    Some("supervised") => LimitsLevel::Supervised,
+                    _ => {
+                        return Err(format!(
+                            "line {}: limits off, settings, or supervised, then the PIN",
+                            number + 1
+                        ));
+                    }
+                };
+                store.limit(level, words.next().unwrap_or_default());
                 vec![]
             }
             "battery" => {

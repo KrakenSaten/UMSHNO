@@ -29,8 +29,8 @@
 //! │  Mac<P>  (coordinator.rs)                                      │
 //! │                                                                │
 //! │  ┌─────────────────┐  ┌────────────────┐  ┌────────────────┐  │
-//! │  │ IdentitySlot[N] │  │ PeerRegistry   │  │ ChannelTable   │  │
-//! │  │  frame counters │  │  public keys   │  │  channel keys  │  │
+//! │  │ IdentitySlot[N] │  │ PeerRegistry   │  │ GroupTable     │  │
+//! │  │  frame counters │  │  public keys   │  │  group keys    │  │
 //! │  │  pending ACKs   │  │  cached routes │  │  derived keys  │  │
 //! │  │  pairwise keys  │  └────────────────┘  └────────────────┘  │
 //! │  └─────────────────┘                                           │
@@ -38,7 +38,7 @@
 //! │  │ TxQueue  (priority-ordered outbound frame buffer)        │  │
 //! │  └──────────────────────────────────────────────────────────┘  │
 //! │  ┌──────────────────────────────────────────────────────────┐  │
-//! │  │ DuplicateCache  │  ReplayWindow (per peer, per identity) │  │
+//! │  │ DuplicateCache  │  ReplayWindow (per remote key)         │  │
 //! │  └──────────────────────────────────────────────────────────┘  │
 //! └──────────────────────────┬─────────────────────────────────────┘
 //!                            │  async next_event()
@@ -66,11 +66,11 @@
 //!   identity for PFS sessions.
 //! - [`IdentitySlot`]—per-identity runtime state: keys, frame counter, pending ACKs.
 //! - [`OperatingPolicy`]—operating rules for the local node (amateur-radio mode,
-//!   operator callsign, per-channel overrides).
+//!   operator callsign, per-group overrides).
 //! - [`RepeaterConfig`]—controls whether and how inbound frames are forwarded.
 //! - [`AmateurRadioMode`]—the node's one operating mode, governing encryption and
 //!   identification under amateur radio rules for what it sends, receives, and forwards.
-//! - [`ChannelPolicy`]—per-channel overrides within an [`OperatingPolicy`].
+//! - [`GroupPolicy`]—per-group overrides within an [`OperatingPolicy`].
 //! - [`SendError`], [`MacError`], [`CounterPersistenceError`]—error types for queuing,
 //!   runtime event processing, and frame-counter store operations respectively.
 //!
@@ -104,12 +104,14 @@
 //! - [`DupCacheKey`]—keyed on the truncated MIC for authenticated packets (unforgeable
 //!   and compact) or a 32-bit hash of the frame body for unauthenticated ones (broadcast).
 //! - [`ReplayWindow`]—sliding window over one sender's frame counters. Rejects
-//!   exact counter replays and frames older than the backtrack window, while tolerating
-//!   a small amount of out-of-order delivery. Backed by a [`RecentMic`] ring for
+//!   counter replays, frames behind the backward window or past its time bound,
+//!   and frames too far ahead, while tolerating a small amount of out-of-order
+//!   delivery. Backed by a [`RecentMic`] ring for
 //!   backward-window disambiguation.
-//! - [`ReplayVerdict`]—outcome of a replay check: `Accept`, `Duplicate`, or `Replay`.
+//! - [`ReplayVerdict`]—outcome of a replay check: `Accept`, `Replay`, `OutOfWindow`, or
+//!   `Stale`.
 //!
-//! ## [`peers`]—remote peer and channel registries
+//! ## [`peers`]—remote peer and group registries
 //!
 //! - [`PeerRegistry`]—a flat list of [`PeerInfo`] records (public key + last-seen time +
 //!   cached route). Looked up by hint or full key when matching inbound packets and routing
@@ -126,11 +128,11 @@
 //! - [`RxWindows`]—one [`RxWindow`] per remote public key, shared by every local
 //!   identity: the sender's replay window and its persistence state. Registered peers'
 //!   entries are persisted and never evicted; strangers' are RAM-only and LRU-evicted.
-//! - [`ChannelTable`]—flat list of registered multicast channels. Each entry stores the
-//!   raw channel key, the derived `k_enc`/`k_mic` keys (precomputed at registration time),
-//!   and the 2-byte channel ID (also precomputed). Looked up by channel ID when
-//!   authenticating inbound multicast and blind-unicast frames. It keeps no replay
-//!   state: an unsigned multicast is judged by duplicate suppression alone.
+//! - [`GroupTable`]—flat list of registered groups. Each entry stores the raw group
+//!   key and, precomputed at registration time, the derived `k_enc`/`k_mic` keys, the
+//!   group hint, and the group ID. Looked up by group hint when authenticating inbound
+//!   multicast and group-unicast frames. It keeps no replay state: an unsigned
+//!   multicast is judged by duplicate suppression alone.
 //!
 //! ## [`handle`]—shared-ownership coordinator access
 //!
@@ -249,8 +251,8 @@ pub const MAX_ACKED_IN_FLIGHT_PER_PEER: usize =
 pub const DEFAULT_IDENTITIES: usize = 4;
 /// Default remote-peer capacity for the common `Mac<P>` configuration.
 pub const DEFAULT_PEERS: usize = 16;
-/// Default shared-channel capacity for the common `Mac<P>` configuration.
-pub const DEFAULT_CHANNELS: usize = 8;
+/// Default group capacity for the common `Mac<P>` configuration.
+pub const DEFAULT_GROUPS: usize = 8;
 /// Default pending-ACK capacity for the common `Mac<P>` configuration.
 pub const DEFAULT_ACKS: usize = 16;
 /// Default transmit-queue depth for the common `Mac<P>` configuration.
@@ -266,6 +268,11 @@ pub const DEFAULT_ROUTE_HOLDS: usize = 0;
 /// Default number of strangers—remote keys not registered as peers—whose
 /// receive windows are kept, beside one per registered peer.
 pub const DEFAULT_RX_STRANGERS: usize = 16;
+/// Default number of retired addresses watched: addresses of sessions with
+/// forward secrecy whose keys are gone, whose traffic is still recognized
+/// so their peers can be told the session is over. Each is two keys; none
+/// holds crypto state.
+pub const DEFAULT_RETIRED: usize = 16;
 
 /// Largest value the `FHOPS_REM` nibble can carry.
 ///
@@ -276,16 +283,16 @@ pub const DEFAULT_RX_STRANGERS: usize = 16;
 pub const MAX_FLOOD_HOPS: u8 = 15;
 
 /// The canonical name of the well-known `EMERGENCY` group (UEP-0021).
-pub const EMERGENCY_CHANNEL_NAME: &str = "emergency";
+pub const EMERGENCY_GROUP_NAME: &str = "emergency";
 
 /// The group hint of the well-known `EMERGENCY` group, which
-/// [`EMERGENCY_CHANNEL_NAME`] derives (UEP-0021).
+/// [`EMERGENCY_GROUP_NAME`] derives (UEP-0021).
 ///
 /// A repeater forwards an `EMERGENCY` multicast ahead of its other forwards.
 /// The hint only picks out the frames worth checking: the frame must also
 /// be unencrypted, carry its full source address, and verify under the
 /// group's key.
-pub const EMERGENCY_CHANNEL_ID: umsh_core::ChannelId = umsh_core::ChannelId([0x26, 0xC7]);
+pub const EMERGENCY_GROUP_HINT: umsh_core::GroupHint = umsh_core::GroupHint([0x26, 0xC7]);
 
 pub use umsh_core::{
     ESTABLISHED_ROUTE_EXTRA_FLOOD_HOPS, RouteEvidence, STRONG_DIRECT_RSSI_DBM,
@@ -316,18 +323,18 @@ impl From<CapacityError> for AddPeerError {
     }
 }
 
-/// Error returned when adding a named channel to the MAC channel table.
+/// Error returned when adding a public group to the MAC group table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AddChannelError {
-    /// The channel table is full.
+pub enum AddGroupError {
+    /// The group table is full.
     Capacity,
-    /// The channel name failed canonicalization (non-ASCII or too long).
-    InvalidName(umsh_crypto::ChannelNameError),
+    /// The group name failed canonicalization (non-ASCII or too long).
+    InvalidName(umsh_crypto::GroupNameError),
 }
 
-impl From<CapacityError> for AddChannelError {
+impl From<CapacityError> for AddGroupError {
     fn from(_: CapacityError) -> Self {
-        AddChannelError::Capacity
+        AddGroupError::Capacity
     }
 }
 
@@ -363,9 +370,12 @@ mod neighbors;
 mod observations;
 mod occupancy;
 mod peers;
+mod route_reports;
 mod route_score;
 pub mod rx_windows;
 mod send;
+#[cfg(feature = "route-reports-unsolicited")]
+mod unsolicited_reports;
 mod uplinks;
 
 pub use admission::{
@@ -376,28 +386,33 @@ pub use cache::{
     ReplayVerdict, ReplayWindow, RxAcceptance,
 };
 pub use coordinator::{
-    AmateurRadioMode, ChannelPolicy, CounterPersistenceError, IdentitySlot, LocalIdentity,
-    LocalIdentityId, Mac, MacCounters, MacError, OperatingPolicy, REPEATERS_HEARD_WINDOW_MS,
-    RepeaterConfig, RepeaterMode, RepeaterState, RetiredAddress, SendDestination, SendError,
-    WakeReason,
+    AmateurRadioMode, CounterPersistenceError, GroupPolicy, IdentitySlot, LocalIdentity,
+    LocalIdentityId, Mac, MacCounters, MacError, OperatingPolicy, PfsSessionPeer,
+    REPEATERS_HEARD_WINDOW_MS, RepeaterConfig, RepeaterMode, RepeaterState, RetiredAddress,
+    SendDestination, SendError, WakeReason,
 };
+#[cfg(feature = "sender-admission")]
+pub use coordinator::{SOLICITED, SenderAdmission};
 pub use echo_watch::ECHO_WATCH_MS;
 pub use handle::MacHandle;
 pub use observations::{
     MAX_TRANSMITTER_OBSERVATIONS, TransmitterObservation, TransmitterObservations,
 };
+#[cfg(feature = "route-report-candidates")]
+pub use peers::CANDIDATE_ROUTES;
 pub use peers::{
-    CachedRoute, ChannelState, ChannelTable, HoldRelease, PROVISIONAL_ROUTE_LIFETIME_MS,
-    PROVISIONAL_ROUTE_SUPPRESSION_MS, PROVISIONAL_ROUTES, PeerCryptoMap, PeerCryptoState,
-    PeerHolder, PeerHolds, PeerId, PeerInfo, PeerRegistry, PeerRemoval, PeerRouteStatus,
-    RouteCandidate, RouteHold, Vacancy,
+    CANDIDATE_ROUTE_LIFETIME_MS, CANDIDATE_ROUTE_SUPPRESSION_MS, CachedRoute, GroupState,
+    GroupTable, HoldRelease, PROVISIONAL_ROUTE_LIFETIME_MS, PROVISIONAL_ROUTE_SUPPRESSION_MS,
+    PROVISIONAL_ROUTES, PeerCryptoMap, PeerCryptoState, PeerHolder, PeerHolds, PeerId, PeerInfo,
+    PeerRegistry, PeerRemoval, PeerRouteStatus, RouteCandidate, RouteHold, Vacancy,
 };
 pub use rx_windows::{NeedsRestore, RX_COUNTER_PERSIST_INTERVAL, RxWindow, RxWindows};
 pub use send::{
-    AckState, ChannelInfoRef, CompletionSignal, MacEventRef, PacketFamily, PendingAck,
+    AckState, CompletionSignal, GroupInfoRef, MacEventRef, PacketFamily, PendingAck,
     PendingAckError, QueuedTx, ReceivedPacketRef, RepeaterHints, ResendRecord, RxMetadata,
     SendOptions, SendReceipt, SignatureStatus, TxAbandonReason, TxPriority, TxQueue,
 };
+pub use umsh_core::route_report::RouteReport;
 pub use umsh_hal::{BearerId, Snr};
 
 #[cfg(feature = "std")]

@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -33,9 +34,11 @@ import androidx.compose.ui.unit.dp
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
 import com.voria.umsh.designsystem.ConfirmDialog
-import com.voria.umsh.designsystem.UmshAlertDialog
+import com.voria.umsh.designsystem.DetailPane
+import com.voria.umsh.designsystem.LeaveGuard
 import com.voria.umsh.designsystem.StatusStrip
 import com.voria.umsh.designsystem.StripState
+import com.voria.umsh.designsystem.UmshAlertDialog
 import com.voria.umsh.designsystem.UmshScaffold
 import com.voria.umsh.designsystem.UmshTopAppBar
 import com.voria.umsh.designsystem.ageText
@@ -114,66 +117,76 @@ fun ManagementScaffold(
     }
     val back: (() -> Unit)? = onBack?.let { leave -> { if (asksBeforeLeaving) askingToLeave = true else leave() } }
     BackHandler(enabled = asksBeforeLeaving && onBack != null) { askingToLeave = true }
+    // A rail selection beside the page asks the same (`large-screen-pages.svg` 4); the
+    // answer goes back to it, which closes the page itself.
+    var railAnswer by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+    LeaveGuard(asksBeforeLeaving && onBack != null) { answer ->
+        railAnswer = answer
+        askingToLeave = true
+    }
+    val answerRail: (Boolean) -> Boolean = { leave ->
+        val answer = railAnswer
+        railAnswer = null
+        answer?.invoke(leave)
+        answer != null
+    }
 
-    UmshScaffold(
-        topBar = {
-            Column {
-                UmshTopAppBar(
-                    title = {
-                        Column {
-                            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.topBarHeading().testTag(Tags.MANAGE_TITLE))
-                            subtitle?.let {
-                                Text(
-                                    it,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.testTag(Tags.MANAGE_SUBTITLE),
-                                )
+    // Beside a list, the card every detail page has (D21, `manage-device.svg` 10); alone, none.
+    DetailPane {
+        UmshScaffold(
+            topBar = {
+                Column {
+                    UmshTopAppBar(
+                        title = title,
+                        subtitle = subtitle,
+                        titleTag = Tags.MANAGE_TITLE,
+                        subtitleTag = Tags.MANAGE_SUBTITLE,
+                        onBack = back,
+                        actions = {
+                            if (editing?.hasEdits == true) {
+                                TextButton(
+                                    onClick = { beginApply(false) },
+                                    enabled = !busy,
+                                    modifier = Modifier.testTag(Tags.MANAGE_APPLY),
+                                ) { Text(stringResource(R.string.manage_apply), fontWeight = FontWeight.SemiBold) }
+                            } else if (onRefresh != null) {
+                                IconButton(onClick = onRefresh, enabled = !busy, modifier = Modifier.testTag(Tags.MANAGE_REFRESH)) {
+                                    Icon(painterResource(R.drawable.ic_refresh), contentDescription = stringResource(R.string.manage_refresh))
+                                }
                             }
-                        }
-                    },
-                    onBack = back,
-                    actions = {
-                        if (editing?.hasEdits == true) {
-                            TextButton(
-                                onClick = { beginApply(false) },
-                                enabled = !busy,
-                                modifier = Modifier.testTag(Tags.MANAGE_APPLY),
-                            ) { Text(stringResource(R.string.manage_apply), fontWeight = FontWeight.SemiBold) }
-                        } else if (onRefresh != null) {
-                            IconButton(onClick = onRefresh, enabled = !busy, modifier = Modifier.testTag(Tags.MANAGE_REFRESH)) {
-                                Icon(painterResource(R.drawable.ic_refresh), contentDescription = stringResource(R.string.manage_refresh))
-                            }
-                        }
-                    },
-                )
-                val strip = when {
-                    view == null -> null
-                    busy -> StripState.Waiting
-                    else -> view.problem?.let { StripState.Problem(reasonText(ManagementText.problem(it))) }
+                        },
+                    )
+                    val strip = when {
+                        view == null -> null
+                        busy -> StripState.Waiting
+                        else -> view.problem?.let { StripState.Problem(reasonText(ManagementText.problem(it))) }
+                    }
+                    StatusStrip(strip, onCancel = onCancel, onDismiss = onDismissProblem)
                 }
-                StatusStrip(strip, onCancel = onCancel, onDismiss = onDismissProblem)
-            }
-        },
-        modifier = Modifier.testTag(tag),
-        content = content,
-    )
+            },
+            modifier = Modifier.testTag(tag),
+            content = content,
+        )
+    }
 
     if (askingToLeave && editing != null) {
         LeaveWithEditsDialog(
             offersApply = editing.hasEdits,
             onApplyAndGoBack = {
                 askingToLeave = false
+                // The page leaves once the device has the edits; the rail's destination waits for another tap.
+                answerRail(false)
                 beginApply(true)
             },
             onDiscard = {
                 askingToLeave = false
                 editing.discard()
-                onBack?.invoke()
+                if (!answerRail(true)) onBack?.invoke()
             },
-            onKeepEditing = { askingToLeave = false },
+            onKeepEditing = {
+                askingToLeave = false
+                answerRail(false)
+            },
         )
     }
     val warning = editing?.warning

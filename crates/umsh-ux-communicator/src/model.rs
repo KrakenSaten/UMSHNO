@@ -1,14 +1,17 @@
 //! What the screens show: plain data the device fills in from its node,
 //! chat store, and peripherals, kept separate from how it is drawn.
 
+use core::cell::RefCell;
+
 use heapless::{String, Vec};
 use umsh_embedded_gui::EditBuffer;
 use umsh_embedded_gui::Point;
 pub use umsh_hal::tz::Rule;
 pub use umsh_map_tiles::{SharedTiles, Wanted};
 pub use umsh_sound::Cue;
+pub use umsh_text::gaps::Gaps;
 
-use crate::avatar::{AvatarStyle, BuiltinChannel, Title, channel_title};
+use crate::avatar::{AvatarStyle, BuiltinGroup, Title, group_title};
 use crate::board::{Board, Metrics};
 use crate::clock::Local;
 use crate::keyboard::{Aids, Field, Keyboard};
@@ -23,6 +26,8 @@ pub const MAX_CHATS: usize = 12;
 /// The most screens open at once, the Chats screen included: deep enough
 /// for a peer's route, a repeater on it, and that repeater's route.
 pub const MAX_SCREENS: usize = 6;
+/// The most missing parts whose dots move: more than one screen shows.
+pub(crate) const MAX_ARRIVING: usize = 8;
 /// The longest message, in bytes: a UMSH text message is at most ten
 /// fragments of 160 bytes.
 pub const MESSAGE_LEN: usize = 1600;
@@ -37,8 +42,8 @@ pub type MessageId = u32;
 pub type Draft = EditBuffer<DraftText>;
 /// The chats the list holds, newest first.
 pub type Chats = Vec<ChatSummary, MAX_CHATS>;
-/// The channels' chats, newest first.
-pub type ChannelChats = Vec<ChatId, MAX_CHATS>;
+/// The groups' chats, newest first.
+pub type GroupChats = Vec<ChatId, MAX_CHATS>;
 /// How long ago something happened, already formatted, such as `2m`.
 pub type Age = String<6>;
 
@@ -93,6 +98,8 @@ pub struct StatusStrip {
     pub silent: bool,
     /// The charge is low enough to say so.
     pub battery_low: bool,
+    /// The device's limits are lifted by the PIN until it locks.
+    pub limits_open: bool,
 }
 
 /// Bluetooth, while it is on.
@@ -336,6 +343,69 @@ pub struct GaugeReading {
     pub minutes_to_full: Option<u16>,
     /// The cell's temperature in tenths of a kelvin.
     pub temperature_dk: Option<u16>,
+    /// The drain while on battery, averaged over hours, in mA; `None`
+    /// until there is enough of it.
+    pub average_drain_ma: Option<u16>,
+}
+
+/// How far the board charges its battery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChargeMode {
+    /// As full as the cell takes.
+    Full,
+    /// Short of full, for a longer-lived cell.
+    Longer,
+}
+
+/// Whether the fuel gauge holds the board's battery profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GaugeProfile {
+    /// No gauge: Battery has no Advanced.
+    #[default]
+    Absent,
+    /// A gauge whose settings could not be read.
+    Unreadable,
+    InUse,
+    /// The gauge holds other settings: with `custom`, ones that are
+    /// neither its own defaults nor the profile's.
+    NotInUse {
+        custom: bool,
+    },
+}
+
+/// The battery's charge limit and its gauge's profile, as the board says,
+/// and what it is doing about them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatteryControl {
+    /// The mode the gauge holds, or the one being written; `None` hides
+    /// Charge limit unless the gauge holds no single mode.
+    pub mode: Option<ChargeMode>,
+    /// The last mode write failed.
+    pub mode_failed: bool,
+    /// The gauge's charge settings match no mode.
+    pub mode_custom: bool,
+    /// A mode write is under way.
+    pub mode_busy: bool,
+    pub profile: GaugeProfile,
+    /// An Apply or a Reset capacity is under way.
+    pub profile_busy: bool,
+    pub apply_failed: bool,
+    pub reset_failed: bool,
+}
+
+/// Setting the fuel gauge up for the board's own battery: offered while
+/// the gauge is set up for none, and how that is going.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GaugeSetup {
+    /// Nothing to offer.
+    #[default]
+    None,
+    /// Offered. With `keeps_learning`, setting up can keep what the gauge
+    /// has learned; otherwise it starts that over. With `failed`, the last
+    /// try did not finish.
+    Offered { keeps_learning: bool, failed: bool },
+    /// Under way.
+    Working,
 }
 
 impl BatteryReading {
@@ -388,6 +458,26 @@ pub struct Statistics {
     /// How much of the hour others' transmissions took, in tenths of a
     /// percent.
     pub received_airtime: Option<u16>,
+    /// Why the device last started.
+    pub last_restart: Option<RestartCause>,
+}
+
+/// Why the device last started, as it reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartCause {
+    PowerOn,
+    External,
+    Software,
+    Restored,
+    Crash,
+    Assert,
+    Other,
+    /// The device could not tell.
+    Unknown,
+    Watchdog,
+    Brownout,
+    /// A reset code this build does not name.
+    Code(u32),
 }
 
 /// What Device › About reads of the node.
@@ -420,6 +510,9 @@ pub struct ChatSummary {
     pub unread: bool,
     pub muted: bool,
     pub kind: ChatKind,
+    /// A stranger's chat the user has not taken up: listed under Requests,
+    /// and quiet.
+    pub request: bool,
     /// What is sent now goes under a session with forward secrecy.
     pub forward_secret: bool,
     /// The draft was written under forward secrecy, so it goes under it
@@ -441,6 +534,7 @@ impl ChatSummary {
             last_activity: None,
             unread: false,
             muted: false,
+            request: false,
             kind: ChatKind::Peer {
                 hops: None,
                 manual: false,
@@ -481,12 +575,12 @@ impl ChatSummary {
         }
     }
 
-    /// What is shown to the right of the chat's avatar: a channel as
-    /// [`channel_title`] says, and a peer by its name.
+    /// What is shown to the right of the chat's avatar: a group as
+    /// [`group_title`] says, and a peer by its name.
     #[must_use]
     pub fn title(&self) -> Title {
         match self.kind {
-            ChatKind::Channel { .. } => channel_title(&self.name),
+            ChatKind::Group { .. } => group_title(&self.name),
             ChatKind::Peer { .. } => Title::copy(&self.name),
         }
     }
@@ -509,8 +603,8 @@ impl ChatSummary {
             (Direction::Inbound, None) => {}
         }
         match &message.card {
-            Some(Card::Channel(invite)) => {
-                push_cut(&mut self.preview, "Channel invite: ");
+            Some(Card::Group(invite)) => {
+                push_cut(&mut self.preview, "Group invite: ");
                 push_cut(&mut self.preview, &invite.name);
             }
             Some(Card::Contact(contact)) => {
@@ -531,7 +625,12 @@ pub struct PeerDetail {
     pub route: Option<String<24>>,
     /// When they were last heard, such as `5 min ago`.
     pub heard: String<12>,
+    /// Whether they get a session with forward secrecy whenever something
+    /// is sent them: Automatic PFS.
     pub forward_secrecy: bool,
+    /// The session with forward secrecy held with them; `None` where this
+    /// device cannot hold one.
+    pub secrecy: Option<SecrecyStatus>,
     /// What they are called here, which nothing they say replaces.
     pub alias: Option<String<32>>,
     /// What they call themselves, when they have said.
@@ -539,6 +638,75 @@ pub struct PeerDetail {
     /// They say they forward others' frames: they can be asked what they
     /// hear.
     pub forwards: bool,
+    /// They are among my peers, rather than a node only heard.
+    pub saved: bool,
+}
+
+/// Where a session with forward secrecy with a saved peer stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecrecyStatus {
+    #[default]
+    None,
+    /// Asked for, or answered and waiting for the peer to confirm it.
+    Starting,
+    Active,
+}
+
+/// A saved peer's session with forward secrecy, as the device node holds
+/// it: what the PFS session page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecrecyView {
+    pub status: SecrecyStatus,
+    /// While active: how long it has left, such as `7 hr` or `42 min`.
+    pub ends_in: Option<String<12>>,
+    /// While active: whether this device asked for it, rather than the
+    /// peer.
+    pub started_here: bool,
+    /// How the last session or attempt ended, since the device started.
+    pub last: Option<SecrecyOutcome>,
+    /// A session lost to a restart or ended and not yet acknowledged, whose
+    /// address the device still answers to until it ends.
+    pub retired: Option<RetiredSecrecy>,
+}
+
+/// How a session with forward secrecy, or the device's attempt at one,
+/// ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecrecyOutcome {
+    /// The session ran out.
+    Expired,
+    /// This device ended it.
+    EndedHere,
+    /// The peer ended it.
+    EndedByPeer,
+    /// Sends under it went unacknowledged.
+    Unanswered,
+    /// The device asked, and nothing came back.
+    NoResponse,
+    /// The device holds as many sessions as it can.
+    TooMany,
+    /// The request could not be sent.
+    NotSent,
+    Failed,
+}
+
+impl SecrecyOutcome {
+    /// Whether it is how an attempt ended, rather than a session.
+    #[must_use]
+    pub fn attempt(self) -> bool {
+        matches!(
+            self,
+            Self::NoResponse | Self::TooMany | Self::NotSent | Self::Failed
+        )
+    }
+}
+
+/// A session with forward secrecy the device lost to a restart, or ended
+/// before the peer acknowledged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredSecrecy {
+    /// How long it has left, such as `5 hr`.
+    pub ends_in: String<12>,
 }
 
 /// A node heard nearby but not saved, as Find shows it.
@@ -602,30 +770,32 @@ pub fn word_match(name: &str, query: &str) -> Option<usize> {
     None
 }
 
-/// What the text typed into Add channel names, as far as it goes.
+/// What the text typed into Add group names, as far as it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelEntry {
+pub enum GroupEntry {
     /// Nothing yet.
     Empty,
-    /// Neither a channel's name nor an invitation.
+    /// Neither a group's name nor an invitation.
     Invalid,
-    /// A named channel, whose key anyone can derive from its name.
-    Named,
-    /// The start of a private channel's invitation, and how many characters
+    /// A public group, whose key anyone can derive from its name.
+    Public,
+    /// The start of a private group's invitation, and how many characters
     /// its key lacks.
     Partial { missing: u8 },
-    /// A private channel's whole invitation.
+    /// A private group's whole invitation.
     Private,
 }
 
-/// What Share shows as a code: this node, or a channel it has joined.
+/// What Share shows as a code: this node, a saved peer, or a group it has
+/// joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shareable {
     Identity,
-    Channel(ChatId),
+    Peer(PeerId),
+    Group(ChatId),
 }
 
-/// A link that shares a node, with its signed contact, or a channel, such
+/// A link that shares a node, with what is known of it, or a group, such
 /// as `umsh:n:…`.
 pub type ShareUri = String<320>;
 /// A link that shares a node: its address and its own signed identity.
@@ -881,6 +1051,14 @@ pub enum KeyboardFirmware {
     Umsh { major: u8, minor: u8 },
 }
 
+impl KeyboardFirmware {
+    /// Whether it repeats held keys: UMSH's, from protocol 1.3.
+    #[must_use]
+    pub const fn repeats(self) -> bool {
+        matches!(self, Self::Umsh { major: 1, minor } if minor >= 3)
+    }
+}
+
 impl KeyboardSettings {
     #[must_use]
     pub const fn aids(self) -> Aids {
@@ -1006,7 +1184,8 @@ pub enum PeerEntry {
     },
 }
 
-/// Names a saved peer.
+/// Names a peer this device keeps a record of: saved, or only heard. A
+/// peer keeps its name when saved or let go.
 pub type PeerId = u32;
 
 /// How far away a node `hops` hops away is, such as `3 hops`; a node
@@ -1021,7 +1200,18 @@ pub fn hops_text(hops: u8) -> String<12> {
     text
 }
 
-/// A saved peer, as the Peers list shows them.
+/// How many hops one way of a ping took, such as `1 hop` or `3 hops`.
+#[must_use]
+pub fn way_hops_text(hops: u8) -> String<12> {
+    let mut text = String::new();
+    match hops {
+        1 => _ = text.push_str("1 hop"),
+        n => _ = core::fmt::write(&mut text, format_args!("{n} hops")),
+    }
+    text
+}
+
+/// A kept peer, saved or heard, as the Peers list shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerSummary {
     pub id: PeerId,
@@ -1033,6 +1223,45 @@ pub struct PeerSummary {
     pub signal: Option<u8>,
     /// How long ago they were last heard, already formatted, such as `5m`.
     pub heard: String<6>,
+    /// They are among my peers, rather than a node only heard.
+    pub saved: bool,
+    /// They were heard since Discover nearby last asked, while its wait
+    /// runs.
+    pub answered: bool,
+}
+
+/// Which nodes Discover nearby asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoverFilter {
+    All,
+    /// Those that forward others' frames, bridges included.
+    Repeaters,
+    ChatDevices,
+    Trackers,
+    Sensors,
+}
+
+impl DiscoverFilter {
+    /// Each, in the order the card offers them.
+    pub const EACH: [Self; 5] = [
+        Self::All,
+        Self::Repeaters,
+        Self::ChatDevices,
+        Self::Trackers,
+        Self::Sensors,
+    ];
+
+    /// What the card calls it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All nodes",
+            Self::Repeaters => "Repeaters",
+            Self::ChatDevices => "Chat devices",
+            Self::Trackers => "Trackers",
+            Self::Sensors => "Sensors",
+        }
+    }
 }
 
 /// Whom a chat is with.
@@ -1041,22 +1270,22 @@ pub enum ChatKind {
     /// One peer, and how many hops away it is when that is known: how
     /// far the route chosen by hand goes, while one is held (`manual`).
     Peer { hops: Option<u8>, manual: bool },
-    /// Everyone holding the channel's key.
-    Channel { access: ChannelAccess },
+    /// Everyone holding the group's key.
+    Group { access: GroupAccess },
 }
 
-/// Who can read a channel.
+/// Who can read a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelAccess {
+pub enum GroupAccess {
     /// Those its key was given to.
     Private,
     /// Anyone who knows its name, which its key is derived from.
-    Named,
+    Public,
     /// Anyone within earshot: EMERGENCY is sent unencrypted.
     Clear,
 }
 
-impl ChannelAccess {
+impl GroupAccess {
     /// Whether anyone, not only those given its key, can read it.
     #[must_use]
     pub const fn is_open(self) -> bool {
@@ -1069,13 +1298,13 @@ impl ChatKind {
     #[must_use]
     pub const fn is_open(self) -> bool {
         match self {
-            Self::Channel { access } => access.is_open(),
+            Self::Group { access } => access.is_open(),
             Self::Peer { .. } => false,
         }
     }
 }
 
-/// Who sent a channel message, as the channel shows them.
+/// Who sent a group message, as the group shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sender {
     /// The best name known for them, or their hint.
@@ -1083,7 +1312,7 @@ pub struct Sender {
     pub avatar: AvatarStyle,
 }
 
-/// A channel member as the member screen shows them.
+/// A group member as the member screen shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub sender: Sender,
@@ -1100,13 +1329,13 @@ pub struct Member {
     pub forwards: bool,
 }
 
-/// How many devices Nearby lists.
+/// How many devices Add peer lists.
 pub const MAX_NEARBY: usize = 16;
 
-/// Names a device listed on Nearby for as long as Add peer is open.
+/// Names a device listed on Add peer for as long as it is open.
 pub type NearbyId = u32;
 
-/// A device listed on Nearby. It says what kind of device it is and the
+/// A device listed on Add peer. It says what kind of device it is and the
 /// color it shows for this visit, and nothing of whose it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NearbyDevice {
@@ -1118,9 +1347,11 @@ pub struct NearbyDevice {
     /// How near it seems, 0 (far) to 3 (close), when the bearer reports
     /// signal strength.
     pub nearness: Option<u8>,
+    /// It asked to exchange and awaits our holder.
+    pub asks: bool,
 }
 
-/// Why an exchange ended without contacts crossing.
+/// Why an ask or an exchange ended without contacts crossing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExchangeEnd {
     /// The other holder declined.
@@ -1144,12 +1375,12 @@ pub enum Exchange {
     Closed,
     /// Add peer is open and its session is being set up.
     Opening,
-    /// Listed on Nearby, nothing in progress.
+    /// Listed on Add peer, nothing in progress. Devices may be asking us
+    /// ([`NearbyDevice::asks`]).
     Idle,
-    /// We asked `with`; waiting for an answer.
+    /// We asked the device; waiting for an answer. Devices may be asking
+    /// us too.
     Asking(NearbyDevice),
-    /// `with` asked us; waiting for our holder.
-    Asked(NearbyDevice),
     /// We agreed; waiting for `with` to go on.
     Accepted(NearbyDevice),
     /// Both hold `code`. `sent` once our holder pressed Same.
@@ -1158,9 +1389,22 @@ pub enum Exchange {
         code: u32,
         sent: bool,
     },
+    /// The exchange, begun once an ask was accepted, ended without
+    /// contacts crossing. Its session key is spent.
     Ended(ExchangeEnd),
     /// Contacts crossed: who the other device says it is. Nothing is saved.
     Exchanged(Member),
+}
+
+/// How our own ask last ended without an exchange beginning. Add peer
+/// stays open under the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AskEnd {
+    /// The device asked, as it was listed.
+    pub device: NearbyDevice,
+    pub reason: ExchangeEnd,
+    /// Counts up with every ask that ends, so each one reads as new.
+    pub seq: u32,
 }
 
 /// What Add peer shows: our own color, the devices nearby, and the
@@ -1172,9 +1416,12 @@ pub struct MeetState {
     pub own_color: Option<u32>,
     /// The devices heard, oldest first.
     pub devices: Vec<NearbyDevice, MAX_NEARBY>,
-    /// The device the exchange is with, or was until it ended.
+    /// The device the exchange or our ask is with, or the exchange was
+    /// with until it ended.
     pub with: Option<NearbyDevice>,
     pub exchange: Exchange,
+    /// How our own ask last ended, while Add peer stays open.
+    pub ask_end: Option<AskEnd>,
 }
 
 impl MeetState {
@@ -1186,6 +1433,7 @@ impl MeetState {
             devices: Vec::new(),
             with: None,
             exchange: Exchange::Closed,
+            ask_end: None,
         }
     }
 }
@@ -1209,7 +1457,7 @@ pub enum Direction {
 pub enum Delivery {
     /// Not every fragment has been sent yet.
     Sending,
-    /// Every fragment has been sent: as far as a channel's message goes,
+    /// Every fragment has been sent: as far as a group's message goes,
     /// and where a direct one stands while repeaters are still heard
     /// carrying it.
     Sent,
@@ -1266,6 +1514,8 @@ pub enum Reaction {
     Question,
     /// An emoji the board draws.
     Emoji(umsh_emoji::Id),
+    /// The infinity emoji, drawn as the infinity sign.
+    Infinity,
     /// Anything else, drawn as the placeholder.
     Other,
 }
@@ -1292,6 +1542,7 @@ impl Reaction {
             Self::Exclaim => "\u{203C}\u{FE0F}",
             Self::Question => "\u{2753}",
             Self::Emoji(id) => umsh_emoji::sequence(id),
+            Self::Infinity => crate::typeface::INFINITY,
             Self::Other => umsh_emoji::PLACEHOLDER,
         }
     }
@@ -1301,6 +1552,9 @@ impl Reaction {
     /// [`Reaction::Other`].
     #[must_use]
     pub fn of(cluster: &str) -> Self {
+        if crate::typeface::plain(cluster) == crate::typeface::INFINITY {
+            return Self::Infinity;
+        }
         let umsh_emoji::Shown::Glyph(id) = umsh_emoji::shown(cluster) else {
             return Self::Other;
         };
@@ -1343,7 +1597,7 @@ pub type Reactions = Vec<Reacted, REACTIONS>;
 pub struct Message {
     pub id: MessageId,
     pub direction: Direction,
-    /// Who sent an incoming channel message.
+    /// Who sent an incoming group message.
     pub sender: Option<Sender>,
     /// Set for a status message, which reads as this name followed by its
     /// text, with no bubble.
@@ -1351,7 +1605,7 @@ pub struct Message {
     pub text: SharedText,
     pub delivery: Delivery,
     pub reactions: Reactions,
-    /// The channel it invites to or the node it introduces, when its whole
+    /// The group it invites to or the node it introduces, when its whole
     /// text is that one's link: a card says nothing besides.
     pub card: Option<Card>,
     /// What it replies to, as it quotes it.
@@ -1370,7 +1624,7 @@ pub struct Message {
     pub late: bool,
     /// Mine, and sent under a session with forward secrecy.
     pub forward_secret: bool,
-    /// How far it has come, while it is still arriving in parts.
+    /// What it is missing, while not all of its parts have come.
     pub parts: Option<Parts>,
     /// The repeaters overheard carrying mine, once any were.
     pub via: Option<Via>,
@@ -1391,7 +1645,7 @@ pub struct Via {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
     pub direction: Direction,
-    /// Who sent an incoming channel message, as its row shows them.
+    /// Who sent an incoming group message, as its row shows them.
     pub sender: Option<Sender>,
     pub presence: Presence,
     /// When it was sent or received, in Unix seconds, when the clock was
@@ -1412,46 +1666,48 @@ pub struct Quote {
     pub unknown: bool,
 }
 
-/// A message arriving in parts: how many, which have come, and which will
-/// not, each a bit by its index.
+/// What a message that came in part is missing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Parts {
-    pub count: u8,
-    pub received: u16,
-    pub lost: u16,
+    /// Where its text is missing some of itself.
+    pub gaps: Gaps,
+    /// The rest is still arriving, or was asked for.
+    pub coming: bool,
+    /// Its sender can be asked for what may still be had of the rest.
+    pub askable: bool,
 }
 
-/// An invitation to a channel. Every message carries room for one, so it
+/// An invitation to a group. Every message carries room for one, so it
 /// keeps its name on the text heap and its avatar as what draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     pub name: SharedText,
-    pub builtin: Option<BuiltinChannel>,
+    pub builtin: Option<BuiltinGroup>,
     pub tint: [u8; 3],
     /// Who can read it: those given the invitation, or anyone who knows
     /// the name.
-    pub access: ChannelAccess,
-    /// The channel's key, which joining it under another name still needs.
+    pub access: GroupAccess,
+    /// The group's key, which joining it under another name still needs.
     pub key: [u8; 32],
 }
 
 impl Invite {
     #[must_use]
     pub fn avatar(&self) -> AvatarStyle {
-        AvatarStyle::channel(self.builtin, &self.name, self.tint)
+        AvatarStyle::group(self.builtin, &self.name, self.tint)
     }
 
-    /// What is shown beside [`Invite::avatar`]: see [`channel_title`].
+    /// What is shown beside [`Invite::avatar`]: see [`group_title`].
     #[must_use]
     pub fn title(&self) -> Title {
-        channel_title(&self.name)
+        group_title(&self.name)
     }
 }
 
 /// What a message whose whole text is a link offers, shown as a card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Card {
-    Channel(Invite),
+    Group(Invite),
     Contact(Contact),
 }
 
@@ -1466,11 +1722,11 @@ pub struct Contact {
 }
 
 impl Message {
-    /// The channel it invites to.
+    /// The group it invites to.
     #[must_use]
     pub fn invite(&self) -> Option<&Invite> {
         match &self.card {
-            Some(Card::Channel(invite)) => Some(invite),
+            Some(Card::Group(invite)) => Some(invite),
             _ => None,
         }
     }
@@ -1551,7 +1807,7 @@ pub struct Details {
     /// secrecy.
     pub forward_secret: bool,
     /// Its sender is authenticated as who it claims to be: the frame's
-    /// signature verified. A channel's key alone proves only membership.
+    /// signature verified. A group's key alone proves only membership.
     pub sender_verified: bool,
     /// Who reacted to it, and how, in the order they did.
     pub reactors: Vec<Reactor, MAX_REACTORS>,
@@ -1595,9 +1851,6 @@ pub struct Listing {
     pub asking: Option<ListingAsk>,
     /// The last ask went unanswered.
     pub no_answer: bool,
-    /// The repeater's own repeater hint: an ask about a repeater it hears goes
-    /// by way of it.
-    pub hint: [u8; 2],
 }
 
 /// What a repeater is asked for.
@@ -1923,17 +2176,13 @@ pub fn route_text(route: &PeerRoute) -> String<24> {
 /// `4 hops`.
 #[must_use]
 pub fn flood_text(hops: u8) -> String<12> {
-    let mut text = String::new();
     match hops {
-        0 => _ = text.push_str("Off"),
-        1 => _ = text.push_str("1 hop"),
-        n => _ = core::fmt::write(&mut text, format_args!("{n} hops")),
+        0 => String::try_from("Off").unwrap_or_default(),
+        n => way_hops_text(n),
     }
-    text
 }
 
-/// One hop of a path a ping's reply took, as the node nearer this device
-/// heard it.
+/// How one hop was heard, by the node it reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leg {
     Heard(Signal),
@@ -1948,19 +2197,139 @@ pub enum Leg {
 pub struct PingReply {
     /// The round trip, in milliseconds.
     pub round_trip_ms: u32,
-    /// How many hops the reply took: one when direct.
-    pub hops: Option<u8>,
-    /// The repeaters that carried it, the one nearest this device first.
-    pub repeaters: Vec<Repeater, MAX_PATH>,
-    /// How many more it crossed without naming them, past the last one
-    /// named; `None` when it crossed more but how many is not known.
-    pub unnamed: Option<u8>,
-    /// Its hops, in the same order: the first into this device, and each
-    /// after it beyond the repeater before it.
-    pub legs: Vec<Leg, { MAX_PATH + 1 }>,
     /// It got through only by flooding, once the route it was sent along
     /// had failed.
     pub flooded: bool,
+    /// Only the Route Retry was answered, so the way out shown is the
+    /// retry's.
+    pub retried: bool,
+    /// Both ways the ping crossed, laid out in rows.
+    pub ways: PingWays,
+}
+
+/// The most rows a ping's two ways lay out in: this device, the peer, and
+/// each repeater either way named.
+pub const MAX_PING_ROWS: usize = 2 + 2 * MAX_PATH;
+
+/// The most hops a ping's two ways show: one more on each than the
+/// repeaters it names.
+pub const MAX_PING_HOPS: usize = 2 * (MAX_PATH + 1);
+
+/// Which way a hop of a ping went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// From this device toward the peer.
+    Out,
+    /// The answer, from the peer back to this device.
+    Back,
+}
+
+/// What a row of a ping's path stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// This device, the first row.
+    You,
+    /// A repeater one way or both named, by its hint.
+    Repeater([u8; 2]),
+    /// The pinged peer, the last row.
+    Peer,
+}
+
+/// One row of a ping's path: a stop, and which ways crossed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PingRow {
+    pub stop: Stop,
+    /// Whether the way out crossed it.
+    pub out: bool,
+    /// Whether the way back crossed it.
+    pub back: bool,
+}
+
+/// One hop of a ping, either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PingHop {
+    pub way: Way,
+    /// Its place in its way, counted from that way's sender: the first hop
+    /// is 1. `None` when the way's length is not known.
+    pub number: Option<u8>,
+    /// The row of the stop that heard it.
+    pub heard_by: u8,
+    /// How that stop heard it.
+    pub leg: Leg,
+}
+
+impl PingHop {
+    /// The gap the hop is drawn in: the one just before the stop that heard
+    /// it, so a hop never sits beside a row it skipped. Gap `n` lies between
+    /// rows `n - 1` and `n`.
+    pub fn gap(&self) -> u8 {
+        match self.way {
+            Way::Out => self.heard_by,
+            Way::Back => self.heard_by.saturating_add(1),
+        }
+    }
+}
+
+/// The stretch of one way its trace lost, at that way's sender's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostStretch {
+    /// The row it starts at, top to bottom.
+    pub from_row: u8,
+    /// The row it ends at.
+    pub to_row: u8,
+    /// How many repeaters it crossed that no trace names, when known.
+    pub unnamed: Option<u8>,
+}
+
+/// Both ways a ping crossed: the way out the peer reported, and the way
+/// back its answer took, as rows top to bottom (this device, the
+/// repeaters, then the peer) and the hops between them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PingWays {
+    pub rows: Vec<PingRow, MAX_PING_ROWS>,
+    /// The way out's hops in the order they were sent, then the way
+    /// back's. A hop whose sender lies in a lost stretch is left out.
+    pub hops: Vec<PingHop, MAX_PING_HOPS>,
+    pub out_lost: Option<LostStretch>,
+    pub back_lost: Option<LostStretch>,
+    /// Whether the peer reported the way out. Without a report the way out
+    /// names no repeaters and has no hops.
+    pub out_reported: bool,
+    /// Hops the way out took, when known.
+    pub out_hops: Option<u8>,
+    /// Hops the way back took, when known: one when direct.
+    pub back_hops: Option<u8>,
+}
+
+impl PingWays {
+    /// The hints of the repeaters before the one at `row`, nearest this
+    /// device first: the way to steer a question to it. The way back's,
+    /// where it crossed that repeater; otherwise the way out's, unless that
+    /// way lost the stretch before it. `None` for a row no way names
+    /// whole, and for this device and the peer.
+    pub fn before(&self, row: usize) -> Option<Vec<[u8; 2], MAX_PATH>> {
+        let this = self.rows.get(row)?;
+        if !matches!(this.stop, Stop::Repeater(_)) {
+            return None;
+        }
+        let way = |of: fn(&PingRow) -> bool| -> Vec<[u8; 2], MAX_PATH> {
+            self.rows[..row]
+                .iter()
+                .filter(|r| of(r))
+                .filter_map(|r| match r.stop {
+                    Stop::Repeater(hint) => Some(hint),
+                    _ => None,
+                })
+                .collect()
+        };
+        if this.back {
+            Some(way(|r| r.back))
+        } else if this.out && self.out_lost.is_none() {
+            Some(way(|r| r.out))
+        } else {
+            None
+        }
+    }
 }
 
 /// Where the latest ping to a saved peer stands.
@@ -2015,6 +2384,7 @@ pub enum Setting {
     Volume,
     Setup,
     TestMessageAlerts,
+    RefuseStrangers,
     Wifi,
     /// A network could not be saved: the device keeps no more.
     WifiFull,
@@ -2024,6 +2394,61 @@ pub enum Setting {
     SpreadingFactor,
     CodingRate,
     TransmitLimit,
+    /// How far the device's own interface is limited.
+    Limits,
+    /// The PIN that lifts the limits.
+    LimitsPin,
+    /// Who may manage the device from across the mesh.
+    Administrators,
+}
+
+/// How far the device's own interface is limited. Each level covers
+/// what the ones below it do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LimitsLevel {
+    Off,
+    /// The device's settings need the PIN.
+    Settings,
+    /// Its peers do too, and only saved peers are reached.
+    Supervised,
+}
+
+/// How the device's limits stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub level: LimitsLevel,
+    /// Whether a PIN is set. Without one, only an administrator lifts
+    /// the limits.
+    pub pin_set: bool,
+    /// Whether the PIN was entered since the device last locked.
+    pub unlocked: bool,
+}
+
+impl Limits {
+    /// Whether what `level` covers needs the PIN now.
+    #[must_use]
+    pub fn covers(&self, level: LimitsLevel) -> bool {
+        level != LimitsLevel::Off && self.level >= level && !self.unlocked
+    }
+}
+
+/// What entering the PIN came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unlock {
+    /// The limits are lifted until the device locks.
+    Ok,
+    /// Not the PIN.
+    Wrong,
+    /// Too many wrong PINs: none is checked for this many more seconds.
+    Wait(u32),
+}
+
+/// Someone who may manage the device from across the mesh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Administrator {
+    pub address: String<44>,
+    /// The saved peer they are, if they are one.
+    pub peer: Option<PeerId>,
 }
 
 /// What changed in the node without the interface asking. An event names
@@ -2060,7 +2485,12 @@ pub enum NodeEvent {
     IdentitiesLearned,
     /// A saved peer changed, or is newly saved.
     PeerChanged(PeerId),
+    /// A peer is kept no longer: forgotten, or a heard peer the device
+    /// made room for.
     PeerRemoved(PeerId),
+    /// A node heard and not saved was heard again, learned, kept, or let
+    /// go: what is shown of the nodes heard is to be read again.
+    HeardChanged,
     /// The peer answered a ping, or it went unanswered.
     PingSettled(PeerId),
     /// The route to a saved peer changed.
@@ -2107,6 +2537,7 @@ impl NodeEvent {
             Self::RouteChanged(peer) => (14, peer),
             Self::ListingChanged => (15, 0),
             Self::PlacesChanged => (16, 0),
+            Self::HeardChanged => (17, 0),
         }
     }
 }
@@ -2151,7 +2582,7 @@ impl<const N: usize> EventQueue<N> {
 }
 
 /// The node behind the interface: where every chat's messages are kept,
-/// what it knows of peers and channels, and the device's settings. The
+/// what it knows of peers and groups, and the device's settings. The
 /// interface holds only the chats and peers it lists and the open chat's
 /// newest messages, and reads them from here.
 ///
@@ -2175,21 +2606,39 @@ pub trait Node {
     /// The chat `chat`, as the list shows it. `None` once it is gone.
     fn chat(&self, chat: ChatId) -> Option<ChatSummary>;
 
-    /// How many chats there are.
+    /// How many chats there are, requests aside.
     fn chat_count(&self) -> usize;
 
-    /// The chat `index` places down the list, newest first.
+    /// The chat `index` places down the list, newest first, requests
+    /// aside.
     fn chat_at(&self, index: usize) -> Option<ChatId>;
 
-    /// How many chats have unread messages.
+    /// How many requests there are: direct chats strangers started that
+    /// the user has not taken up.
+    fn request_count(&self) -> usize;
+
+    /// The request `index` places down the list of them, newest first.
+    fn request_at(&self, index: usize) -> Option<ChatId>;
+
+    /// Takes up the request `chat`: it is listed with the other chats from
+    /// now on. The change comes as [`NodeEvent::ChatChanged`].
+    fn accept_chat(&self, chat: ChatId);
+
+    /// Deletes the request `chat` and its messages; its sender's next
+    /// message starts a new one. The chat goes as
+    /// [`NodeEvent::ChatRemoved`].
+    fn decline_chat(&self, chat: ChatId);
+
+    /// How many chats have unread messages, requests aside.
     fn unread_chats(&self) -> usize;
 
-    /// Fills `chats`, which is empty, with the channels' chats, as many as
+    /// Fills `chats`, which is empty, with the groups' chats, as many as
     /// it holds.
-    fn channel_chats(&self, chats: &mut ChannelChats);
+    fn group_chats(&self, chats: &mut GroupChats);
 
-    /// Orders the saved peers, most recently heard first, for
-    /// [`Node::peer_at`].
+    /// Orders the saved peers, for [`Node::peer_at`], and the nodes heard
+    /// but not saved in the past day, for [`Node::heard_at`]: each most
+    /// recently heard first.
     fn sort_peers(&self);
 
     /// How many saved peers there are.
@@ -2198,8 +2647,22 @@ pub trait Node {
     /// The saved peer `index` places down the list.
     fn peer_at(&self, index: usize) -> Option<PeerId>;
 
-    /// The saved peer `peer`, as the list shows them. `None` once they are
-    /// no longer saved.
+    /// How many nodes heard but not saved the Peers list shows.
+    fn heard_count(&self) -> usize;
+
+    /// The heard node `index` places down the Heard section.
+    fn heard_at(&self, index: usize) -> Option<PeerId>;
+
+    /// Asks the nodes in direct range that `filter` admits for their
+    /// identities, unless an ask is still waiting out its turn. Whether
+    /// it asked.
+    fn discover(&self, filter: DiscoverFilter) -> bool;
+
+    /// Seconds until Discover nearby may ask again; `None` once it may.
+    fn discovery_wait(&self) -> Option<u16>;
+
+    /// The kept peer `peer`, saved or heard, as a list shows them. `None`
+    /// once nothing is kept of them.
     fn peer(&self, peer: PeerId) -> Option<PeerSummary>;
 
     /// Gathers the nodes with a position that `filters` admits, for
@@ -2295,10 +2758,10 @@ pub trait Node {
     /// How `message` in `chat` reached this device, when that is known.
     fn details(&self, chat: ChatId, message: MessageId) -> Option<Details>;
 
-    /// The member who sent `message` in the channel `chat`.
+    /// The member who sent `message` in the group `chat`.
     fn member(&self, chat: ChatId, message: MessageId) -> Option<Member>;
 
-    /// Asks the channel `chat` for the identity of the member who sent
+    /// Asks the group `chat` for the identity of the member who sent
     /// `message`.
     fn request_identity(&self, chat: ChatId, message: MessageId);
 
@@ -2307,6 +2770,13 @@ pub trait Node {
     /// repeater hints in the order they forward, or of this device when there
     /// are none, the ones whose hint it is.
     fn identify_repeater(&self, hint: [u8; 2], before: &[[u8; 2]]);
+
+    /// Asks the repeater that forwards under `hint`, a repeater hint, who it
+    /// is: of the nodes in earshot of the repeater at `repeater`, which lists
+    /// it, by way of the route this device holds to that repeater. Nothing
+    /// is asked when that route is a flood beyond direct range, or there is
+    /// none: the ask is never flooded.
+    fn identify_neighbor(&self, repeater: &str, hint: [u8; 2]);
 
     /// The direct chat with the peer at `address`, made if there is none yet,
     /// named `name` and drawn as `avatar`. `None` when there is no room for it.
@@ -2327,18 +2797,40 @@ pub trait Node {
     /// The saved peer at `address`, when they are saved.
     fn saved_peer(&self, address: &str) -> Option<PeerId>;
 
-    /// The link that shares the saved peer `peer`: their address, with
+    /// The peer at `address`, kept from now on as heard when nothing was
+    /// kept of them, so that their page can show. `None` for this device's
+    /// own address, or when nothing can be kept.
+    fn keep_peer(&self, address: &str) -> Option<PeerId>;
+
+    /// The link that shares the kept peer `peer`: their address, with
     /// their own signed identity when one is kept.
     fn contact_uri(&self, peer: PeerId) -> Option<ContactUri>;
 
-    /// What is known of the saved peer `peer`.
+    /// What is known of the kept peer `peer`, saved or heard.
     fn peer_detail(&self, peer: PeerId) -> Option<PeerDetail>;
 
-    /// Turns forward secrecy with `peer` on or off.
+    /// Turns Automatic PFS with `peer` on or off.
     fn set_forward_secrecy(&self, peer: PeerId, on: bool);
 
+    /// Reads the session with forward secrecy with `peer` from the device
+    /// node. What it says comes as [`NodeEvent::PeerChanged`].
+    fn load_secrecy(&self, peer: PeerId);
+
+    /// The session with forward secrecy with `peer` as last read; `None`
+    /// before it has been.
+    fn secrecy_view(&self, peer: PeerId) -> Option<SecrecyView>;
+
+    /// Asks `peer` for a session with forward secrecy now, whatever
+    /// Automatic PFS says. How it goes comes as [`NodeEvent::PeerChanged`].
+    fn start_secrecy(&self, peer: PeerId);
+
+    /// Ends the session with forward secrecy with `peer`, or the request
+    /// for one, leaving Automatic PFS as it is.
+    fn end_secrecy(&self, peer: PeerId);
+
     /// Calls `peer` `alias` here, or by their own name again when `None`.
-    /// The change comes as [`NodeEvent::PeerChanged`].
+    /// Naming a peer not saved saves them. The change comes as
+    /// [`NodeEvent::PeerChanged`].
     fn set_peer_alias(&self, peer: PeerId, alias: Option<&str>);
 
     /// Pings `peer`. How it went comes as [`NodeEvent::PingSettled`].
@@ -2453,7 +2945,8 @@ pub trait Node {
     /// Forgets the saved peer `peer`.
     fn forget_peer(&self, peer: PeerId);
 
-    /// The saved peer at the other end of the direct chat `chat`.
+    /// The kept peer, saved or heard, at the other end of the direct chat
+    /// `chat`.
     fn chat_peer(&self, chat: ChatId) -> Option<PeerId>;
 
     /// The peer at the other end of the direct chat `chat`, saved or not.
@@ -2464,14 +2957,14 @@ pub trait Node {
     /// [`NodeEvent::ChatRemoved`].
     fn delete_chat(&self, chat: ChatId);
 
-    /// Removes the messages in `chat`, direct or channel, keeping the chat
+    /// Removes the messages in `chat`, direct or group, keeping the chat
     /// and its draft. The change comes as [`NodeEvent::ChatChanged`].
     fn clear_chat(&self, chat: ChatId);
 
     /// How many messages `chat` holds.
     fn message_count(&self, chat: ChatId) -> usize;
 
-    /// Calls `chat` `name` here, or by its peer's or channel's own name
+    /// Calls `chat` `name` here, or by its peer's or group's own name
     /// when `None`. The change comes as [`NodeEvent::ChatChanged`].
     fn rename_chat(&self, chat: ChatId, name: Option<&str>);
 
@@ -2482,11 +2975,16 @@ pub trait Node {
     /// them as the Peers list shows them. `None` when there is no room.
     fn save_peer(&self, member: &Member) -> Option<PeerSummary>;
 
+    /// Keeps the heard peer `peer` among my peers, under the same name.
+    /// The change comes as [`NodeEvent::PeerChanged`].
+    fn save_kept_peer(&self, peer: PeerId);
+
     // ─── Contact exchange ────────────────────────────────────────────
 
     /// Opens Add peer under a session key never used before, keeping the
-    /// devices already listed. Each attempt opens its own: after an
-    /// exchange ends, for any reason, Add peer is opened again.
+    /// devices already listed. Each exchange spends its own: after one
+    /// ends ([`Exchange::Ended`]), Add peer is opened again. An ask that
+    /// ends before an exchange begins keeps the key.
     fn open_meet(&self);
 
     /// Closes Add peer, backing out of any exchange in progress.
@@ -2496,20 +2994,26 @@ pub trait Node {
     /// [`NodeEvent::MeetChanged`].
     fn meet(&self, state: &mut MeetState);
 
-    /// Asks `device` to exchange contacts. Returns whether it was asked.
+    /// Accepts `device`'s ask if it asks us, which begins the exchange;
+    /// otherwise asks it, withdrawing any earlier ask of ours. Returns
+    /// whether it is now asked or accepted.
     fn ask_to_exchange(&self, device: NearbyId) -> bool;
 
-    /// Answers the device that asked.
-    fn answer_exchange(&self, accept: bool);
+    /// Declines `device`'s pending ask. Returns whether it had one.
+    fn decline_ask(&self, device: NearbyId) -> bool;
+
+    /// Withdraws our own ask. Returns whether one was out.
+    fn withdraw_ask(&self) -> bool;
 
     /// Our holder compared the codes. Same sends our contact; Different
     /// ends the exchange and drops whatever arrived.
     fn confirm_code(&self, same: bool);
 
-    /// Backs out of the exchange in progress, staying on Nearby.
+    /// Backs out of the exchange in progress (accepted or comparing); Add
+    /// peer opens again to go on.
     fn cancel_exchange(&self);
 
-    /// Joins the channel `invite` invites to, called `name` here, and returns
+    /// Joins the group `invite` invites to, called `name` here, and returns
     /// its chat: the one already joined, if it is. `None` when there is no
     /// room for it.
     fn join(&self, invite: &Invite, name: &str) -> Option<ChatSummary>;
@@ -2553,17 +3057,17 @@ pub trait Node {
     /// whether it is on its way.
     fn retry_without_secrecy(&self, chat: ChatId, message: MessageId) -> bool;
 
-    /// What `text`, typed as a channel's name or invitation, names so far.
-    fn inspect_channel(&self, text: &str) -> ChannelEntry;
+    /// What `text`, typed as a group's name or invitation, names so far.
+    fn inspect_group(&self, text: &str) -> GroupEntry;
 
-    /// Joins the channel `text` names or invites to, and returns its chat:
-    /// the one already joined, if it is. `None` when `text` names no channel
+    /// Joins the group `text` names or invites to, and returns its chat:
+    /// the one already joined, if it is. `None` when `text` names no group
     /// or there is no room for it.
-    fn add_channel(&self, text: &str) -> Option<ChatSummary>;
+    fn add_group(&self, text: &str) -> Option<ChatSummary>;
 
-    /// Leaves the channel `chat` is in: the device lets go of its key, and
+    /// Leaves the group `chat` is in: the device lets go of its key, and
     /// the chat goes with its messages, as [`NodeEvent::ChatRemoved`].
-    fn leave_channel(&self, chat: ChatId);
+    fn leave_group(&self, chat: ChatId);
 
     /// Nodes heard but not saved whose names have a word starting with
     /// `query`, most recently heard first.
@@ -2586,6 +3090,12 @@ pub trait Node {
     fn share_location(&self) -> Option<bool>;
 
     fn set_share_location(&self, on: bool);
+
+    /// Whether this node declines what strangers ask acknowledgment for:
+    /// senders it has not accepted. `None` where the device does not say.
+    fn refuse_strangers(&self) -> Option<bool>;
+
+    fn set_refuse_strangers(&self, on: bool);
 
     /// Asks the device afresh for this node's contact, which
     /// [`Node::share_uri`] carries for [`Shareable::Identity`] once it
@@ -2758,6 +3268,62 @@ pub trait Node {
 
     /// Restarts the device, keeping everything it has saved.
     fn restart(&self);
+
+    /// How the device's own interface is limited. `None` where it cannot
+    /// be. When the limits change, from here or from elsewhere,
+    /// [`NodeEvent::SettingsChanged`] says so.
+    fn limits(&self) -> Option<Limits> {
+        None
+    }
+
+    /// Limits the device's own interface to `level`. Needs the PIN entered
+    /// while limited, and a PIN set to limit at all.
+    fn set_limits(&self, _level: LimitsLevel) {}
+
+    /// Sets the PIN, 4 to 8 digits, or with `""` removes it.
+    fn set_limits_pin(&self, _pin: &str) {}
+
+    /// Enters `pin`. The outcome when it is known at once; otherwise
+    /// [`NodeEvent::SettingsChanged`] follows, and
+    /// [`Node::unlock_outcome`] has it.
+    fn unlock(&self, _pin: &str) -> Option<Unlock> {
+        Some(Unlock::Ok)
+    }
+
+    /// What the PIN last entered came to, taken: once for each entry.
+    fn unlock_outcome(&self) -> Option<Unlock> {
+        None
+    }
+
+    /// Seconds until a PIN is checked again, after too many wrong ones.
+    fn unlock_wait(&self) -> u32 {
+        0
+    }
+
+    /// The device locked: the limits are back. Every way it locks calls
+    /// this.
+    fn relock(&self) {}
+
+    /// Whether `peer` may be messaged, saved, or asked for its identity:
+    /// any peer, unless the limits keep to saved ones.
+    fn can_reach(&self, _peer: PeerId) -> bool {
+        true
+    }
+
+    /// How many may manage the device from across the mesh.
+    fn admin_count(&self) -> usize {
+        0
+    }
+
+    fn admin_at(&self, _index: usize) -> Option<Administrator> {
+        None
+    }
+
+    /// Lets the saved `peer` manage the device from across the mesh.
+    fn add_admin(&self, _peer: PeerId) {}
+
+    /// Lets whoever is at `address` manage the device no longer.
+    fn remove_admin(&self, _address: &str) {}
 }
 
 /// At or below this charge, in percent, the battery is low.
@@ -2793,8 +3359,11 @@ pub enum Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrived {
     pub chat: ChatId,
-    /// The newest message, with its sender ahead of it in a channel.
+    /// The newest message, with its sender ahead of it in a group; for a
+    /// request, not shown: the lock screen says only that requests came.
     pub text: SharedText,
+    /// A request, which the lock screen lists once for all of them.
+    pub request: bool,
     /// When it arrived, on the board's clock, in milliseconds: its age is
     /// known even while the time of day is not.
     pub at: u64,
@@ -2819,6 +3388,19 @@ pub struct State {
     pub links: Links,
     /// The keyboard's firmware, once its controller has said.
     pub keyboard_firmware: Option<KeyboardFirmware>,
+    /// Setting the battery's gauge up, as the board says.
+    pub gauge_setup: GaugeSetup,
+    /// Gauge setup asked for and not yet taken by the board: whether to
+    /// start what the gauge has learned over.
+    pub(crate) gauge_setup_asked: Option<bool>,
+    /// The battery's charge limit and gauge profile, as the board says.
+    pub battery_control: BatteryControl,
+    /// Asked for and not yet taken by the board: a charge mode, applying
+    /// the gauge's profile, and resetting its capacity.
+    pub(crate) charge_mode_asked: Option<ChargeMode>,
+    /// Applying the profile: whether over custom settings the user agreed to.
+    pub(crate) profile_apply_asked: Option<bool>,
+    pub(crate) capacity_reset_asked: bool,
     pub section: Section,
     /// The chats held in full, drafts being written included: the newest,
     /// and any opened since, most recently touched first.
@@ -2832,6 +3414,9 @@ pub struct State {
     pub wifi: WifiReading,
     /// The open chat's messages, while one is open.
     pub conversation: Option<Conversation>,
+    /// The dots standing for parts still to come, as the conversation was
+    /// last built.
+    pub(crate) arriving: RefCell<Vec<umsh_embedded_gui::FocusKey, MAX_ARRIVING>>,
     /// The screens, the one shown last. The Chats screen is always first.
     pub screens: Vec<Screen, MAX_SCREENS>,
     pub node: &'static dyn Node,
@@ -2881,8 +3466,14 @@ pub struct State {
     pub repeating: Option<Repeating>,
     /// A finger is on the screen, since this touch began.
     pub touch: Option<TouchHold>,
+    /// Where a touch was let go of while the finger stayed down: the
+    /// interface is to cancel it before anything else, as it would
+    /// otherwise go on to a hold or a tap.
+    pub forgotten_touch: Option<Point>,
     /// What Add peer shows, while it is open.
     pub meet: MeetState,
+    /// What Add peer keeps between builds, beside what the node reports.
+    pub meet_view: crate::radar::MeetView,
     /// What the nodes placed were last gathered for.
     pub(crate) places_sort: crate::nav::places::PlacesSort,
     /// The board this runs on.
@@ -2892,6 +3483,13 @@ pub struct State {
     /// The sound to play for what happened since the board last took one:
     /// see [`State::take_cue`].
     cue: Option<Cue>,
+    /// The address of the peer just met in person, who may be saved while
+    /// only saved peers are reached, until the device locks.
+    pub(crate) admitted: Option<String<44>>,
+    /// The level the limits go to once the new PIN is set.
+    pub(crate) pending_level: Option<LimitsLevel>,
+    /// What the PIN was just entered for is being done.
+    pub(crate) limits_pass: bool,
 }
 
 /// What a held key's repeats type into the field being edited.
@@ -3005,12 +3603,19 @@ impl State {
             battery: BatteryReading::default(),
             links: Links::default(),
             keyboard_firmware: None,
+            gauge_setup: GaugeSetup::None,
+            gauge_setup_asked: None,
+            battery_control: BatteryControl::default(),
+            charge_mode_asked: None,
+            profile_apply_asked: None,
+            capacity_reset_asked: false,
             section: Section::default(),
             chats: Vec::new(),
             wall_time: None,
             clock: ClockSettings::default(),
             wifi: WifiReading::default(),
             conversation: None,
+            arriving: RefCell::new(Vec::new()),
             screens,
             node,
             tiles: &NoTiles,
@@ -3031,11 +3636,16 @@ impl State {
             press: None,
             repeating: None,
             touch: None,
+            forgotten_touch: None,
             meet: MeetState::default(),
+            meet_view: crate::radar::MeetView::new(),
             places_sort: crate::nav::places::PlacesSort::default(),
             board,
             firmware: "",
             cue: None,
+            admitted: None,
+            pending_level: None,
+            limits_pass: false,
         }
     }
 
@@ -3069,7 +3679,15 @@ impl State {
     /// How many chats have unread messages, for the rail's badge.
     #[must_use]
     pub fn unread_chats(&self) -> usize {
-        self.node.unread_chats()
+        if !self.saved_only() {
+            return self.node.unread_chats();
+        }
+        // Chats not shown are not counted.
+        (0..self.node.chat_count())
+            .filter_map(|index| self.node.chat_at(index))
+            .filter(|&chat| self.chat_shown(chat))
+            .filter(|&chat| self.node.chat(chat).is_some_and(|c| c.unread && !c.request))
+            .count()
     }
 
     #[must_use]
@@ -3240,17 +3858,17 @@ impl State {
             Some(_) => self.leave_chats(),
             None => {}
         }
+        self.settle_read();
         self.refresh_settings();
         self.refresh_peer();
         self.refresh_ping(None);
-        self.refresh_members();
         self.refresh_places();
         self.node.meet(&mut self.meet);
     }
 
     /// Takes in `event`, from the node, at `now` on the board's clock.
-    /// Returns whether it calls for attention, as only a message arriving
-    /// can: see [`NodeEvent::Arrived`].
+    /// Returns whether it calls for attention: a message arriving (see
+    /// [`NodeEvent::Arrived`]), or a device asking to exchange on Add peer.
     // Kept out of line, so that what it reads from the node is in a frame of
     // its own, gone once it returns, rather than widening the frame of the
     // board's task on every poll.
@@ -3273,6 +3891,12 @@ impl State {
                 self.refresh_peer();
                 self.refresh_details(None);
             }
+            // The Heard section is sorted again, and a heard peer's page
+            // reads the node again.
+            NodeEvent::HeardChanged => {
+                self.node.sort_peers();
+                self.refresh_peer();
+            }
             NodeEvent::PeerRemoved(peer) => {
                 self.remove_peer(peer);
                 // An offer over the chat with them goes with them.
@@ -3293,29 +3917,61 @@ impl State {
                 });
                 self.refresh_settings();
             }
+            NodeEvent::SettingRefused(Setting::LimitsPin) => {
+                self.pin_refused();
+                self.refresh_settings();
+            }
             NodeEvent::SettingsChanged | NodeEvent::SettingRefused(_) => self.refresh_settings(),
             NodeEvent::Airtime { wait } => self.airtime_wait = wait,
-            NodeEvent::MeetChanged => self.refresh_meet(),
+            NodeEvent::MeetChanged => {
+                self.uptime = now;
+                // A device that starts to ask calls for attention.
+                let before = self.meet_view.askers.clone();
+                self.refresh_meet();
+                return self
+                    .meet_view
+                    .askers
+                    .iter()
+                    .any(|&(color, _)| !before.iter().any(|&(was, _)| was == color));
+            }
             NodeEvent::PlacesChanged => self.refresh_places(),
             NodeEvent::Resync => self.reload(),
         }
         false
     }
 
-    /// Whether `chat` is being read: open, on a lit panel.
+    /// Whether `chat` is being read: open with nothing over it, on a lit
+    /// panel that is not showing the lock screen.
     fn reading(&self, chat: ChatId) -> bool {
         !self.dark
+            && !self.lock.locked
             && matches!(
                 self.screen(),
                 Screen::Conversation { chat: shown, .. } if *shown == chat
             )
     }
 
+    /// Marks the chat being read, if one is, as read: what arrived while it
+    /// was covered, locked, or dark is in view now.
+    pub(crate) fn settle_read(&mut self) {
+        let Some(&Screen::Conversation { chat, .. }) = self.screens.last() else {
+            return;
+        };
+        if !self.reading(chat) {
+            return;
+        }
+        self.node.opened(chat);
+        if let Some(summary) = self.chats.iter_mut().find(|c| c.id == chat) {
+            summary.unread = false;
+        }
+    }
+
     /// Lists `fresh` in place of the chat it is, keeping the draft the
-    /// interface holds, or first when it is not listed. Returns where it is
-    /// listed.
+    /// interface holds, or first when it is not listed. A chat being read
+    /// is marked read. Returns where it is listed.
     fn place(&mut self, mut fresh: ChatSummary) -> usize {
         if self.reading(fresh.id) {
+            self.node.opened(fresh.id);
             fresh.unread = false;
         }
         match self.chats.iter_mut().position(|c| c.id == fresh.id) {
@@ -3380,11 +4036,11 @@ impl State {
         let Some(index) = self.chats.iter().position(|c| c.id == chat) else {
             return;
         };
-        // Where it stood among the channels, for the Channels screen.
-        let channel = self
+        // Where it stood among the groups, for the Groups screen.
+        let group_index = self
             .chats
             .iter()
-            .filter(|c| matches!(c.kind, ChatKind::Channel { .. }))
+            .filter(|c| matches!(c.kind, ChatKind::Group { .. }))
             .position(|c| c.id == chat);
         self.chats.remove(index);
         self.forget_shown(chat);
@@ -3392,19 +4048,19 @@ impl State {
         if let Some(at) = self.screens.iter().position(|s| s.about(chat)) {
             self.screens.truncate(at.max(1));
             if let (
-                Some(channel),
+                Some(group_index),
                 Some(Screen::Device {
-                    page: DevicePage::Channels,
+                    page: DevicePage::Groups,
                     focus,
                 }),
-            ) = (channel, self.screens.last_mut())
+            ) = (group_index, self.screens.last_mut())
             {
-                let mut channels = ChannelChats::new();
-                self.node.channel_chats(&mut channels);
-                let next = channels
-                    .get(channel)
-                    .or_else(|| channels.last())
-                    .map_or(keys::ADD_CHANNEL, |&c| keys::chat(c));
+                let mut groups = GroupChats::new();
+                self.node.group_chats(&mut groups);
+                let next = groups
+                    .get(group_index)
+                    .or_else(|| groups.last())
+                    .map_or(keys::ADD_GROUP, |&c| keys::chat(c));
                 focus.request(next);
             }
         }
@@ -3619,14 +4275,19 @@ impl State {
             self.refresh_chat(chat);
             return false;
         };
+        // A chat the limits keep from view arrives quietly.
+        if (fresh.request && self.saved_only()) || !self.chat_shown(chat) {
+            self.refresh_chat(chat);
+            return false;
+        }
+        if fresh.request {
+            return self.receive_request(fresh, &message, now);
+        }
         let cue = match fresh.kind {
-            ChatKind::Channel { .. } => Cue::Channel,
+            ChatKind::Group { .. } => Cue::Group,
             ChatKind::Peer { .. } => Cue::Direct,
         };
         let reading = self.reading(chat);
-        if reading {
-            self.node.opened(chat);
-        }
         let index = self.place(fresh);
         let mut summary = self.chats.remove(index);
         summary.unread = !reading;
@@ -3655,6 +4316,35 @@ impl State {
         true
     }
 
+    /// Takes in a message that opened the request `fresh`, which the node
+    /// lets call for attention only now and then. It never calls for it
+    /// here: no banner, and nothing locks. A dark or locked interface
+    /// lists requests once on the lock screen, and a soft cue sounds.
+    fn receive_request(&mut self, fresh: ChatSummary, message: &Message, now: u64) -> bool {
+        let chat = fresh.id;
+        _ = self.place(fresh);
+        if self.dark || self.lock.locked {
+            self.arrived.retain(|a| !a.request);
+            if self.arrived.is_full() {
+                self.arrived.pop();
+            }
+            self.uptime = now;
+            _ = self.arrived.insert(
+                0,
+                Arrived {
+                    chat,
+                    // Kept, never shown: who wrote, and what, waits for
+                    // the requests to be opened.
+                    text: message.text.clone(),
+                    request: true,
+                    at: now,
+                },
+            );
+        }
+        self.chime(Cue::InChat);
+        false
+    }
+
     /// Lists `message`, the newest of `chat`, on the lock screen, as having
     /// arrived at `now`. A chat already listed moves to the top.
     fn list_arrival(&mut self, chat: ChatId, message: &Message, now: u64) {
@@ -3676,6 +4366,7 @@ impl State {
             Arrived {
                 chat,
                 text,
+                request: false,
                 at: now,
             },
         );
@@ -3728,7 +4419,7 @@ impl State {
         matches!(
             self.screen(),
             Screen::Device {
-                page: DevicePage::Battery,
+                page: DevicePage::Battery { .. },
                 ..
             }
         )
@@ -3788,6 +4479,13 @@ impl State {
     /// When the screen next changes by itself, on the board's clock.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
+        self.deadline(true)
+    }
+
+    /// [`next_deadline`](Self::next_deadline), with Add peer's arc, and the
+    /// dots of a message still arriving, only if `repaints`: their steps
+    /// repaint without a rebuild.
+    pub(crate) fn deadline(&self, repaints: bool) -> Option<u64> {
         [
             self.banner.map(|b| b.until),
             self.glance.map(Glance::until),
@@ -3797,7 +4495,7 @@ impl State {
             self.picker.as_ref().and_then(Picker::coasting_until),
             self.picker_closing.as_ref().map(|&(_, until)| until),
             self.recents.save_at,
-            self.screen_deadline(),
+            self.screen_deadline(repaints),
         ]
         .into_iter()
         .flatten()
@@ -3808,6 +4506,7 @@ impl State {
     pub fn expire(&mut self, now: u64) {
         self.uptime = now;
         self.expire_lock(now);
+        self.expire_meet(now);
         if self.banner.is_some_and(|b| b.until <= now) {
             self.banner = None;
         }

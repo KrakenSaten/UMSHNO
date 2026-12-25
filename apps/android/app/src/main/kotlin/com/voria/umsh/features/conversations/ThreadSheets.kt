@@ -1,10 +1,12 @@
 package com.voria.umsh.features.conversations
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -16,10 +18,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -34,6 +35,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -42,58 +44,68 @@ import androidx.compose.ui.unit.sp
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
 import com.voria.umsh.designsystem.FailureDialog
-import com.voria.umsh.designsystem.UmshAlertDialog
 import com.voria.umsh.designsystem.Glyphs
+import com.voria.umsh.designsystem.RecentReactions
 import com.voria.umsh.designsystem.LocalFixedColors
+import com.voria.umsh.designsystem.UmshAlertDialog
+import com.voria.umsh.designsystem.UmshBottomSheet
 import com.voria.umsh.designsystem.failureReasonText
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.ReactionKind
 import com.voria.umsh.models.ResendMode
 import com.voria.umsh.services.mobilecore.FailureText
+import com.voria.umsh.designsystem.ReflowingRow
 
 /**
- * Long press (`bubbles.svg` 3): the six reactions, then what the message
- * offers. Copy and Details are always there; the rest only when the core
+ * Long press (`bubbles.svg` 3): the six reactions, ⊕ and the emoji lately
+ * picked, then what the message offers. Copy and Details are always there; the rest only when the core
  * would take them.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MessageMenuSheet(
     message: ChatMessage,
+    recentReactions: List<String>,
     onReact: (ReactionKind) -> Unit,
+    onRecentReaction: (String) -> Unit,
+    onMoreReactions: () -> Unit,
     onItem: (MenuItem) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(
+    UmshBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.testTag(Tags.MESSAGE_MENU),
     ) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
             if (MessageMenu.reactions(message)) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(Tags.MESSAGE_MENU_REACTIONS),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                ) {
-                    Glyphs.reactionPalette.forEach { (glyph, kind) ->
-                        val drawn = Glyphs.drawable(glyph)
-                        val label = stringResource(R.string.react_with, drawn)
-                        Box(
-                            Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .clickable(role = Role.Button) { onReact(kind) }
-                                .semantics { contentDescription = label }
-                                .testTag(Tags.menuReaction(glyph)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(drawn, fontSize = 26.sp, color = Color.Unspecified)
+                val mine = message.reactions.firstOrNull { it.isMine }?.kind
+                Column(Modifier.padding(horizontal = 8.dp, vertical = 8.dp).testTag(Tags.MESSAGE_MENU_REACTIONS)) {
+                    ReactionRow {
+                        Glyphs.reactionPalette.forEach { (glyph, kind) ->
+                            ReactionChoice(glyph, chosen = kind == mine) { onReact(kind) }
+                        }
+                    }
+                    ReactionRow {
+                        IconButton(onClick = onMoreReactions, modifier = Modifier.size(48.dp).testTag(Tags.MENU_MORE_REACTIONS)) {
+                            Icon(
+                                painterResource(R.drawable.ic_add_circle_outline),
+                                contentDescription = stringResource(R.string.more_reactions),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val offered = RecentReactions.offered(recentReactions, mine?.let(Glyphs::reaction))
+                        offered.forEach { emoji ->
+                            val kind = ReactionKind.Other(emoji)
+                            ReactionChoice(emoji, chosen = kind == mine) {
+                                if (kind == mine) onReact(kind) else onRecentReaction(emoji)
+                            }
                         }
                     }
                 }
             }
             MessageMenu.items(message).forEach { item ->
-                ListItem(
+                ReflowingRow(
                     headlineContent = {
                         Text(
                             stringResource(item.label),
@@ -112,6 +124,32 @@ internal fun MessageMenuSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ReactionRow(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, content = content)
+}
+
+@Composable
+private fun ReactionChoice(glyph: String, chosen: Boolean, onClick: () -> Unit) {
+    val drawn = Glyphs.drawable(glyph)
+    val label = stringResource(R.string.react_with, drawn)
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .then(if (chosen) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics {
+                contentDescription = label
+                selected = chosen
+            }
+            .testTag(Tags.menuReaction(glyph)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(drawn, fontSize = 26.sp, color = Color.Unspecified)
     }
 }
 
@@ -134,8 +172,8 @@ private val MenuItem.icon: Int
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EmergencySheet(sends: Boolean, onCertify: () -> Unit, onCancel: () -> Unit) {
-    val red = LocalFixedColors.current.emergencyChannel
-    ModalBottomSheet(
+    val red = LocalFixedColors.current.emergencyGroup
+    UmshBottomSheet(
         onDismissRequest = onCancel,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = red,
@@ -178,7 +216,7 @@ internal fun EmergencySheet(sends: Boolean, onCertify: () -> Unit, onCancel: () 
     }
 }
 
-/** The channel's name, which is never translated. */
+/** The group's name, which is never translated. */
 private const val EMERGENCY_NAME = "EMERGENCY"
 
 /** What the thread tells the person once: why a message did not go, or that it was only kept. */
@@ -251,8 +289,8 @@ internal fun ResendDialog(prompt: ResendPrompt, onSend: (forwardSecret: Boolean)
                     Text(stringResource(if (inPlace) R.string.retry_confirm else R.string.resend_confirm), textAlign = TextAlign.End)
                 }
                 if (prompt.offersWithoutForwardSecrecy) {
-                    TextButton(onClick = { onSend(false) }, modifier = Modifier.testTag(Tags.RESEND_WITHOUT_FORWARD_SECRECY)) {
-                        Text(stringResource(R.string.send_without_forward_secrecy), textAlign = TextAlign.End)
+                    TextButton(onClick = { onSend(false) }, modifier = Modifier.testTag(Tags.RESEND_WITHOUT_PFS)) {
+                        Text(stringResource(R.string.send_without_pfs), textAlign = TextAlign.End)
                     }
                 }
                 TextButton(onClick = onDismiss, modifier = Modifier.testTag(Tags.RESEND_CANCEL)) {

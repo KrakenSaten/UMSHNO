@@ -1,7 +1,10 @@
 package com.voria.umsh.app
 
+import androidx.annotation.StringRes
 import androidx.navigation3.runtime.NavKey
+import com.voria.umsh.R
 import com.voria.umsh.core.UlcpManageCategory
+import com.voria.umsh.features.peers.PeerFilter
 import com.voria.umsh.features.regions.RegionRequest
 import com.voria.umsh.features.regions.RegionsOutcome
 import com.voria.umsh.features.remotemanagement.ManageTarget
@@ -23,17 +26,25 @@ sealed interface UmshKey : NavKey {
     @Serializable
     data object ConversationsRoot : UmshKey
 
-    /** A conversation, by its address (a peer's, or a channel conversation's). */
+    /** A conversation, by its address (a peer's, or a group conversation's). */
     @Serializable
     data class Thread(val address: String) : UmshKey
 
     /**
-     * A channel conversation's Conversation info (`conversation-info.svg`),
+     * A group conversation's Conversation info (`conversation-info.svg`),
      * above its thread, from the thread's title. Closed with the thread
      * once the conversation is gone ([ShellState.closeThreadsNotIn]).
      */
     @Serializable
     data class ConversationInfo(val address: String) : UmshKey
+
+    /** Message requests, from the row above the conversation list or their notification. */
+    @Serializable
+    data object MessageRequests : UmshKey
+
+    /** One message request, read-only, above [MessageRequests]; by where its messages are kept. */
+    @Serializable
+    data class RequestThread(val address: String) : UmshKey
 
     /** One message's details (`bubbles.svg` 6–7), from its thread. */
     @Serializable
@@ -83,6 +94,15 @@ sealed interface UmshKey : NavKey {
     }
 
     /**
+     * A peer's PFS session, pushed on the stack of the page that opened it
+     * (D12).
+     */
+    @Serializable
+    data class PfsSession(val address: String, val destination: Destination?) : UmshKey, PeerPageKey {
+        override val peerAddress: String get() = address
+    }
+
+    /**
      * What a repeater reports hearing (`repeaters-discover.svg` 1–2), pushed
      * on the stack of the page that opened it (D12).
      */
@@ -114,25 +134,40 @@ sealed interface UmshKey : NavKey {
     /**
      * Add peer (`add-peer.svg`): from the Peers list's button, as the list's
      * detail page, or from Conversations' New message, above that list
-     * (D11). [destination] is the stack it is on. Its Nearby keeps the
-     * contact exchange open.
+     * (D11). [destination] is the stack it is on. Its radar keeps the
+     * contact exchange open while nothing of its own covers it
+     * ([ShellViewModel.meetPageCovered]).
      */
     @Serializable
     data class AddPeer(val destination: Destination) : UmshKey, MeetsNearby
 
     /**
-     * A contact exchange under way (`nearby-exchange.svg` 2–5), pushed over
-     * the Add peer on [destination]'s stack; the exchange stays open under
-     * it. The exchange does not survive process death, so a restored one
-     * closes itself ([ShellState.followMeet]).
+     * The code page of a contact exchange (`nearby-exchange.svg` 3–4),
+     * pushed over the Add peer on [destination]'s stack while both holders
+     * compare codes; the exchange stays open under it. The exchange does
+     * not survive process death, so a restored one closes itself
+     * ([ShellState.followMeet]).
      */
     @Serializable
     data class Exchange(val destination: Destination) : UmshKey, MeetsNearby
 
     /**
+     * Enter address (`add-peer.svg` 1–4), pushed over the Add peer on
+     * [destination]'s stack: the identity field, its scan button, and the
+     * import preview. [prefill] is a link scanned from Add peer's Scan code,
+     * previewed at once, so its sheet never sits over a live radar; one
+     * holding a private key is sealed (`GroupKeyText`): this key is saved state.
+     * Deliberately not [MeetsNearby]: shown, it closes the exchange, as
+     * iOS's covered radar does.
+     */
+    @Serializable
+    data class EnterAddress(val destination: Destination, val prefill: String? = null) : UmshKey
+
+    /**
      * The QR scanner (`qr-scanner.svg`): full screen above the shell, from
-     * Scan on [destination]'s root, or the scan button in that stack's Add
-     * peer field or Join channel's field ([target]). A recognized code goes back to where the scan
+     * Scan on [destination]'s root, Add peer's Scan code, or the scan
+     * button in that stack's Enter address field or Join group's field
+     * ([target]). A recognized code goes back to where the scan
      * began ([ShellState.deliverScan]).
      */
     @Serializable
@@ -223,6 +258,22 @@ sealed interface UmshKey : NavKey {
     data class PlacePicker(val origin: String, val latitude: Double?, val longitude: Double?, val precision: Int?) : UmshKey
 
     /**
+     * Choose nodes for a list (`node-picker.svg` 2–6): a full-screen dialog
+     * above the shell. [use] says which list, [chosen] the addresses it
+     * already holds, [excluded] those it never takes, and [limit] the most
+     * it can hold. The nodes chosen go back to [origin], the page that
+     * opened it ([ShellState.deliverNodes]); nothing is sent from here.
+     */
+    @Serializable
+    data class NodePicker(
+        val origin: String,
+        val use: NodePickerUse,
+        val chosen: List<String>,
+        val excluded: List<String> = emptyList(),
+        val limit: Int? = null,
+    ) : UmshKey
+
+    /**
      * Set up a device (`device-setup.svg`): a full-screen flow above the
      * shell, from Settings, with its own inner stack. Nothing of the flow
      * is restored: after process death it opens at the goal chooser.
@@ -254,35 +305,35 @@ sealed interface UmshKey : NavKey {
     @Serializable
     data object Licenses : UmshKey
 
-    /** Settings › Channels (`channels.svg` 1–3): the channels this phone joined. */
+    /** Settings › Groups (`groups.svg` 1–3): the groups this phone joined. */
     @Serializable
-    data object Channels : UmshKey
+    data object Groups : UmshKey
 
     /**
-     * A channel's page (`channels.svg` 10–13), by its ID: above Channels in
+     * A group's page (`groups.svg` 10–13), by its record ID: above Groups in
      * Settings, or above Conversation info on Conversations ([destination],
      * the stack it is on, which picks its pane). Closed once this phone no
-     * longer has it joined ([ShellState.closeChannelPagesNotIn]).
+     * longer has it joined ([ShellState.closeGroupPagesNotIn]).
      */
     @Serializable
-    data class ChannelPage(val id: String, val destination: Destination = Destination.Settings) : UmshKey
+    data class GroupPage(val id: String, val destination: Destination = Destination.Settings) : UmshKey
 
     /**
-     * Join channel (`channels.svg` 5–9): a full-screen dialog above the
-     * shell, from Channels, a channel link ([input] filled in and looked
-     * up), or New channel chat ([forChat]: the join opens the channel's
+     * Join group (`groups.svg` 5–9): a full-screen dialog above the
+     * shell, from Groups, a group link ([input] filled in and looked
+     * up), or New group chat ([forChat]: the join opens the group's
      * conversation, as joining from Settings does not). An [input] holding
-     * a private key is sealed (`ChannelKeyText`): this key is saved state.
+     * a private key is sealed (`GroupKeyText`): this key is saved state.
      * [opening] tells one link's opening from the next, so the same link
-     * opened again starts Join channel over rather than keeping the page
+     * opened again starts Join group over rather than keeping the page
      * it replaces; 0 for every other opening.
      */
     @Serializable
-    data class ChannelJoin(val input: String? = null, val forChat: Boolean = false, val opening: Long = 0) : UmshKey
+    data class GroupJoin(val input: String? = null, val forChat: Boolean = false, val opening: Long = 0) : UmshKey
 
-    /** New private channel (`channels.svg` 4): a full-screen dialog above the shell, from Channels. */
+    /** New private group (`groups.svg` 4): a full-screen dialog above the shell, from Groups. */
     @Serializable
-    data object ChannelCreate : UmshKey
+    data object GroupCreate : UmshKey
 
     /** The app-level stack's root: the shell itself, with its destinations. */
     @Serializable
@@ -310,11 +361,30 @@ enum class ScanTarget {
     /** Scan in a root's top app bar: the preview opens as a sheet over the root (`qr-scanner.svg` 3). */
     Root,
 
-    /** The Add peer field's scan button: the field is filled and previewed. */
+    /** Enter address's field scan button: the field is filled and previewed. Its name is saved, so it stays. */
     AddPeerField,
 
-    /** Join channel's field: the field is filled and looked up (`channels.svg` 5). */
-    JoinChannelField,
+    /** Add peer's Scan code tile: the code is routed ([com.voria.umsh.features.peers.AddPeerScanRoute]). */
+    AddPeer,
+
+    /** Join group's field: the field is filled and looked up (`groups.svg` 5). */
+    JoinGroupField,
+
+    /** A node picker's search: the field is filled, and lists the node the code names. */
+    NodePickerField,
+}
+
+/**
+ * Which list a node picker chooses for: its title, and the filter it opens
+ * on. By name in saved state, so a name stays.
+ */
+@Serializable
+enum class NodePickerUse(@StringRes val title: Int, val startingFilter: PeerFilter?) {
+    /** The nodes a managed device reaches on its own. */
+    DevicePeers(R.string.manage_peer_nodes_add_peers, null),
+
+    /** The nodes that may change a managed device's settings. */
+    DeviceAdministrators(R.string.manage_peer_nodes_add_administrators, PeerFilter.People),
 }
 
 /**
@@ -347,6 +417,9 @@ sealed interface PendingResult {
      * only while the editor still holds the base it was computed against.
      */
     data class Regions(override val origin: String, val outcome: RegionsOutcome) : PendingResult
+
+    /** Nodes chosen for the list [use] names, by address, first chosen first. Added to whatever the list holds then. */
+    data class Nodes(override val origin: String, val use: NodePickerUse, val addresses: List<String>) : PendingResult
 }
 
 /**

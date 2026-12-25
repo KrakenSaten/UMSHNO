@@ -8,6 +8,18 @@ struct RadioRecoverySmokeTest {
         precondition(BluetoothErrorText.invalidatesTransport(NSError(domain: CBErrorDomain, code: CBError.peripheralDisconnected.rawValue)))
         precondition(BluetoothErrorText.invalidatesTransport(NSError(domain: CBATTErrorDomain, code: CBATTError.invalidHandle.rawValue)))
         precondition(!BluetoothErrorText.invalidatesTransport(NSError(domain: CBATTErrorDomain, code: CBATTError.writeNotPermitted.rawValue)))
+        // A bonded radio slow to encrypt is waited for; one that dropped
+        // this phone's keys, or a phone with no room for them, is not.
+        precondition(!BluetoothErrorText.refusesReconnection(NSError(domain: CBErrorDomain, code: CBError.encryptionTimedOut.rawValue)))
+        precondition(!BluetoothErrorText.refusesReconnection(NSError(domain: CBErrorDomain, code: CBError.connectionTimeout.rawValue)))
+        precondition(BluetoothErrorText.refusesReconnection(NSError(domain: CBErrorDomain, code: CBError.peerRemovedPairingInformation.rawValue)))
+        precondition(BluetoothErrorText.refusesReconnection(NSError(domain: CBErrorDomain, code: CBError.tooManyLEPairedDevices.rawValue)))
+        // A setup step the link timed out under is a lost link; one the
+        // device answered with an error is not.
+        precondition(BluetoothErrorText.isLinkFailure(NSError(domain: CBErrorDomain, code: CBError.encryptionTimedOut.rawValue)))
+        precondition(BluetoothErrorText.isLinkFailure(NSError(domain: CBErrorDomain, code: CBError.connectionTimeout.rawValue)))
+        precondition(!BluetoothErrorText.isLinkFailure(NSError(domain: CBErrorDomain, code: CBError.peerRemovedPairingInformation.rawValue)))
+        precondition(!BluetoothErrorText.isLinkFailure(NSError(domain: CBATTErrorDomain, code: CBATTError.insufficientEncryption.rawValue)))
         var link = RadioLinkLifecycle()
         func attach(_ link: inout RadioLinkLifecycle) {
             link.begin()

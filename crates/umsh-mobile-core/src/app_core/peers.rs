@@ -5,7 +5,7 @@
 //! returned. Input is parsed before the worker, so a bad link or address
 //! reads as bad input.
 
-use super::bootstrap::{CHANNEL_ADDRESS_PREFIX, advertises_mobile};
+use super::bootstrap::{GROUP_ADDRESS_PREFIX, advertises_mobile};
 use super::limits::DISCOVERY_COOLDOWN_MS;
 use super::pipeline::{link_identity_replaces, node_kind};
 use super::records::{MobileAppChangesRecord, MobileAppLifecycle};
@@ -61,7 +61,7 @@ impl Worker {
         self.policy_triggered();
     }
 
-    fn owner_or_refuse(&self) -> Result<String, MobileAppError> {
+    pub(super) fn owner_or_refuse(&self) -> Result<String, MobileAppError> {
         self.owner().ok_or(MobileAppError::NoOwner)
     }
 
@@ -78,7 +78,7 @@ impl Worker {
 
     /// Register a peer a conversation now names with the session, mobile
     /// by its stored advertisement, as bootstrap does.
-    async fn register_peer(&self, owner: &str, address: &str) {
+    pub(super) async fn register_peer(&self, owner: &str, address: &str) {
         let Some(session) = self.session() else {
             return;
         };
@@ -129,6 +129,7 @@ impl Worker {
         )?;
         if !start_conversation {
             self.committed(peers_changed());
+            self.accept_if_requested(&owner, &address).await?;
             return Ok(address);
         }
         let started = self
@@ -199,6 +200,34 @@ impl Worker {
         Ok(())
     }
 
+    /// Tell the session which peers have Automatic PFS on. A failed read
+    /// leaves the session as it was.
+    pub(super) async fn push_auto_pfs(&self) {
+        let (Some(session), Some(owner)) = (self.session(), self.owner()) else {
+            return;
+        };
+        match self.store.auto_pfs_peers(&owner) {
+            Ok(peers) => {
+                if let Err(error) = session.set_automatic_secrecy(&peers).await {
+                    log::warn!(error:? = error; "Automatic PFS was not set");
+                }
+            }
+            Err(error) => log::warn!(error:? = error; "the Automatic PFS peers were not read"),
+        }
+    }
+
+    /// As [`Self::edit_peer`], for a write that accepts the peer: saving or
+    /// naming it. A request of theirs becomes their conversation.
+    async fn accepting_edit(
+        &self,
+        address: String,
+        write: impl FnOnce(&Worker, String, String) -> Result<(), MobileStoreError>,
+    ) -> Result<(), MobileAppError> {
+        self.edit_peer(address.clone(), write)?;
+        let owner = self.owner_or_refuse()?;
+        self.accept_if_requested(&owner, &address).await
+    }
+
     async fn delete_peer(
         &self,
         address: String,
@@ -217,6 +246,7 @@ impl Worker {
             return Err(MobileAppError::InvalidRequest);
         }
         self.forget_conversation(&address);
+        self.push_auto_pfs().await;
         self.committed(MobileAppChangesRecord {
             peers_changed: true,
             conversations_changed: with_conversation,
@@ -257,14 +287,11 @@ impl Worker {
 
     fn delete_conversation(&self, address: String) -> Result<(), MobileAppError> {
         let owner = self.owner_or_refuse()?;
-        if address.starts_with(CHANNEL_ADDRESS_PREFIX) {
-            let Some((id, _)) = self
-                .store
-                .channel_conversation_by_address(&owner, &address)?
-            else {
+        if address.starts_with(GROUP_ADDRESS_PREFIX) {
+            let Some((id, _)) = self.store.group_conversation_by_address(&owner, &address)? else {
                 return Ok(());
             };
-            self.store.delete_channel_conversation(owner, id)?;
+            self.store.delete_group_conversation(owner, id)?;
         } else {
             let Some(id) = self.store.direct_conversation_id(&owner, &address)? else {
                 return Ok(());
@@ -281,7 +308,7 @@ impl Worker {
         address: String,
         enabled: bool,
     ) -> Result<(), MobileAppError> {
-        if address.starts_with(CHANNEL_ADDRESS_PREFIX) {
+        if address.starts_with(GROUP_ADDRESS_PREFIX) {
             return Err(MobileAppError::InvalidRequest);
         }
         let owner = self.owner_or_refuse()?;
@@ -301,27 +328,27 @@ impl Worker {
         hint: Vec<u8>,
     ) -> Result<(), MobileAppError> {
         let owner = self.owner_or_refuse()?;
-        // The cache names the channel when its key was read; a locked one
+        // The cache names the group when its key was read; a locked one
         // is found through its conversation instead.
-        let cached = self.channels.borrow().channel_at(&address);
-        let channel_id = match cached {
+        let cached = self.groups.borrow().group_at(&address);
+        let group_record_id = match cached {
             Some(id) => Some(id),
             None => self
                 .store
-                .channel_conversation_by_address(&owner, &address)?
+                .group_conversation_by_address(&owner, &address)?
                 .map(|(_, id)| id),
         };
-        let joined = match channel_id {
+        let joined = match group_record_id {
             Some(id) => self
                 .store
-                .channel_by_id(&owner, &id)?
-                .is_some_and(|channel| channel.joined_phone),
+                .group_by_id(&owner, &id)?
+                .is_some_and(|group| group.joined_phone),
             None => false,
         };
         if !joined {
             return Err(MobileAppError::NotFound);
         }
-        // It goes out over the channel, so `EMERGENCY`'s warning comes
+        // It goes out over the group, so `EMERGENCY`'s warning comes
         // first, whatever the radio's state.
         let emergency = self.emergency_refusal(&owner, &address)?;
         let session = self.radio_session()?;
@@ -331,7 +358,7 @@ impl Worker {
                 Ok(())
             }
             // Joined, but the session does not hold it.
-            Err(MobileMeshError::UnknownConversation) => Err(if self.channels.borrow().locked {
+            Err(MobileMeshError::UnknownConversation) => Err(if self.groups.borrow().locked {
                 MobileAppError::Vault {
                     error: SecretVaultError::Unavailable,
                 }
@@ -444,11 +471,17 @@ impl MobileAppCore {
     ) -> Result<(), MobileAppError> {
         checked_address(&address)?;
         self.command(move |worker| async move {
-            worker.edit_peer(address, |worker, owner, address| {
+            let named = trimmed(alias);
+            let write = |worker: &Worker, owner, address| {
                 worker
                     .store
-                    .update_node_alias(owner, address, trimmed(alias))
-            })
+                    .update_node_alias(owner, address, named.clone())
+            };
+            if named.is_some() {
+                worker.accepting_edit(address, write).await
+            } else {
+                worker.edit_peer(address, write)
+            }
         })
         .await
     }
@@ -461,9 +494,11 @@ impl MobileAppCore {
     ) -> Result<(), MobileAppError> {
         checked_address(&address)?;
         self.command(move |worker| async move {
-            worker.edit_peer(address, |worker, owner, address| {
-                worker.store.set_peer_favorite(owner, address, favorite)
-            })
+            worker
+                .accepting_edit(address, |worker, owner, address| {
+                    worker.store.set_peer_favorite(owner, address, favorite)
+                })
+                .await
         })
         .await
     }
@@ -484,12 +519,56 @@ impl MobileAppCore {
         .await
     }
 
+    /// Turn Automatic PFS on or off: with it on, every direct message to
+    /// the peer goes under a session with forward secrecy, asking for one
+    /// when none is held. Turning it off ends the session held with the
+    /// peer, and what waits on one fails, undelivered.
+    pub async fn set_auto_pfs(&self, address: String, enabled: bool) -> Result<(), MobileAppError> {
+        checked_address(&address)?;
+        self.command(move |worker| async move {
+            worker.edit_peer(address.clone(), |worker, owner, address| {
+                worker.store.set_auto_pfs(owner, address, enabled)
+            })?;
+            worker.push_auto_pfs().await;
+            if !enabled && let Some(session) = worker.session() {
+                session.end_secrecy(&address).await.map_err(mesh_error)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Ask the peer for a session with forward secrecy now, unless one is
+    /// held or asked for. How it goes arrives as `pfs_sessions`.
+    pub async fn start_pfs(&self, address: String) -> Result<(), MobileAppError> {
+        checked_address(&address)?;
+        self.command(move |worker| async move {
+            let session = worker.radio_session()?;
+            session.start_secrecy(&address).await.map_err(mesh_error)
+        })
+        .await
+    }
+
+    /// End the session with forward secrecy held with the peer, or the
+    /// request for one. What waits on it fails, undelivered; Automatic PFS
+    /// is left as it is.
+    pub async fn end_pfs(&self, address: String) -> Result<(), MobileAppError> {
+        checked_address(&address)?;
+        self.command(move |worker| async move {
+            let session = worker.session().ok_or(MobileAppError::NotRunning)?;
+            session.end_secrecy(&address).await.map_err(mesh_error)
+        })
+        .await
+    }
+
     pub async fn promote_peer(&self, address: String) -> Result<(), MobileAppError> {
         checked_address(&address)?;
         self.command(move |worker| async move {
-            worker.edit_peer(address, |worker, owner, address| {
-                worker.store.promote_peer_to_saved(owner, address)
-            })
+            worker
+                .accepting_edit(address, |worker, owner, address| {
+                    worker.store.promote_peer_to_saved(owner, address)
+                })
+                .await
         })
         .await
     }
@@ -536,8 +615,8 @@ impl MobileAppCore {
             .await
     }
 
-    /// Delete a conversation, direct or a channel's, and its history. The
-    /// peer stays, and a channel stays joined. Nothing there is not an
+    /// Delete a conversation, direct or a group's, and its history. The
+    /// peer stays, and a group stays joined. Nothing there is not an
     /// error.
     pub async fn delete_conversation(&self, address: String) -> Result<(), MobileAppError> {
         checked_conversation_address(&address)?;
@@ -545,8 +624,8 @@ impl MobileAppCore {
             .await
     }
 
-    /// Whether a direct conversation may notify. A channel's is
-    /// `set_channel_notifications`.
+    /// Whether a direct conversation may notify. A group's is
+    /// `set_group_notifications`.
     pub async fn set_conversation_notifications(
         &self,
         address: String,
@@ -620,7 +699,7 @@ impl MobileAppCore {
         ))
     }
 
-    /// Ask the member of a channel conversation known by its 3-byte hint
+    /// Ask the member of a group conversation known by its 3-byte hint
     /// for its identity.
     pub async fn request_member_identity(
         &self,
@@ -628,7 +707,7 @@ impl MobileAppCore {
         hint: Vec<u8>,
     ) -> Result<(), MobileAppError> {
         checked_conversation_address(&address)?;
-        if !address.starts_with(CHANNEL_ADDRESS_PREFIX) || hint.len() != 3 {
+        if !address.starts_with(GROUP_ADDRESS_PREFIX) || hint.len() != 3 {
             return Err(MobileAppError::InvalidRequest);
         }
         self.command(

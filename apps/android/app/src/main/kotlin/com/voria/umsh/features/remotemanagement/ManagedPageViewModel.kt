@@ -3,6 +3,7 @@ package com.voria.umsh.features.remotemanagement
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.voria.umsh.app.AppRuntime
+import com.voria.umsh.app.NodePickerUse
 import com.voria.umsh.core.MobileAnnouncementKind
 import com.voria.umsh.core.MobileAnnouncementReach
 import com.voria.umsh.core.MobileApplyOutcome
@@ -11,6 +12,7 @@ import com.voria.umsh.core.MobileDraftKind
 import com.voria.umsh.core.MobileDraftReviewRecord
 import com.voria.umsh.core.MobileKeyTable
 import com.voria.umsh.core.MobileManagementDraft
+import com.voria.umsh.core.MobileManagementOutcome
 import com.voria.umsh.core.MobileRepeaterDraft
 import com.voria.umsh.core.UlcpAlertState
 import com.voria.umsh.core.UlcpDfuMode
@@ -18,6 +20,9 @@ import com.voria.umsh.core.UlcpManageCategory
 import com.voria.umsh.core.draftPlace
 import com.voria.umsh.core.draftPlaceFromPhone
 import com.voria.umsh.core.draftSetPrecision
+import com.voria.umsh.core.inspectPublicIdentityBytes
+import com.voria.umsh.core.publicIdentityBytes
+import com.voria.umsh.features.peers.nodepicker.NodePickerRequest
 import com.voria.umsh.features.regions.RegionRequest
 import com.voria.umsh.features.regions.RegionsOutcome
 import com.voria.umsh.services.location.LocationGrant
@@ -92,6 +97,54 @@ open class ManagedPageViewModel(protected val runtime: AppRuntime, val target: M
     val radio: StateFlow<RadioSnapshot?> = runtime.radio
 
     val now: StateFlow<Instant> = runtime.now
+
+    /** Every node this phone knows, to name the ones a device reports. */
+    val knownPeers: StateFlow<List<PeerSummary>> = runtime.appState
+        .map { it?.peers.orEmpty() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private var openingJob: Job? = null
+    private val _nodeToOpen = MutableStateFlow<String?>(null)
+
+    /** A node the device reports whose page is to open, by address: here, so a rotation while it is recorded still opens it. The page opens it, then calls [nodeOpened]. */
+    val nodeToOpen: StateFlow<String?> = _nodeToOpen.asStateFlow()
+
+    /**
+     * A node the device reports's page. One this phone has no record of is recorded
+     * first, unsaved, as an opened link's is: a page is about a stored node.
+     */
+    fun openNode(address: String) {
+        openingJob?.cancel()
+        if (knownPeers.value.any { it.address == address }) {
+            _nodeToOpen.value = address
+            return
+        }
+        openingJob = viewModelScope.launch {
+            try {
+                _nodeToOpen.value = runtime.recordLinkPeer(address).await()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                AppLog.w(TAG, "reported node not opened: ${error.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun nodeOpened() {
+        _nodeToOpen.value = null
+    }
+
+    /**
+     * The page is no longer shown (Back, a page above it, another tab; not
+     * a rotation): a node still being recorded is let go, so its page never
+     * opens later on an unrelated return to this one.
+     */
+    open fun pageHidden() {
+        openingJob?.cancel()
+        openingJob = null
+        _nodeToOpen.value = null
+    }
 
     init {
         viewModelScope.launch {
@@ -330,12 +383,6 @@ class ManageCategoryViewModel(
             ?: current
     }
 
-    /** Every node this phone knows, for Peer nodes' rows and its Add a node menu. */
-    val knownPeers: StateFlow<List<PeerSummary>> = runtime.appState
-        .map { it?.peers.orEmpty() }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
     /** This phone's own identity: Peer nodes' This phone row. */
     val phone: StateFlow<LocalIdentity> get() = runtime.identity
 
@@ -348,6 +395,9 @@ class ManageCategoryViewModel(
     fun scanNetworks() {
         lease?.scanNetworks()
     }
+
+    /** Empty removes the PIN. Never kept or logged. `null` with no device to send it to. */
+    fun setLimitsPin(pin: String): Deferred<MobileManagementOutcome>? = lease?.setLimitsPin(pin)
 
     /** A stored network tapped: the device joins it now. */
     fun joinKnownNetwork(ssid: ByteArray) {
@@ -366,18 +416,68 @@ class ManageCategoryViewModel(
         lease?.forgetNetwork(ssid)
     }
 
+    // Each is its own exchange with the device, sent as the whole table (iOS
+    // `setPeers` and `setAdministrators`): what the reading lists, changed.
+
     /**
-     * One key added to or removed from [table] (iOS `setPeers` and
-     * `setAdministrators`): the table as the reading lists it, changed by
-     * one, sent whole. Each is its own exchange with the device.
+     * What a node picker needs to know to choose for [use]'s table; null
+     * before the table is read. Never offered: the device itself, which is
+     * no peer of its own, and this phone, which the page adds by itself
+     * and which has its place while it is being added.
      */
-    fun changeKeys(table: MobileKeyTable, add: ByteArray? = null, remove: ByteArray? = null) {
-        val lease = lease ?: return
-        val record = lease.view.value.record
-        val listed = (if (table == MobileKeyTable.PEERS) record.peers else record.administrators)?.entries.orEmpty().map { it.key }
-        val desired = listed.filterNot { remove != null && it.contentEquals(remove) }.toMutableList()
-        if (add != null && desired.none { it.contentEquals(add) }) desired += add
-        lease.setKeys(table, desired)
+    fun nodePickerRequest(use: NodePickerUse): NodePickerRequest? {
+        val held = lease?.view?.value?.keys(use.keyTable) ?: return null
+        val device = when (target) {
+            is ManageTarget.Peer -> target.address
+            is ManageTarget.Radio -> peer.value?.address
+            ManageTarget.Setup -> runtime.setupDevice.value?.address
+        }
+        return NodePickerRequest(
+            chosen = held.mapNotNullTo(LinkedHashSet()) { runCatching { inspectPublicIdentityBytes(it.key).canonicalAddress }.getOrNull() }
+                .apply { if (use.keyTable in _joining.value) add(phone.value.address) },
+            excluded = setOfNotNull(device, phone.value.address),
+            limit = use.capacity,
+        )
+    }
+
+    /** The nodes at [addresses] put on [table]; one already there stays as it is. */
+    fun addNodes(table: MobileKeyTable, addresses: List<String>) {
+        changeKeys(table) { held ->
+            val keys = addresses.mapNotNull { runCatching { publicIdentityBytes(it) }.getOrNull() }
+            held + keys.filter { key -> held.none { it.contentEquals(key) } }
+        }
+    }
+
+    /** One entry taken off [table]. */
+    fun removeKey(table: MobileKeyTable, key: ByteArray) {
+        changeKeys(table) { held -> held.filterNot { it.contentEquals(key) } }
+    }
+
+    private val _joining = MutableStateFlow<Set<MobileKeyTable>>(emptySet())
+
+    /** The tables this phone was just put on, until the device answers. */
+    val joining: StateFlow<Set<MobileKeyTable>> = _joining.asStateFlow()
+
+    /** This phone put on [table]: the one node no picker offers. */
+    fun addThisPhone(table: MobileKeyTable) {
+        if (table in _joining.value) return
+        val key = runCatching { publicIdentityBytes(phone.value.address) }.getOrNull() ?: return
+        val adding = changeKeys(table) { held -> if (held.any { it.contentEquals(key) }) held else held + key } ?: return
+        _joining.value += table
+        viewModelScope.launch {
+            try {
+                adding.await()
+            } finally {
+                _joining.value -= table
+            }
+        }
+    }
+
+    /** [change] made to what [table] holds; null, and nothing sent, before it is read. */
+    private fun changeKeys(table: MobileKeyTable, change: (List<ByteArray>) -> List<ByteArray>): Deferred<MobileManagementOutcome>? {
+        val lease = lease ?: return null
+        val held = lease.view.value.keys(table) ?: return null
+        return lease.setKeys(table, change(held.map { it.key }))
     }
 
     // --- Repeater -------------------------------------------------------
@@ -440,12 +540,11 @@ class ManageCategoryViewModel(
     private var findingJob: Job? = null
 
     /**
-     * The page is no longer shown (Back, MeshCore above it, another tab;
-     * not a rotation): an Update based on location still loading is let
-     * go, so Regions for this place never opens later on an unrelated
-     * return to the page.
+     * An Update based on location still loading is let go too, so Regions
+     * for this place never opens later on an unrelated return to the page.
      */
-    fun pageHidden() {
+    override fun pageHidden() {
+        super.pageHidden()
         findingJob?.cancel()
         findingJob = null
         _regionRequest.value = null

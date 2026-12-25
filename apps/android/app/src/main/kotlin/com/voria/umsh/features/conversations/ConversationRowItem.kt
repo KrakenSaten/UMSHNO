@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SwipeToDismissBox
@@ -46,7 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
 import com.voria.umsh.designsystem.AvatarSize
-import com.voria.umsh.designsystem.ChannelBadge
+import com.voria.umsh.designsystem.GroupBadge
 import com.voria.umsh.designsystem.PeerAvatar
 import com.voria.umsh.designsystem.annotatedStringResource
 import com.voria.umsh.designsystem.identifierStringResource
@@ -56,6 +55,9 @@ import com.voria.umsh.models.PreviewText
 import java.time.Instant
 import kotlinx.coroutines.launch
 import com.voria.umsh.designsystem.userIsolated
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.LocalRowReflowed
+import com.voria.umsh.designsystem.reflowLines
 
 /**
  * A conversation row (`conversation-list.svg` board 1): 40 dp avatar or
@@ -75,13 +77,13 @@ internal fun ConversationRowItem(
     val unread = row.unreadCount > 0
     val colors = MaterialTheme.colorScheme
     val removeLabel = stringResource(removeLabel(row.removal))
-    ListItem(
+    ReflowingRow(
         headlineContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     row.title,
                     fontWeight = if (unread) FontWeight.SemiBold else null,
-                    maxLines = 1,
+                    maxLines = reflowLines(1),
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false).testTag(Tags.ROW_TITLE),
                 )
@@ -98,7 +100,8 @@ internal fun ConversationRowItem(
         supportingContent = {
             Text(
                 previewText(row.preview),
-                maxLines = 1,
+                // Reflowed, the preview keeps two lines (`large-text.svg` AQ-1).
+                maxLines = if (LocalRowReflowed.current) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 fontStyle = if (row.preview == PreviewText.Deleted) FontStyle.Italic else null,
                 fontWeight = if (unread) FontWeight.Medium else null,
@@ -108,7 +111,8 @@ internal fun ConversationRowItem(
         },
         leadingContent = { RowAvatarView(row.avatar) },
         trailingContent = {
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Reflowed, the time and the count start the row's last line (AQ-1).
+            Flow(LocalRowReflowed.current) {
                 row.timeMs?.let {
                     Text(
                         listTimeText(Instant.ofEpochMilli(it), now),
@@ -134,6 +138,16 @@ internal fun ConversationRowItem(
                 }
             },
     )
+}
+
+/** The time over the count at the row's end; reflowed, side by side under the preview. */
+@Composable
+private fun Flow(reflowed: Boolean, content: @Composable () -> Unit) {
+    if (reflowed) {
+        Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+    } else {
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) { content() }
+    }
 }
 
 /**
@@ -183,7 +197,7 @@ private fun removeLabel(removal: Removal): Int = when (removal) {
 @Composable
 internal fun RowAvatarView(avatar: RowAvatar, size: Dp = AvatarSize.List) = when (avatar) {
     is RowAvatar.Peer -> PeerAvatar(avatar.peer, size = size, describe = false)
-    is RowAvatar.Channel -> ChannelBadge(avatar.channel, size = size, describe = false)
+    is RowAvatar.Group -> GroupBadge(avatar.group, size = size, describe = false)
 }
 
 /** The unread count: a filled badge, read by TalkBack as "2 unread messages". */
@@ -216,7 +230,7 @@ internal fun previewText(preview: PreviewText): AnnotatedString = when (preview)
     is PreviewText.Status -> annotatedStringResource(R.string.status_line, userIsolated(senderText(preview.who)), AnnotatedString(userIsolated(preview.body)))
     is PreviewText.Mine -> annotatedStringResource(R.string.preview_mine, AnnotatedString(userIsolated(preview.body)))
     is PreviewText.Member ->
-        annotatedStringResource(R.string.preview_channel_sender, userIsolated(senderText(preview.sender)), AnnotatedString(userIsolated(preview.body)))
+        annotatedStringResource(R.string.preview_group_sender, userIsolated(senderText(preview.sender)), AnnotatedString(userIsolated(preview.body)))
     is PreviewText.Plain -> AnnotatedString(preview.body)
 }
 

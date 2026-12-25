@@ -31,6 +31,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -49,6 +50,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voria.umsh.R
+import com.voria.umsh.app.LocalAppCoreHost
 import com.voria.umsh.app.LocalAppRuntime
 import com.voria.umsh.app.Tags
 import com.voria.umsh.app.UmshKey
@@ -61,7 +63,7 @@ import com.voria.umsh.designsystem.UmshTopAppBar
 import com.voria.umsh.designsystem.rememberCopier
 import com.voria.umsh.designsystem.rememberDisplayNames
 import com.voria.umsh.designsystem.topBarHeading
-import com.voria.umsh.models.ChannelConversationSummary
+import com.voria.umsh.models.GroupConversationSummary
 import com.voria.umsh.features.peers.manualpath.LearnedPathPrompt
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.DirectConversationSummary
@@ -70,15 +72,18 @@ import com.voria.umsh.models.PreviewText.Sender
 import com.voria.umsh.models.TranscriptRow
 import com.voria.umsh.services.mobilecore.AppLog
 import java.time.Instant
+import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import com.voria.umsh.designsystem.userIsolated
+import com.voria.umsh.designsystem.CenteredScrolling
 
 /**
  * A conversation (`threads.svg`): Back, its avatar and title (a direct
- * thread's opens the peer's page; a channel's, its Conversation info), the
- * transcript newest at the bottom, with a channel sender's avatar opening
+ * thread's opens the peer's page; a group's, its Conversation info), the
+ * transcript newest at the bottom, with a group sender's avatar opening
  * their member sheet, and the composer, which owns the bottom edge and
  * rides above the keyboard. The bar hides under it on a phone; beside the
  * list [onBack] is null, since there is no Back there.
@@ -98,7 +103,7 @@ fun ThreadScreen(
     onOpenDetails: (MessageRef) -> Unit,
     /** A direct thread's title, or a saved member's header: the peer's page, by its address. */
     onOpenPeer: (String) -> Unit,
-    /** A channel thread's title: its Conversation info (`conversation-info.svg`). */
+    /** A group thread's title: its Conversation info (`conversation-info.svg`). */
     onOpenInfo: () -> Unit = {},
     /** The composer's Connect radio with a radio held: its page. */
     onOpenRadio: () -> Unit,
@@ -109,6 +114,9 @@ fun ThreadScreen(
 ) {
     val runtime = LocalAppRuntime.current
     val viewModel = runtimeViewModel { ThreadViewModel(it, key.address) }
+    val preferences = LocalAppCoreHost.current.preferences
+    val recentReactions by preferences.recentReactions.collectAsStateWithLifecycle(emptyList())
+    val scope = rememberCoroutineScope()
     val conversation by viewModel.conversation.collectAsStateWithLifecycle()
     val appState by runtime.appState.collectAsStateWithLifecycle()
     val identity by runtime.identity.collectAsStateWithLifecycle()
@@ -137,6 +145,7 @@ fun ThreadScreen(
     val alert by viewModel.alert.collectAsStateWithLifecycle()
     val emergencyPrompt by viewModel.emergencyPrompt.collectAsStateWithLifecycle()
     val menuFor by viewModel.menuFor.collectAsStateWithLifecycle()
+    val reactingTo by viewModel.reactingTo.collectAsStateWithLifecycle()
     val resendPrompt by viewModel.resendPrompt.collectAsStateWithLifecycle()
     val deleting by viewModel.deleting.collectAsStateWithLifecycle()
     val original by viewModel.original.collectAsStateWithLifecycle()
@@ -168,8 +177,8 @@ fun ThreadScreen(
         }
     }
     val currentOpenLink by rememberUpdatedState(onOpenLink)
-    val isChannel = conversation is ChannelConversationSummary
-    val handlers = remember(viewModel, onItem, isChannel) {
+    val isGroup = conversation is GroupConversationSummary
+    val handlers = remember(viewModel, onItem, isGroup) {
         MessageHandlers(
             onOpenQuote = viewModel::openQuote,
             onMenu = viewModel::openMenu,
@@ -179,7 +188,7 @@ fun ThreadScreen(
             onGap = viewModel::requestMissing,
             onMenuItem = onItem,
             onOpenLink = { currentOpenLink(it) },
-            onMember = if (isChannel) viewModel::openMember else null,
+            onMember = if (isGroup) viewModel::openMember else null,
         )
     }
 
@@ -200,7 +209,7 @@ fun ThreadScreen(
                             val infoLabel = stringResource(R.string.conversation_info_open)
                             val (openLabel, open) = when (shown) {
                                 is DirectConversationSummary -> peerLabel to { onOpenPeer(shown.peer.address) }
-                                is ChannelConversationSummary -> infoLabel to onOpenInfo
+                                is GroupConversationSummary -> infoLabel to onOpenInfo
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -213,7 +222,7 @@ fun ThreadScreen(
                             ) {
                                 val avatar = when (shown) {
                                     is DirectConversationSummary -> RowAvatar.Peer(shown.peer)
-                                    is ChannelConversationSummary -> RowAvatar.Channel(shown.channel)
+                                    is GroupConversationSummary -> RowAvatar.Group(shown.group)
                                 }
                                 RowAvatarView(avatar, size = AvatarSize.TopBar)
                                 Text(context?.title.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -269,9 +278,27 @@ fun ThreadScreen(
     menuFor?.let { message ->
         MessageMenuSheet(
             message = message,
+            recentReactions = recentReactions,
             onReact = { kind -> viewModel.toggleReaction(message, kind) },
+            onRecentReaction = { emoji -> viewModel.reactWith(message, emoji) },
+            onMoreReactions = { viewModel.pickReaction(message) },
             onItem = { item -> onItem(message, item) },
             onDismiss = viewModel::closeMenu,
+        )
+    }
+    reactingTo?.let { message ->
+        EmojiPickerSheet(
+            onPick = { emoji ->
+                viewModel.reactWith(message, emoji)
+                scope.launch {
+                    try {
+                        preferences.addRecentReaction(emoji)
+                    } catch (error: IOException) {
+                        AppLog.w("umsh.thread", "recent reaction not stored: ${error.javaClass.simpleName}")
+                    }
+                }
+            },
+            onDismiss = viewModel::closeReactionPicker,
         )
     }
     emergencyPrompt?.let { prompt ->
@@ -283,8 +310,8 @@ fun ThreadScreen(
     deleting?.let {
         ConfirmDialog(
             title = stringResource(R.string.delete_message_title),
-            body = if (context?.isChannel != false) {
-                stringResource(R.string.delete_message_channel)
+            body = if (context?.isGroup != false) {
+                stringResource(R.string.delete_message_group)
             } else {
                 stringResource(R.string.delete_message_direct, userIsolated(context.title))
             },
@@ -295,7 +322,7 @@ fun ThreadScreen(
     }
     original?.let { OriginalDialog(it, onDismiss = viewModel::dismissOriginal) }
     // Read again from the window each time it changes: an identity reply fills the sheet in while it is open.
-    val shownMember = memberRef?.let { ref -> context?.let { ChannelMember.of(ref, transcript.window.messages, it) } }
+    val shownMember = memberRef?.let { ref -> context?.let { GroupMember.of(ref, transcript.window.messages, it) } }
     shownMember?.let { member ->
         MemberSheet(
             member = member,
@@ -504,11 +531,7 @@ private fun Spinner() {
 /** Board 4: a conversation with no messages; [context] null for one that is gone. */
 @Composable
 private fun EmptyThread(context: ThreadContext?) {
-    Column(
-        Modifier.fillMaxSize().padding(horizontal = 32.dp).testTag(Tags.THREAD_EMPTY),
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    CenteredScrolling(Modifier.padding(horizontal = 32.dp).testTag(Tags.THREAD_EMPTY), spacing = 8.dp) {
         Icon(
             painterResource(R.drawable.ic_forum_outlined),
             contentDescription = null,
@@ -523,7 +546,7 @@ private fun EmptyThread(context: ThreadContext?) {
         )
         context?.let {
             Text(
-                if (it.isChannel) stringResource(R.string.thread_empty_channel) else stringResource(R.string.thread_empty_direct, userIsolated(it.title)),
+                if (it.isGroup) stringResource(R.string.thread_empty_group) else stringResource(R.string.thread_empty_direct, userIsolated(it.title)),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -535,7 +558,7 @@ private fun EmptyThread(context: ThreadContext?) {
 /** A bubble's share of the row; the drawn ones wrap at about this width. */
 private const val BUBBLE_WIDTH_FRACTION = 0.82f
 
-/** A channel member's 28 dp avatar and the 8 dp before their bubble. */
+/** A group member's 28 dp avatar and the 8 dp before their bubble. */
 private val MEMBER_GUTTER = 36.dp
 /** Within this of the bottom still counts as at it. */
 private val FOLLOW_SLOP = 32.dp

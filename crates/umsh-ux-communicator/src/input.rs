@@ -57,6 +57,10 @@ pub enum Input {
         modifier: Modifier,
         down: bool,
     },
+    /// Input was lost on its way here: whatever is held, a modifier, the
+    /// wheel, or a finger, is let go of without what letting go would do.
+    /// A modifier is not tapped, and a press selects nothing.
+    LetGo,
     /// Text from a keyboard that applies its own modifiers. Only the
     /// typing aids apply to it.
     Character(char),
@@ -215,10 +219,17 @@ pub fn apply_before(app: &mut impl Interface, input: Input, next: Option<&Input>
     if !matches!(input, Input::Repeat | Input::Modifier { .. }) {
         app.state_mut().untracked().repeating = None;
     }
-    // Neither depends on focus, and both apply while locked.
+    // None of these depends on focus, and each applies while locked.
     match input {
         Input::Latches { shift, symbol } => {
             app.state_mut().keyboard.report(shift, symbol);
+            app.finalize_view();
+            return;
+        }
+        Input::LetGo => {
+            let busy = app.state().conversation_busy();
+            let_go(app);
+            reoffer(app, busy);
             app.finalize_view();
             return;
         }
@@ -228,6 +239,20 @@ pub fn apply_before(app: &mut impl Interface, input: Input, next: Option<&Input>
             return;
         }
         _ => {}
+    }
+    if !app.state().lock.locked {
+        match meet_intercept(app.state(), &input) {
+            Intercept::DismissNotice => {
+                app.state_mut().dismiss_meet_notice();
+                app.finalize_view();
+                return;
+            }
+            Intercept::Swallow => {
+                app.finalize_view();
+                return;
+            }
+            Intercept::Pass => {}
+        }
     }
     #[cfg(feature = "touch")]
     if let Input::Touch { phase, x, y, at } = input {
@@ -272,6 +297,79 @@ pub fn apply_before(app: &mut impl Interface, input: Input, next: Option<&Input>
     sync_keyboard(app);
 }
 
+/// What Add peer makes of an input before anything else sees it.
+enum Intercept {
+    /// The notice of an ending goes, and the input with it.
+    DismissNotice,
+    /// The input began too soon after focus jumped, or the code opened,
+    /// to be meant for what is there now.
+    Swallow,
+    Pass,
+}
+
+fn meet_intercept(state: &State, input: &Input) -> Intercept {
+    if !matches!(
+        state.screen(),
+        Screen::Nearby { .. } | Screen::Exchange { .. }
+    ) {
+        return Intercept::Pass;
+    }
+    #[cfg(feature = "touch")]
+    let touched = matches!(
+        input,
+        Input::Touch {
+            phase: TouchPhase::Started,
+            ..
+        }
+    );
+    #[cfg(not(feature = "touch"))]
+    let touched = false;
+    // The header's back arrow is Backspace, which the guard lets through.
+    #[cfg(feature = "touch")]
+    let (below_header, on_arrow) = match *input {
+        Input::Touch { x, y, .. } => {
+            let m = state.metrics();
+            (
+                u32::try_from(y).is_ok_and(|y| y >= m.strip + m.header),
+                crate::view::on_back_arrow(m, x, y),
+            )
+        }
+        _ => (false, false),
+    };
+    #[cfg(not(feature = "touch"))]
+    let (below_header, on_arrow) = (false, false);
+    let view = &state.meet_view;
+    // On the radar, Backspace and the header's back arrow let go of the
+    // notice only once nothing comes before it ([`State::add_peer_back`]).
+    let backs = matches!(state.screen(), Screen::Nearby { .. })
+        && (matches!(input, Input::Backspace) || (touched && on_arrow));
+    if view.notice.is_some()
+        && !backs
+        && (touched
+            || matches!(
+                input,
+                Input::Turn(_)
+                    | Input::Press
+                    | Input::Enter
+                    | Input::Backspace
+                    | Input::Key { .. }
+                    | Input::Space
+                    | Input::Character(_)
+                    | Input::Move(_)
+                    | Input::Picker
+            ))
+    {
+        Intercept::DismissNotice
+    } else if state.uptime < view.guard_until
+        && ((touched && below_header)
+            || matches!(input, Input::Press | Input::Enter | Input::Space))
+    {
+        Intercept::Swallow
+    } else {
+        Intercept::Pass
+    }
+}
+
 /// Offers what came due over the conversation while something was under
 /// way over it, once that is done, however it ended: unless what ended it
 /// went on to the draft or a reply.
@@ -308,6 +406,21 @@ fn turn_keyboard(state: &mut Tracked<'_, State>) -> bool {
     let alt = state.untracked().keyboard.turn();
     mark_keyboard(state, was);
     alt
+}
+
+/// Input was lost: what is held is let go of, without what letting go
+/// would do. A press or touch under way does nothing, and a finger
+/// scrolling the character picker lets go of it.
+fn let_go(app: &mut impl Interface) {
+    let mut state = app.state_mut();
+    let was = state.keyboard;
+    let s = state.untracked();
+    s.keyboard.let_go();
+    s.forget_press();
+    if let Some(picker) = s.picker.as_mut() {
+        picker.touch_cancel();
+    }
+    mark_keyboard(&mut state, was);
 }
 
 /// A key that types nothing the aids follow was pressed.
@@ -364,6 +477,7 @@ fn locked(app: &mut impl Interface, input: Input, now: u64) {
         | Input::Character(_)
         | Input::Repeat
         | Input::Latches { .. }
+        | Input::LetGo
         | Input::Mute
         | Input::Picker => {}
         #[cfg(feature = "touch")]
@@ -473,7 +587,23 @@ fn picker_touch(app: &mut impl Interface, phase: TouchPhase, point: Point, now: 
 /// does. A touch held in place has had its wake-up once its hold time is
 /// up: the interface presses what it is held on, and a finger left
 /// resting wakes the board no more.
+///
+/// Add peer's arc, and the dots of a message still arriving, move by
+/// painting their canvases again, when their step is all that is due: the
+/// screen is not built again for it.
 pub fn expire(app: &mut impl Interface, now: u64) {
+    if let Some(key) = app.state().meet_arc_tick(now) {
+        app.state_mut().untracked().uptime = now;
+        app.invalidate(key);
+        return;
+    }
+    if let Some(dots) = app.state().arriving_tick(now) {
+        app.state_mut().untracked().uptime = now;
+        for key in dots {
+            app.invalidate(key);
+        }
+        return;
+    }
     #[cfg(feature = "touch")]
     if let Some(hold) = app.state().touch
         && hold.hold_until.is_some_and(|until| until <= now)
@@ -638,7 +768,7 @@ fn deliver(app: &mut impl Interface, input: Input, now: u64) {
             state.prepare_typing();
             state.open_picker_to_type();
         }
-        Input::Latches { .. } | Input::Mute => {}
+        Input::Latches { .. } | Input::LetGo | Input::Mute => {}
         #[cfg(feature = "touch")]
         Input::Touch { .. } | Input::Zoom { .. } => {}
     }
@@ -814,7 +944,7 @@ fn pick(app: &mut impl Interface, input: Input, now: u64) {
                 picker.type_letter(c);
             }
         }
-        Input::Release | Input::Repeat | Input::Latches { .. } | Input::Mute => {}
+        Input::Release | Input::Repeat | Input::Latches { .. } | Input::LetGo | Input::Mute => {}
         #[cfg(feature = "touch")]
         Input::Touch { .. } | Input::Zoom { .. } => {}
     }
@@ -853,7 +983,8 @@ impl State {
 
     /// Whether what is shown counts an age on the board's clock, which a
     /// second turning over can change: the lock screen's cards, a ping's
-    /// waits, and how long ago the clock was set. Spinners step by their
+    /// waits, a PFS session's time left, and how long ago the clock was
+    /// set. Spinners step by their
     /// own deadlines.
     fn shows_ages(&self) -> bool {
         self.lock.locked
@@ -861,8 +992,13 @@ impl State {
                 self.screens.last(),
                 Some(
                     Screen::Ping { .. }
+                        | Screen::Pfs { .. }
                         | Screen::Device {
-                            page: DevicePage::Clock { .. },
+                            page: DevicePage::Clock { .. }
+                                | DevicePage::Pin {
+                                    note: crate::limits::PinNote::Wait,
+                                    ..
+                                },
                             ..
                         }
                 )
@@ -892,9 +1028,9 @@ impl State {
     }
 
     /// Opens the character picker, but only into a field being edited
-    /// that takes more than numbers.
+    /// that takes more than digits.
     fn open_picker_to_type(&mut self) {
-        if self.keyboard.active() && self.keyboard.field() != Some(Field::Number) {
+        if self.keyboard.active() && !self.keyboard.field().is_some_and(Field::symbols) {
             self.open_picker();
         }
     }
@@ -922,10 +1058,22 @@ impl State {
             keys::JOIN_NAME => self.join_name_mut().map(of),
             keys::FIND_FIELD => self.find_text_mut().map(of),
             keys::PEER_FIELD => self.peer_text_mut().map(of),
-            keys::CHANNEL_FIELD => self.channel_text_mut().map(of),
+            keys::GROUP_FIELD => self.group_text_mut().map(of),
             keys::POWER_FIELD => self.power_text_mut().map(of),
             keys::FREQUENCY_FIELD => self.frequency_text_mut().map(of),
-            _ => None,
+            keys::IDENTITY_NAME => self.identity_name_mut().map(of),
+            keys::GROUP_NAME => self.group_name_mut().map(of),
+            keys::PEER_ALIAS => self.peer_alias_mut().map(of),
+            keys::WIFI_PASSWORD_FIELD => self.wifi_password_mut().map(of),
+            keys::WIFI_NAME_FIELD => self.wifi_name_mut().map(of),
+            key => {
+                // Add hop's field and the PIN pad have no cursor.
+                debug_assert!(
+                    matches!(key, keys::PICK_FIELD | keys::PIN_PAD) || keys::field(key).is_none(),
+                    "a text field held Backspace and capitals miss"
+                );
+                None
+            }
         }
     }
 }

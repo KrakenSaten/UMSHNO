@@ -25,8 +25,6 @@ use crate::{MobileError, MobileIdentity, MobileMeshError};
 #[cfg(test)]
 mod air_tests;
 mod bootstrap;
-mod channel_commands;
-mod channels;
 mod chat;
 #[cfg(test)]
 mod chat_tests;
@@ -34,6 +32,8 @@ mod clock;
 #[cfg(test)]
 mod command_tests;
 mod commands;
+mod group_commands;
+mod groups;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -44,10 +44,14 @@ mod mapping;
 #[cfg(test)]
 mod parity;
 mod peers;
+mod ping_path;
 mod pipeline;
 mod policy;
 mod queries;
 mod records;
+#[cfg(test)]
+mod refusal_tests;
+mod requests;
 mod routes;
 mod settings;
 #[cfg(test)]
@@ -66,16 +70,17 @@ pub use limits::{MobileLimitsRecord, mobile_limits};
 pub use manage::{
     MobileAnnouncementReach, MobileApplyOutcome, MobileApplyResult, MobileApplyWarning,
     MobileBluetoothDraft, MobileBridgeDraft, MobileCategoryReadingRecord, MobileChoiceField,
-    MobileChoiceList, MobileDeviceSetup, MobileDeviceSetupRecord, MobileDraftChoiceRecord,
-    MobileDraftDetails, MobileDraftKind, MobileDraftReviewRecord, MobileFieldProblem,
-    MobileFieldProblemRecord, MobileGnssDraft, MobileHeardNetworkRecord, MobileIdentityDraft,
-    MobileIntegerField, MobileKeyEntryRecord, MobileKeyListField, MobileKeyTable,
-    MobileKeyTableRecord, MobileManagedDevice, MobileManagedDeviceRecord, MobileManagementDraft,
-    MobileManagementLink, MobileManagementOutcome, MobileManagementProblem, MobileMeshCoreDraft,
-    MobileNetworkDraft, MobileOfferedCategoryRecord, MobileOptionalIntegerField,
-    MobilePositionField, MobilePropertyRefusalRecord, MobilePropertyState,
-    MobilePropertyStateRecord, MobilePropertyValueRecord, MobileRadioDraft, MobileRefusal,
-    MobileRefusalReason, MobileRegionEntryProblem, MobileRepeaterDraft, MobileSetupApplyOutcome,
+    MobileChoiceList, MobileCompanionHostRecord, MobileDeviceLimitsDraft, MobileDeviceSetup,
+    MobileDeviceSetupRecord, MobileDraftChoiceRecord, MobileDraftDetails, MobileDraftKind,
+    MobileDraftReviewRecord, MobileFieldProblem, MobileFieldProblemRecord, MobileGnssDraft,
+    MobileHeardNetworkRecord, MobileIdentityDraft, MobileIntegerField, MobileKeyEntryRecord,
+    MobileKeyListField, MobileKeyTable, MobileKeyTableRecord, MobileManagedDevice,
+    MobileManagedDeviceRecord, MobileManagementDraft, MobileManagementLink,
+    MobileManagementOutcome, MobileManagementProblem, MobileMeshCoreDraft, MobileNetworkDraft,
+    MobileOfferedCategoryRecord, MobileOptionalIntegerField, MobilePositionField,
+    MobilePropertyRefusalRecord, MobilePropertyState, MobilePropertyStateRecord,
+    MobilePropertyValueRecord, MobileRadioDraft, MobileRefusal, MobileRefusalReason,
+    MobileRegionEntryProblem, MobileRepeaterDraft, MobileSetupApplyOutcome,
     MobileSetupChoicesRecord, MobileSetupCompanionRecord, MobileSetupDraft, MobileSetupGoal,
     MobileSetupNote, MobileSetupProfile, MobileSetupProfileGap, MobileSetupRadioParameter,
     MobileSetupRefusal, MobileSetupResult, MobileSetupReviewRecord, MobileSetupSection,
@@ -85,13 +90,19 @@ pub use manage::{
     MobileWifiEntryProblem, MobileWifiJoinPlanRecord, MobileWifiOutcome, MobileWifiRefusal,
     MobileWifiStep, draft_add_meshcore_region, draft_add_repeater_region, draft_adopt_preset,
     draft_adopt_regions, draft_choice_lists, draft_clear_position, draft_place,
-    draft_place_from_phone, draft_set_precision, setup_adopt_preset, setup_set_radio_parameter,
-    wifi_edit_plan, wifi_entry_check, wifi_join_plan, wifi_offered_modes,
+    draft_place_from_phone, draft_set_precision, limits_pin_acceptable, setup_adopt_preset,
+    setup_set_radio_parameter, wifi_edit_plan, wifi_entry_check, wifi_join_plan,
+    wifi_offered_modes,
+};
+pub use ping_path::{
+    MobileAppPingDirection, MobileAppPingHopRecord, MobileAppPingLostRecord,
+    MobileAppPingPathRecord, MobileAppPingReading, MobileAppPingRowRecord, MobileAppPingStop,
+    ping_path,
 };
 pub use records::{
-    MobileAppChangesRecord, MobileAppChannelConversationRecord, MobileAppChannelPreviewRecord,
-    MobileAppChannelRecord, MobileAppConfigRecord, MobileAppDirectConversationRecord,
-    MobileAppJoinedChannelRecord, MobileAppLifecycle, MobileAppMessageRecord,
+    MobileAppChangesRecord, MobileAppConfigRecord, MobileAppDirectConversationRecord,
+    MobileAppGroupConversationRecord, MobileAppGroupPreviewRecord, MobileAppGroupRecord,
+    MobileAppJoinedGroupRecord, MobileAppLifecycle, MobileAppMessageRecord,
     MobileAppMessageRepeaterRecord, MobileAppNeighborReportRecord, MobileAppPeerRecord,
     MobileAppPreviewRecord, MobileAppRepeaterListingRecord, MobileAppRepeaterNeighborRecord,
     MobileAppStartFailure, MobileAppStateRecord, MobileAppStatusRecord,
@@ -99,6 +110,7 @@ pub use records::{
     MobileMessageActionsRecord, MobileNotificationEventRecord, MobileNotificationReactionRecord,
     MobileRepeaterEvidence,
 };
+pub use requests::MobileAppMessageRequestRecord;
 pub use routes::{
     MobileAppDiscoveryVantageRecord, MobileAppLearnedPathOffer, MobileAppPositionReading,
     MobileAppRouteCandidateRecord, MobileAppRouteRecord,
@@ -111,7 +123,7 @@ use worker::{Job, Signals, Worker, WorkerParts};
 pub enum MobileAppError {
     /// The store failed the read or write.
     Store { error: MobileStoreError },
-    /// An argument does not parse: an address, a channel invitation.
+    /// An argument does not parse: an address, a group invitation.
     InvalidInput { error: MobileError },
     /// The request cannot be made as asked: a key of the wrong length, a
     /// path the session cannot carry, a request too large to send, a peer
@@ -119,10 +131,10 @@ pub enum MobileAppError {
     /// unnarrowed ask for identities inside the discovery cooldown
     /// (`discovery_wait_ms`).
     InvalidRequest,
-    /// The peer, channel or conversation a command names is not stored.
+    /// The peer, group or conversation a command names is not stored.
     NotFound,
-    /// The phone's session holds as many channels as it can.
-    ChannelTableFull,
+    /// The phone's session holds as many groups as it can.
+    GroupTableFull,
     /// No owner is set, so there is nobody to read for.
     NoOwner,
     /// The core is starting, erasing or stopping.
@@ -175,7 +187,7 @@ impl std::fmt::Display for MobileAppError {
             Self::InvalidInput { error } => error.fmt(formatter),
             Self::InvalidRequest => formatter.write_str("the request cannot be made as asked"),
             Self::NotFound => formatter.write_str("not stored"),
-            Self::ChannelTableFull => formatter.write_str("the channel table is full"),
+            Self::GroupTableFull => formatter.write_str("the group table is full"),
             Self::NoOwner => formatter.write_str("no owner is set"),
             Self::Busy => formatter.write_str("the core is busy"),
             Self::Stopped => formatter.write_str("the core has stopped"),
@@ -258,6 +270,7 @@ struct Snapshot {
     /// The attached radio's state, while one is attached.
     radio: Option<MobileRadioStateRecord>,
     forward_secret_conversations: Vec<String>,
+    pfs_sessions: Vec<crate::MobilePfsSessionRecord>,
     meet: Option<crate::MobileMeetStateRecord>,
     revoking_claimed_radios: bool,
     /// The user agreed to `EMERGENCY`'s warning under `owner`.
@@ -287,7 +300,7 @@ impl Snapshot {
     }
 
     /// Let the certification lapse when `now_ms` has reached its deadline,
-    /// reporting it as an owner change does, and every channel conversation
+    /// reporting it as an owner change does, and every group conversation
     /// with it, since each says whether it needs the warning.
     fn lapse_emergency(&mut self, now_ms: i64) -> MobileAppChangesRecord {
         let lapsed = self.emergency_certified
@@ -383,13 +396,13 @@ impl Shared {
 }
 
 /// What a session error means to a caller of the core. `UnknownConversation`
-/// is left to the caller: the session also answers it for a channel whose
+/// is left to the caller: the session also answers it for a group whose
 /// key it does not hold.
 pub(super) fn mesh_error(error: MobileMeshError) -> MobileAppError {
     match error {
         MobileMeshError::SessionUnavailable => MobileAppError::NotRunning,
         MobileMeshError::NoAnswer => MobileAppError::NoAnswer,
-        MobileMeshError::ChannelCapacity => MobileAppError::ChannelTableFull,
+        MobileMeshError::GroupCapacity => MobileAppError::GroupTableFull,
         MobileMeshError::InvalidPeer
         | MobileMeshError::InvalidRequest
         | MobileMeshError::InvalidRoute
@@ -414,7 +427,7 @@ pub struct MobileAppCore {
 #[uniffi::export]
 impl MobileAppCore {
     /// A core over `store`, which native code opened and keeps using: both
-    /// share its one connection. `vault` holds channel keys.
+    /// share its one connection. `vault` holds group keys.
     #[uniffi::constructor]
     pub fn new(
         store: Arc<MobileAppStore>,
@@ -482,6 +495,7 @@ impl MobileAppCore {
                 lifecycle,
                 radio: snapshot.radio.clone(),
                 forward_secret_conversations: snapshot.forward_secret_conversations.clone(),
+                pfs_sessions: snapshot.pfs_sessions.clone(),
                 meet: snapshot.meet.clone(),
                 revoking_claimed_radios: snapshot.revoking_claimed_radios,
                 emergency_certified: snapshot.emergency_certified,
@@ -490,9 +504,9 @@ impl MobileAppCore {
     }
 
     /// Bring `identity` up: the host key to the radio, the mesh session,
-    /// the store's repairs, channels and chat, held paths, and the
+    /// the store's repairs, groups and chat, held paths, and the
     /// settings; then the radio's traffic. Resolves once running, or once
-    /// failed. Running is reported with the channels, the conversations
+    /// failed. Running is reported with the groups, the conversations
     /// and every transcript changed, for what the start wrote. The session
     /// takes the secret out of `identity`, so a failed start needs a fresh
     /// unlock.
@@ -502,7 +516,7 @@ impl MobileAppCore {
     }
 
     /// Take the identity down: the radio stops carrying it, the session
-    /// shuts down, the channel keys and counter reservations go, and with
+    /// shuts down, the group keys and counter reservations go, and with
     /// `also_content` the store's content too. Native code erases the
     /// identity's secret first, and stops if that fails. Leaves the core
     /// idle, even when a later part fails. A start under way is waited
@@ -597,6 +611,7 @@ impl MobileAppCore {
                 attached_host: None,
                 radio: None,
                 forward_secret_conversations: Vec::new(),
+                pfs_sessions: Vec::new(),
                 meet: None,
                 revoking_claimed_radios: false,
                 emergency_certified: false,

@@ -37,6 +37,18 @@
         }
       }
     },
+    "NSCameraUsageDescription" : {
+      "comment" : "Permission prompt: why the app uses the camera.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UMSH uses the camera to scan UMSH codes."
+          }
+        }
+      }
+    },
     "NSLocalNetworkUsageDescription" : {
       "comment" : "Permission prompt: why the app uses the local network.",
       "extractionState" : "manual",
@@ -50,13 +62,13 @@
       }
     },
     "NSLocationWhenInUseUsageDescription" : {
-      "comment" : "Permission prompt: why the app reads the phone's location.",
+      "comment" : "Permission prompt: why the app reads the location of the phone or iPad it runs on.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "UMSH reads your location only when you choose to include it in the identity your phone announces to the mesh, or to look up the mesh regions around you on this device; lookups never leave your phone."
+            "value" : "UMSH reads your location only when you choose to include it in the identity you announce to the mesh, or to look up the mesh regions around you; those lookups never leave this device."
           }
         }
       }

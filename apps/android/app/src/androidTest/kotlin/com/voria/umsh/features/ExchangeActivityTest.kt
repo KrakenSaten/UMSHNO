@@ -1,12 +1,14 @@
 package com.voria.umsh.features
 
 import android.Manifest
+import android.app.UiAutomation
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -17,6 +19,7 @@ import com.voria.umsh.app.AppRuntime
 import com.voria.umsh.app.FreshHostRule
 import com.voria.umsh.app.HostState
 import com.voria.umsh.app.MainActivity
+import com.voria.umsh.app.MeetDeviceId
 import com.voria.umsh.app.Tags
 import com.voria.umsh.app.stagedAir
 import com.voria.umsh.core.MobileStagingAirException
@@ -66,6 +69,17 @@ class ExchangeActivityTest {
     private fun text(tag: String): String = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().config
         .getOrNull(SemanticsProperties.Text)?.joinToString("") { it.text }.orEmpty()
 
+    /** The window is 840 dp wide and 480 dp tall or more: a list and its detail side by side. */
+    private fun twoPanes(scenario: ActivityScenario<MainActivity>): Boolean {
+        var both = false
+        scenario.onActivity { activity ->
+            val bounds = activity.windowManager.currentWindowMetrics.bounds
+            val density = activity.resources.displayMetrics.density
+            both = bounds.width() / density >= 840f && bounds.height() / density >= 480f
+        }
+        return both
+    }
+
     @Test
     fun aRotationWhileComparingKeepsTheExchange() {
         val scenario = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_STAGING, true))
@@ -88,43 +102,56 @@ class ExchangeActivityTest {
                 }
             }
         }
-        waitForTag(Tags.EXCHANGE_ACCEPT)
-        compose.onNodeWithTag(Tags.EXCHANGE_ACCEPT).performClick()
+        // The pager asks, on the radar: tapping it accepts.
+        val asker = runBlocking { withTimeout(TIMEOUT) { runtime.meet.first { it?.askers?.isNotEmpty() == true } } }!!.askers.first()
+        val device = hasTestTag(Tags.MEET_DEVICE) and SemanticsMatcher.expectValue(MeetDeviceId, asker)
+        compose.waitUntil(TIMEOUT) { compose.onAllNodes(device, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(device, useUnmergedTree = true).performClick()
         waitForTag(Tags.EXCHANGE_SAME)
         val before = runtime.meet.value!!.exchange as MeetExchange.Comparing
         val shown = text(Tags.EXCHANGE_CODE)
 
-        // A real rotation, both ways.
-        for (orientation in listOf(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)) {
-            scenario.onActivity { it.requestedOrientation = orientation }
-            // Let the recreation land before asking Compose anything: waiting
-            // for idle across it can hang the test framework, not the app.
-            val wanted = if (orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
-            val deadline = System.currentTimeMillis() + TIMEOUT
-            while (true) {
-                var now = Configuration.ORIENTATION_UNDEFINED
-                scenario.onActivity { now = it.resources.configuration.orientation }
-                if (now == wanted) break
-                if (System.currentTimeMillis() >= deadline) fail("orientation never became $wanted")
-                Thread.sleep(100)
+        // A real rotation, both ways: the display turned, as a person turns the device. An
+        // app's own orientation request is ignored on a large screen (Android 16).
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        // The rotation is the device's, not the activity's: always given back, however the test ends.
+        try {
+            for (rotation in listOf(UiAutomation.ROTATION_FREEZE_90, UiAutomation.ROTATION_FREEZE_0)) {
+                var was = Configuration.ORIENTATION_UNDEFINED
+                scenario.onActivity { was = it.resources.configuration.orientation }
+                automation.setRotation(rotation)
+                // Let the recreation land before asking Compose anything: waiting
+                // for idle across it can hang the test framework, not the app.
+                val deadline = System.currentTimeMillis() + TIMEOUT
+                while (true) {
+                    var now = Configuration.ORIENTATION_UNDEFINED
+                    scenario.onActivity { now = it.resources.configuration.orientation }
+                    if (now != was) break
+                    if (System.currentTimeMillis() >= deadline) fail("the orientation never left $was")
+                    Thread.sleep(100)
+                }
+                Thread.sleep(SETTLE_MS)
+                waitForTag(Tags.EXCHANGE_SAME)
+                // The Peers list beside the exchange only at 840 dp wide and 480 dp tall (D24): a phone
+                // on its side has the rail and one pane; a tablet keeps both panes either way up.
+                assertEquals(twoPanes(scenario), present(Tags.PEERS_ROOT))
+                val after = runtime.meet.value!!.exchange as MeetExchange.Comparing
+                assertEquals("the same attempt", before.code, after.code)
+                // The same device; its nearness is live, so it may move meanwhile.
+                assertEquals(before.device.id, after.device.id)
+                assertEquals(before.device.model, after.device.model)
+                assertEquals(before.device.colorRgb, after.device.colorRgb)
+                assertEquals(shown, text(Tags.EXCHANGE_CODE))
+                assertEquals(ExchangeCode.grouped(before.code), shown.filter { it.isDigit() || it == ' ' })
             }
-            Thread.sleep(SETTLE_MS)
-            waitForTag(Tags.EXCHANGE_SAME)
-            val after = runtime.meet.value!!.exchange as MeetExchange.Comparing
-            assertEquals("the same attempt", before.code, after.code)
-            // The same device; its nearness is live, so it may move meanwhile.
-            assertEquals(before.device.id, after.device.id)
-            assertEquals(before.device.model, after.device.model)
-            assertEquals(before.device.colorRgb, after.device.colorRgb)
-            assertEquals(shown, text(Tags.EXCHANGE_CODE))
-            assertEquals(ExchangeCode.grouped(before.code), shown.filter { it.isDigit() || it == ' ' })
-        }
 
-        // And it still finishes.
-        compose.onNodeWithTag(Tags.EXCHANGE_SAME).performClick()
-        waitForTag(Tags.PEER_PAGE)
-        scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
-        scenario.close()
+            // And it still finishes.
+            compose.onNodeWithTag(Tags.EXCHANGE_SAME).performClick()
+            waitForTag(Tags.PEER_PAGE)
+        } finally {
+            automation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+            scenario.close()
+        }
     }
 
     private companion object {

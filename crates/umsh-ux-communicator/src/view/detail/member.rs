@@ -1,7 +1,7 @@
-//! The member who sent a channel message, or the unsaved peer of a direct
-//! chat. A channel message carries only a hint of its sender, so until their
-//! identity is known the page offers to ask the channel for it; once it is,
-//! it offers to message them and to save them as a peer. Clear messages
+//! The member who sent a group message: a group message only claims its
+//! sender. It carries only a hint of them, so until their identity is known
+//! the page offers to ask the group for it; once it is, it offers to message
+//! them, to open their own page, and to save them as a peer. Clear messages
 //! asks to confirm. Backspace, and the header's arrow, go back.
 
 use core::fmt::Write;
@@ -19,7 +19,7 @@ use crate::{font, theme};
 const ADDRESS: u32 = 22;
 const INSET: u32 = 10;
 
-/// `member`, heard in the channel named `channel`, or the peer of a direct
+/// `member`, heard in the group named `group`, or the peer of a direct
 /// chat where there is none. `requested` says their identity has been asked
 /// for; `confirm`, that Clear messages is asking to be confirmed.
 #[inline(never)]
@@ -29,18 +29,18 @@ pub(super) fn view(
     member: &Member,
     requested: bool,
     confirm: Option<Ask>,
-    channel: Option<&str>,
+    group: Option<&str>,
 ) {
     let m = state.metrics();
     let messages = state.shown_messages();
     let known = member.address.is_some();
     let mut heard: String<48> = String::new();
-    _ = match (channel, member.heard.is_empty()) {
-        (Some(channel), _) => write!(heard, "Heard in {channel} \u{B7} {}", member.heard),
+    _ = match (group, member.heard.is_empty()) {
+        (Some(group), _) => write!(heard, "Heard in {group} \u{B7} {}", member.heard),
         (None, false) => write!(heard, "Heard {} ago", member.heard),
         (None, true) => Ok(()),
     };
-    let title = if channel.is_some() { "Member" } else { "Peer" };
+    let title = if group.is_some() { "Member" } else { "Peer" };
     page(ui, m, title, State::back, |ui| {
         detail_head(
             ui,
@@ -63,11 +63,13 @@ pub(super) fn view(
             .pad_left(INSET)
             .fill_width();
         }
-        // A channel message only claims its sender.
-        if channel.is_some() {
-            form::warning(ui, m, "Anyone in the channel could have sent this.");
+        // A group message only claims its sender.
+        if group.is_some() {
+            form::warning(ui, m, "Anyone in the group could have sent this.");
         }
-        if !known {
+        // Only saved peers are reached, but the one just met may be saved.
+        let reach = state.can_reach_member(member);
+        if !known && reach {
             Row::new("Request identity", keys::REQUEST_IDENTITY)
                 .end(if requested {
                     End::Value(Value::Text("Requested"))
@@ -77,13 +79,20 @@ pub(super) fn view(
                 .show(ui, m)
                 .on_press(State::request_identity);
         }
-        if known {
+        if known && reach {
             Row::new("Message", keys::MESSAGE_MEMBER)
                 .end(End::Chevron)
                 .show(ui, m)
                 .on_press(State::message_member);
         }
-        if known && !member.saved {
+        // Elsewhere this page stands in for one that could not be had.
+        if known && group.is_some() {
+            Row::new("Open peer", keys::MEMBER_OPEN_PEER)
+                .end(End::Chevron)
+                .show(ui, m)
+                .on_press(State::open_member_peer);
+        }
+        if known && !member.saved && state.may_save(member) {
             Row::new("Save peer", keys::SAVE_PEER)
                 .show(ui, m)
                 .on_press(State::save_member);

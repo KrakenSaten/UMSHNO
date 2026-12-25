@@ -90,6 +90,9 @@ final class ManageDeviceModel: ManagedDeviceObserver {
 
     var card: UlcpDeviceCardRecord? { snapshot.card }
     var cardAsOf: Date? { snapshot.cardAsOfMs.map(Date.init(storeMilliseconds:)) }
+    /// The node this device is the companion radio of. Nothing once the
+    /// device is leaving UMSH, when what it last said no longer holds.
+    var companionHost: MobileCompanionHostRecord? { enteredDfu ? nil : snapshot.companionHost }
     var alert: RadioAlertState { RadioAlertState(snapshot.alert) }
     var isBusy: Bool { snapshot.busy }
     var enteredDfu: Bool { snapshot.enteredDfu }
@@ -198,6 +201,10 @@ final class ManageDeviceModel: ManagedDeviceObserver {
     }
     func clearBluetoothPairings() async {
         await forward { try await $0.clearBluetoothPairings() }
+    }
+    /// Empty removes the PIN. Never logged or kept.
+    func setLimitsPin(_ pin: String) async -> MobileManagementOutcome {
+        await forward { try await $0.setLimitsPin(pin: pin) }
     }
     func factoryReset() async {
         guard !isBusy else { return }

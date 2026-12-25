@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.LocaleList
 import android.os.StrictMode
@@ -293,6 +294,7 @@ open class UmshApplication : Application() {
             hideOnLockScreen = { coreHost.preferences.hideLockScreenContents.first() },
             openConversation = { address -> MainActivity.conversationIntent(this, address) },
             openPeer = { address -> MainActivity.peerIntent(this, address) },
+            openRequests = { MainActivity.requestsIntent(this) },
         )
         notifier.watchProcess()
         coreHost = makeHost(appPaths())
@@ -336,12 +338,15 @@ open class UmshApplication : Application() {
         )
     }
 
-    /** A per-app language change reaches the channels' names here; a system one, by broadcast too. */
+    /** A per-app language change reaches the channels' names and the shown notifications here; a system one, by broadcast too. */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (newConfig.locales != channelLocales) {
             channelLocales = newConfig.locales
             NotificationChannels.ensure(this)
+            // The running radio service's notification says nothing new until its state changes.
+            if (::radioService.isInitialized) radioService.repostNotification()
+            notifier.relabel()
         }
     }
 
@@ -379,13 +384,17 @@ open class UmshApplication : Application() {
         RadioPresence(presenceObservations(), preferences.radioRegistry.bound, preferredStrategy, scope + Dispatchers.Default)
     }
 
+    /** Phone or tablet, decided at the first runtime's start and kept for the process (D27). */
+    private val platformModel = PlatformModel(
+        hasHinge = { packageManager.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE) },
+        smallestWidthDp = { resources.configuration.smallestScreenWidthDp },
+    )
+
     private fun makeHost(paths: AppPaths) = AppCoreHost(
         paths = paths,
         vaults = KeystoreVaults(paths),
         preferences = AppPreferences(paths.preferences, CoroutineScope(Dispatchers.IO + SupervisorJob())),
-        platformModel = {
-            if (resources.configuration.smallestScreenWidthDp >= TABLET_WIDTH_DP) TABLET_MODEL else PHONE_MODEL
-        },
+        platformModel = { platformModel.value },
         clock = Clock.systemDefaultZone(),
         foregroundSignals = foregroundSignals,
         stagingAvailable = BuildConfig.DEBUG,
@@ -406,12 +415,5 @@ open class UmshApplication : Application() {
         StrictMode.setVmPolicy(
             StrictMode.VmPolicy.Builder().detectAll().penaltyLog().build(),
         )
-    }
-
-    private companion object {
-        /** `docs/hardware/platforms.json`: Android phone and tablet. */
-        const val PHONE_MODEL: UShort = 65026u
-        const val TABLET_MODEL: UShort = 65027u
-        const val TABLET_WIDTH_DP = 600
     }
 }

@@ -18,8 +18,8 @@
 //! A stored value its field cannot hold is handled by what the field is,
 //! never by wrapping it into range:
 //!
-//! - A row whose identity cannot be read (a channel ID that is not a UUID,
-//!   a kind this build does not know) is left out of a list.
+//! - A row whose identity cannot be read (a group record ID that is not a
+//!   UUID, a kind this build does not know) is left out of a list.
 //! - A count with bounds (a hop limit, a signal figure a repeater reported)
 //!   saturates at them.
 //! - An optional figure or reference (a message's wire coordinates, what
@@ -31,19 +31,20 @@ use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-mod channels;
 mod chat;
 mod chat_batch;
 mod claimed_radios;
 mod conversations;
+mod gaps;
+mod groups;
 mod management;
 mod peers;
 mod repeaters;
+mod requests;
 mod routes;
 mod staging;
 mod transcript;
 
-pub use channels::{MobileStoredChannelKind, MobileStoredChannelRecord};
 pub use chat::{
     MobileStoredChatDeliveryFailureRecord, MobileStoredChatDeliveryState,
     MobileStoredChatMessageRefRecord, MobileStoredChatNotificationTargetRecord,
@@ -53,9 +54,10 @@ pub(crate) use chat_batch::{ChatBatchContext, ChatBatchEffects};
 pub use chat_batch::{MobileChatChangesRecord, MobileChatNotificationRecord};
 pub use claimed_radios::{MobileStoredClaimedRadioRecord, claimed_radio_lapse_ms};
 pub use conversations::{
-    MobileApplicationRecords, MobileStoredChannelConversationRecord,
-    MobileStoredConversationPreviewRecord, MobileStoredDirectConversationRecord,
+    MobileApplicationRecords, MobileStoredConversationPreviewRecord,
+    MobileStoredDirectConversationRecord, MobileStoredGroupConversationRecord,
 };
+pub use groups::{MobileStoredGroupKind, MobileStoredGroupRecord};
 pub(crate) use management::MobileStoredManagementCardRecord;
 pub use peers::{
     MobilePeerUpsertRecord, MobileStoredNodeKind, MobileStoredNodeRecord, MobileStoredSystemRole,
@@ -64,13 +66,15 @@ pub use repeaters::{
     MobileStoredPeerRepeaterEntryRecord, MobileStoredPeerRepeaterListingRecord,
     MobileStoredPeerRepeaterReportRecord,
 };
+pub use requests::MobileStoredMessageRequestRecord;
 pub use routes::MobileStoredManualRouteRecord;
 pub use staging::{
     MobileStagedChatMessageRecord, MobileStagedChatReactionRecord, MobileStagedChatRegarding,
 };
 pub use transcript::{
-    MobileStoredChatCursorRecord, MobileStoredChatMessagePageRecord, MobileStoredChatMessageRecord,
-    MobileStoredChatPartsRecord, MobileStoredChatQuoteRecord, MobileStoredChatQuotedMessageRecord,
+    MobileStoredChatCursorRecord, MobileStoredChatGap, MobileStoredChatMessagePageRecord,
+    MobileStoredChatMessageRecord, MobileStoredChatPartsRecord, MobileStoredChatPiece,
+    MobileStoredChatQuoteRecord, MobileStoredChatQuotedMessageRecord,
     MobileStoredChatReactionRecord, MobileStoredChatReceptionRecord, MobileStoredChatRepeatsRecord,
 };
 
@@ -233,6 +237,26 @@ const MIGRATIONS: &[Migration] = &[
         version: 34,
         sql: include_str!("migration_v34.sql"),
     },
+    Migration {
+        version: 35,
+        sql: include_str!("migration_v35.sql"),
+    },
+    Migration {
+        version: 36,
+        sql: include_str!("migration_v36.sql"),
+    },
+    Migration {
+        version: 37,
+        sql: include_str!("migration_v37.sql"),
+    },
+    Migration {
+        version: 38,
+        sql: include_str!("migration_v38.sql"),
+    },
+    Migration {
+        version: gaps::GAPS_VERSION,
+        sql: include_str!("migration_v39.sql"),
+    },
 ];
 
 /// How long a statement waits on another connection's lock before failing.
@@ -252,8 +276,8 @@ pub enum MobileStoreError {
     UnsupportedSchema { version: i64 },
     /// The record an update names does not exist.
     RecordNotFound,
-    /// An argument is not in the form the store keeps: a channel ID that is
-    /// not a UUID, a repeater hint that is not two octets.
+    /// An argument is not in the form the store keeps: a group record ID
+    /// that is not a UUID, a repeater hint that is not two octets.
     InvalidArgument,
     /// SQLite refused an operation, or a row did not read as its columns
     /// are declared.
@@ -334,6 +358,11 @@ impl MobileAppStore {
         openable_version(&connection, ladder_top(MIGRATIONS))?;
         configure(&connection)?;
         migrate(&mut connection, MIGRATIONS)?;
+        // What a build with no quota kept, or one with a larger one, is
+        // held to this one's.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        requests::sweep_requests(&transaction)?;
+        transaction.commit()?;
         Ok(Arc::new(Self {
             connection: Mutex::new(connection),
         }))
@@ -496,6 +525,9 @@ fn migrate(connection: &mut Connection, ladder: &[Migration]) -> Result<i64, Mob
     {
         debug_assert_eq!(step.version, version + 1, "migrations must be consecutive");
         transaction.execute_batch(step.sql)?;
+        if step.version == gaps::GAPS_VERSION {
+            gaps::unmark(&transaction)?;
+        }
         version = step.version;
     }
     // A database already current is left unwritten: the transaction rolls

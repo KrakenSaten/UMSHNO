@@ -190,8 +190,10 @@ async fn interface(
     let mut directions = node.directions();
     #[cfg(feature = "board-tdeck")]
     crate::board_input::set_directions(directions);
-    // How held keys repeat, as last set.
-    #[cfg(feature = "board-tlora-pager")]
+    // How held keys repeat, as last set. The Pager's keyboard takes it
+    // now; the T-Deck's keeps its own, which the interface takes up once
+    // it is read, so the setting goes to it only when it changes.
+    #[cfg(any(feature = "board-tlora-pager", feature = "board-tdeck"))]
     let mut key_repeat = node.keyboard().repeat;
     #[cfg(feature = "board-tlora-pager")]
     crate::board_input::set_key_repeat(key_repeat);
@@ -212,8 +214,20 @@ async fn interface(
     // When the clock next turns to a new minute, for the strip's time and
     // the ages counted to it. Setting the clock is waited on apart.
     let mut minute = next_minute();
+    // Whether the interface was locked when last looked at, for the GNSS
+    // task to seek the time on each unlock.
+    #[cfg(feature = "gnss-seeks-time")]
+    let mut was_locked = app.state().lock.locked;
 
     loop {
+        #[cfg(feature = "gnss-seeks-time")]
+        {
+            let locked = app.state().lock.locked;
+            if was_locked && !locked {
+                crate::seek_time();
+            }
+            was_locked = locked;
+        }
         let config = attention_config(app.state().lock.locked, node.auto_lock());
         if attention.config() != config {
             attention.set_config(config);
@@ -275,8 +289,12 @@ async fn interface(
                 // of touch moves takes one layout.
                 let began = Instant::now();
                 let mut next = Some(first);
+                // Letting go of what lost input held is no one's doing,
+                // and lights nothing.
+                let mut used = false;
                 while let Some(input) = next {
                     next = INPUT.try_receive().ok();
+                    used |= input != Input::LetGo;
                     input::apply_before(app, input, next.as_ref(), now());
                 }
                 costs.stepped(Instant::now() - began);
@@ -289,8 +307,10 @@ async fn interface(
                 // button does.
                 if app.state().lock.wants_dark() {
                     app.state_mut().lock_control(&mut attention, now())
-                } else {
+                } else if used {
                     attention.wake(now())
+                } else {
+                    None
                 }
             }
             Either4::Second(Either3::First(())) => attention.wake(now()),
@@ -386,12 +406,41 @@ async fn interface(
         if let Some(lit) = crate::board_input::switched_light() {
             app.state_mut().set_keyboard_light(lit);
         }
+        #[cfg(feature = "board-tdeck")]
+        if let Some(kept) = crate::board_input::kept_key_repeat() {
+            app.state_mut().set_key_repeat(kept);
+        }
         // The gauge is read in detail only while its page is in view.
         #[cfg(feature = "board-tlora-pager")]
         pager::set_battery_details_visible(lit && app.state().battery_shown());
         let battery = battery_reading();
         if app.state().battery_changes(&battery) {
             app.state_mut().battery(battery, now());
+        }
+        // Gauge setup the Battery screen asked for goes to the board first,
+        // so that what it says next is the setup under way.
+        #[cfg(feature = "board-tlora-pager")]
+        {
+            if let Some(anew) = app.state_mut().untracked().take_gauge_setup() {
+                pager::set_up_gauge(anew);
+            }
+            if let Some(mode) = app.state_mut().untracked().take_charge_mode() {
+                pager::set_charge_mode(mode);
+            }
+            if let Some(over_custom) = app.state_mut().untracked().take_profile_apply() {
+                pager::apply_gauge_profile(over_custom);
+            }
+            if app.state_mut().untracked().take_capacity_reset() {
+                pager::reset_gauge_capacity();
+            }
+            let setup = gauge_setup();
+            if app.state().gauge_setup != setup {
+                app.state_mut().gauge_setup = setup;
+            }
+            let control = pager::battery_control();
+            if app.state().battery_control != control {
+                app.state_mut().battery_control = control;
+            }
         }
         // Taken in while the panel is still dark, so that a message
         // arriving then is listed for the screen it wakes to.
@@ -425,6 +474,13 @@ async fn interface(
         if node.keyboard().repeat != key_repeat {
             key_repeat = node.keyboard().repeat;
             crate::board_input::set_key_repeat(key_repeat);
+        }
+        #[cfg(feature = "board-tdeck")]
+        if node.keyboard().repeat != key_repeat {
+            key_repeat = node.keyboard().repeat;
+            if let Some(repeat) = key_repeat {
+                crate::board_input::ask_key_repeat(repeat);
+            }
         }
         match transition {
             Some(Transition::Woke) => {
@@ -625,10 +681,25 @@ fn battery_reading() -> BatteryReading {
                 minutes_to_empty: gauge.minutes_to_empty,
                 minutes_to_full: gauge.minutes_to_full,
                 temperature_dk: gauge.temperature_dk,
+                average_drain_ma: pager::average_drain_ma(),
             }
         }),
         #[cfg(not(feature = "board-tlora-pager"))]
         gauge: None,
+    }
+}
+
+/// Gauge setup, as the board offers it.
+#[cfg(feature = "board-tlora-pager")]
+fn gauge_setup() -> umsh_ux_communicator::model::GaugeSetup {
+    use umsh_ux_communicator::model::GaugeSetup;
+    match pager::gauge_offer() {
+        None => GaugeSetup::None,
+        Some(offer) if offer.working => GaugeSetup::Working,
+        Some(offer) => GaugeSetup::Offered {
+            keeps_learning: offer.keeps_learning,
+            failed: offer.failed,
+        },
     }
 }
 
@@ -918,10 +989,10 @@ const PHASES: usize = 6;
 
 /// What the stack's report calls each screen.
 #[cfg(feature = "debug-log")]
-const SCREENS: [&str; 25] = [
+const SCREENS: [&str; 27] = [
     "chats", "find", "peers", "device", "conv", "menu", "resend", "details", "member", "peer",
-    "page", "setup", "address", "join", "lock", "share", "nearby", "exchange", "channel", "route",
-    "ping", "wifi", "listing", "map", "move",
+    "page", "setup", "address", "join", "lock", "share", "nearby", "exchange", "group", "route",
+    "ping", "wifi", "listing", "map", "move", "requests", "pfs",
 ];
 
 /// The screen `state` shows, as an index into [`SCREENS`].
@@ -967,12 +1038,14 @@ fn screen(state: &State) -> usize {
         Screen::ShareContact { .. } => 15,
         Screen::Nearby { .. } => 16,
         Screen::Exchange { .. } => 17,
-        Screen::Channel { .. } => 18,
+        Screen::Group { .. } => 18,
         Screen::Route { .. } => 19,
         Screen::Ping { .. } => 20,
         Screen::Neighbors { .. } => 22,
         Screen::Map { map, .. } if map.moving => 24,
         Screen::Map { .. } => 23,
+        Screen::Requests { .. } => 25,
+        Screen::Pfs { .. } => 26,
     }
 }
 

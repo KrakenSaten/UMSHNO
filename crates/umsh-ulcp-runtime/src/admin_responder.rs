@@ -23,7 +23,7 @@ use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, RawMutex};
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 
-use umsh_core::{ChannelKey, PayloadType, PublicKey};
+use umsh_core::{GroupKey, PayloadType, PublicKey};
 use umsh_hal::CounterStore;
 use umsh_mac::SendOptions;
 use umsh_node::ReceivedPacketRef;
@@ -191,6 +191,13 @@ fn authorize(from: &[u8; 32]) -> Option<bool> {
     })
 }
 
+/// Whether `key` may manage this device over the mesh: a listed
+/// administrator, or the host identity.
+#[cfg(feature = "communicator")]
+pub(crate) fn administers(key: &[u8; 32]) -> bool {
+    authorize(key).is_some()
+}
+
 /// Decide whether an arriving packet is a Node Management Request this
 /// device will act on (`device_adapter::admit`), and queue it if so.
 ///
@@ -268,7 +275,7 @@ pub async fn responder_loop<CS: CounterStore + 'static, M: RawMutex + 'static>(
         let sent = respond(
             &node,
             &admitted.from,
-            admitted.channel,
+            admitted.group,
             admitted.ack_mic,
             &out[..len],
             completion,
@@ -330,7 +337,7 @@ async fn serve<M: RawMutex + 'static>(
 async fn respond<CS: CounterStore + 'static>(
     node: &DeviceNode<CS>,
     to: &[u8; 32],
-    channel: Option<ChannelKey>,
+    group: Option<GroupKey>,
     ack_mic: Option<[u8; 4]>,
     payload: &[u8],
     completion: Option<ReplyCompletion>,
@@ -349,7 +356,7 @@ async fn respond<CS: CounterStore + 'static>(
             return false;
         }
         let Ok(ticket) = node
-            .send_response_tracked(&PublicKey(*to), channel, &wire, ack_mic)
+            .send_response_tracked(&PublicKey(*to), group, &wire, ack_mic)
             .await
         else {
             return false;
@@ -371,7 +378,7 @@ async fn respond<CS: CounterStore + 'static>(
         ..SendOptions::default()
     };
     if node
-        .send_response(&PublicKey(*to), channel, &wire, options)
+        .send_response(&PublicKey(*to), group, &wire, options)
         .await
         .is_err()
     {

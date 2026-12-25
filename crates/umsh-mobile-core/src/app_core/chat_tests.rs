@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::chat::{REVISE_WINDOW_MS, reaction_body, reaction_from_body};
+use super::chat::{ANSWER_WINDOW_MS, REVISE_WINDOW_MS, reaction_body, reaction_from_body};
 use super::test_support::{Core, NOW_MS, identity};
 use super::worker::TestHooks;
 use super::{
@@ -28,26 +28,26 @@ fn address_of(seed: u8) -> String {
     identity(seed).public_identity().canonical_address
 }
 
-/// The conversation address a name's channel is kept under.
-fn named_address(name: &str) -> String {
-    let key = crate::inspect_channel_name(name.to_owned()).unwrap().key;
-    crate::channel_conversation_address(key).unwrap()
+/// The conversation address a Public Group is kept under.
+fn public_group_address(name: &str) -> String {
+    let key = crate::inspect_group_name(name.to_owned()).unwrap().key;
+    crate::group_conversation_address(key).unwrap()
 }
 
 /// `EMERGENCY`'s conversation, opened.
 async fn emergency(core: &Core, owner: &str) -> String {
     let id = core
         .store
-        .channels(owner.to_owned())
+        .groups(owner.to_owned())
         .unwrap()
         .into_iter()
-        .find(|channel| channel.canonical_name.as_deref() == Some("emergency"))
+        .find(|group| group.canonical_name.as_deref() == Some("emergency"))
         .unwrap()
         .id;
     // Through the store, which needs no key.
-    let address = named_address("emergency");
+    let address = public_group_address("emergency");
     core.store
-        .ensure_channel_conversation(owner.to_owned(), id, address.clone(), NOW_MS)
+        .ensure_group_conversation(owner.to_owned(), id, address.clone(), NOW_MS)
         .unwrap();
     address
 }
@@ -372,32 +372,6 @@ async fn a_send_whose_caller_stopped_waiting_still_lands() {
 }
 
 #[tokio::test]
-async fn a_send_whose_counters_were_not_saved_counts_as_sent() {
-    // The radio airs what it is given: a frame it refused would be
-    // undelivered whatever the counters did.
-    let (options, hooks) = hooked();
-    hooks.air_without_driver.store(true, Ordering::Relaxed);
-    let (core, owner, peer) = running_with(options).await;
-    attached(&core).await;
-    faults(&core)
-        .await
-        .counters_unsaved
-        .store(true, Ordering::Relaxed);
-    core.core
-        .send_chat(peer.clone(), typed("hello"), Some("hello".into()))
-        .await
-        .unwrap();
-    assert_eq!(draft(&core, &owner, &peer), "");
-    let sent = messages(&core, &owner, &peer);
-    assert_eq!(sent.len(), 1);
-    assert_ne!(
-        sent[0].delivery_state,
-        Some(MobileStoredChatDeliveryState::Undelivered),
-        "not recorded as never sent"
-    );
-}
-
-#[tokio::test]
 async fn a_draft_only_rides_what_the_composer_submits() {
     let (core, _, peer) = running().await;
     let message = Row::default().reference();
@@ -422,7 +396,7 @@ async fn a_draft_only_rides_what_the_composer_submits() {
 #[tokio::test]
 async fn drafts_are_kept_by_address_for_both_kinds() {
     let (core, owner, peer) = running().await;
-    let public = named_address("public");
+    let public = public_group_address("public");
     for address in [&peer, &public] {
         core.core
             .save_draft(address.clone(), "first".into())
@@ -456,7 +430,7 @@ async fn drafts_are_kept_by_address_for_both_kinds() {
     );
     assert_eq!(
         core.core
-            .save_draft(named_address("not joined"), "x".into())
+            .save_draft(public_group_address("not joined"), "x".into())
             .await,
         Err(MobileAppError::NotFound)
     );
@@ -652,7 +626,7 @@ async fn emergency_refuses_before_its_warning_and_before_the_radio() {
         assert_eq!(answer, Err(MobileAppError::EmergencyNotCertified));
     }
     // Public is never gated.
-    for answer in gated(&core, &named_address("public")).await {
+    for answer in gated(&core, &public_group_address("public")).await {
         assert_ne!(answer, Err(MobileAppError::EmergencyNotCertified));
     }
     core.core.poll_changes();
@@ -731,7 +705,7 @@ fn agreement_needed(core: &Core, address: &str) -> bool {
     core.core
         .state(true)
         .unwrap()
-        .channel_conversations
+        .group_conversations
         .into_iter()
         .find(|conversation| conversation.conversation_address == address)
         .unwrap()
@@ -794,7 +768,7 @@ async fn each_send_there_keeps_it_another_day() {
     core.core.poll_changes();
     // A send elsewhere does not count.
     core.core
-        .send_chat(named_address("public"), typed("hello"), None)
+        .send_chat(public_group_address("public"), typed("hello"), None)
         .await
         .unwrap();
     core.clock
@@ -828,7 +802,7 @@ async fn a_resend_there_keeps_it_another_day() {
     assert!(core.core.status().unwrap().emergency_certified);
 }
 
-/// Asking who sent there keeps it too: the request goes out over the channel.
+/// Asking who sent there keeps it too: the request goes out over the group.
 #[tokio::test]
 async fn an_identity_request_there_keeps_it_another_day() {
     let (core, owner, _) = running().await;
@@ -1000,7 +974,7 @@ async fn what_a_row_allows() {
         "delivered"
     );
     // Another conversation's row is not this one's.
-    let public = named_address("public");
+    let public = public_group_address("public");
     assert_eq!(
         core.core
             .send_chat(
@@ -1211,7 +1185,7 @@ async fn missing_messages_no_session_holds_resolve_unavailable() {
     let staged = gap("staging-direct", 1).insert(&core, &owner, &peer);
     let earlier = gap("8", 2).insert(&core, &owner, &peer);
     // Another conversation's gap is passed over.
-    let public = named_address("public");
+    let public = public_group_address("public");
     let elsewhere = gap("8", 3).insert(&core, &owner, &public);
     core.core.poll_changes();
     core.core
@@ -1295,6 +1269,7 @@ async fn the_share_link_is_signed_with_the_stored_name_and_no_location() {
             beacon_flood_hops: 0,
             location_precision: Some(4),
             test_message_alerts: false,
+            refuse_strangers: false,
         })
         .await
         .unwrap();
@@ -1375,10 +1350,22 @@ fn every_spelling_ios_read_reads_as_the_same_emote() {
 }
 
 #[test]
-fn a_reaction_goes_as_its_token() {
-    assert_eq!(reaction_body(&MobileReaction::Heart).as_deref(), Some("<3"));
+fn an_emote_goes_as_its_token_and_a_picked_emoji_as_itself() {
+    use MobileReaction::*;
+    for (emote, token) in [
+        (Heart, "<3"),
+        (ThumbsUp, "+1"),
+        (ThumbsDown, "-1"),
+        (Laugh, "ha"),
+        (Exclaim, "!"),
+        (Question, "?"),
+    ] {
+        assert_eq!(reaction_body(&emote).as_deref(), Some(token));
+    }
     for (cluster, body) in [
-        ("\u{2764}\u{fe0f}", Some("<3")),
+        ("\u{2764}\u{fe0f}", Some("\u{2764}\u{fe0f}")),
+        ("\u{1f923}", Some("\u{1f923}")),
+        ("\u{1f44d}\u{1f3fd}", Some("\u{1f44d}\u{1f3fd}")),
         ("\u{1f525}\u{1f525}", Some("\u{1f525}")),
         ("", None),
     ] {
@@ -1510,6 +1497,40 @@ async fn the_revise_window_takes_its_last_instant() {
         actions_of(&core, &peer, &failed).resend,
         Some(MobileAppResent::AsNew)
     );
+}
+
+#[tokio::test]
+async fn the_offer_to_ask_for_missing_parts_ends_with_its_window() {
+    let (core, owner, peer) = running().await;
+    let reference = Row {
+        outbound: false,
+        delivery_state: None,
+        ..Row::default()
+    }
+    .insert(&core, &owner, &peer);
+    rusqlite::Connection::open(core.directory.path().join("app.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE chat_message SET complete = 0, finalized = 1,
+                present_fragments = 1, fragment_count = 2, sender_address = ?",
+            [&peer],
+        )
+        .unwrap();
+    let read = || {
+        let page = core.core.transcript_newest(peer.clone(), 10).unwrap();
+        let mut messages = page.messages.into_iter();
+        messages
+            .find(|message| message.stored.reference == reference)
+            .unwrap()
+    };
+    let offered = read();
+    assert!(offered.actions.request_parts);
+    let until = offered.revise_until_ms.unwrap();
+    assert_eq!(until, offered.stored.created_at_ms + ANSWER_WINDOW_MS);
+    core.clock.set_wall(until);
+    let after = read();
+    assert!(!after.actions.request_parts);
+    assert_eq!(after.revise_until_ms, None);
 }
 
 /// `offered` holds exactly when the core did not refuse the row.
@@ -1846,32 +1867,25 @@ async fn sent(core: &Core, owner: &str, peer: &str) -> MobileStoredChatMessageRe
         .send_chat(peer.to_owned(), typed("Trailhead at noon"), None)
         .await
         .unwrap();
-    // Wait for the pipeline to fail it before marking it delivered: written
-    // first, the delivery state would be overwritten by the pipeline's
-    // failure landing after it, and the message would no longer take a
-    // reaction or a reply.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let message = loop {
-        let ours = messages(core, owner, peer)
-            .into_iter()
-            .find(|message| message.outbound)
-            .unwrap();
-        if matches!(
-            ours.delivery_state,
-            Some(
-                crate::store::MobileStoredChatDeliveryState::Failed
-                    | crate::store::MobileStoredChatDeliveryState::Undelivered
-            )
-        ) {
-            break ours.reference;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "never: the pipeline settles the message ({:?})",
-            ours.delivery_state
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    };
+    let message = messages(core, owner, peer)
+        .into_iter()
+        .find(|message| message.outbound)
+        .unwrap()
+        .reference;
+    // A late failure from the simulated radio would undo the acknowledgment.
+    until("the pipeline has failed the message", || {
+        messages(core, owner, peer).iter().any(|row| {
+            row.reference == message
+                && matches!(
+                    row.delivery_state,
+                    Some(
+                        MobileStoredChatDeliveryState::Failed
+                            | MobileStoredChatDeliveryState::Undelivered
+                    )
+                )
+        })
+    })
+    .await;
     rusqlite::Connection::open(core.directory.path().join("app.sqlite"))
         .unwrap()
         .execute(
@@ -1908,7 +1922,18 @@ async fn a_toggle_adds_withdraws_and_replaces() {
         Some("+1"),
         "another kind"
     );
-    assert_eq!(reactions_sent(&core), ["<3", "", "<3", "", "<3", "+1"]);
+    let thumb = MobileReaction::Other {
+        cluster: "\u{1f44e}".into(),
+    };
+    assert_eq!(
+        send(thumb).await.as_deref(),
+        Some("\u{1f44e}"),
+        "a picked emoji, not its token"
+    );
+    assert_eq!(
+        reactions_sent(&core),
+        ["<3", "", "<3", "", "<3", "+1", "\u{1f44e}"]
+    );
 }
 
 #[tokio::test]
@@ -1990,12 +2015,12 @@ async fn a_toggle_with_nothing_to_send_is_refused() {
 
 // --- Whether a conversation needs EMERGENCY's agreement. ---
 
-/// Each listed channel conversation's need for agreement.
+/// Each listed group conversation's need for agreement.
 fn needs_agreement(core: &Core) -> Vec<(String, bool)> {
     core.core
         .state(true)
         .unwrap()
-        .channel_conversations
+        .group_conversations
         .into_iter()
         .map(|conversation| {
             (
@@ -2010,7 +2035,7 @@ fn needs_agreement(core: &Core) -> Vec<(String, bool)> {
 async fn emergency_s_conversation_says_it_needs_agreement_until_given() {
     let (core, owner, _) = running().await;
     let emergency = emergency(&core, &owner).await;
-    let public = named_address("public");
+    let public = public_group_address("public");
     let expect = |needed: bool| {
         let mut needs = needs_agreement(&core);
         needs.sort();
@@ -2029,20 +2054,20 @@ async fn emergency_s_conversation_says_it_needs_agreement_until_given() {
     expect(true);
 }
 
-// --- Links to a well-known channel's key. ---
+// --- Links to a well-known group's key. ---
 
 #[test]
 fn a_key_link_to_emergency_reads_as_emergency() {
-    let emergency = crate::inspect_channel_name("EMERGENCY".into()).unwrap();
+    let emergency = crate::inspect_group_name("EMERGENCY".into()).unwrap();
     let link =
-        crate::format_channel_invitation(emergency.key.clone(), None, None, None, None).unwrap();
-    let preview = crate::inspect_channel_uri(link).unwrap();
-    assert_eq!(preview.kind, crate::ChannelKindRecord::NamedPublic);
+        crate::format_group_invitation(emergency.key.clone(), None, None, None, None).unwrap();
+    let preview = crate::inspect_group_uri(link).unwrap();
+    assert_eq!(preview.kind, crate::GroupKindRecord::Public);
     assert_eq!(preview.canonical_name.as_deref(), Some("emergency"));
     assert_eq!(preview.key, emergency.key);
-    let other = crate::format_channel_invitation(vec![7; 32], None, None, None, None).unwrap();
+    let other = crate::format_group_invitation(vec![7; 32], None, None, None, None).unwrap();
     assert_eq!(
-        crate::inspect_channel_uri(other).unwrap().kind,
-        crate::ChannelKindRecord::PrivateKey
+        crate::inspect_group_uri(other).unwrap().kind,
+        crate::GroupKindRecord::PrivateKey
     );
 }

@@ -4,11 +4,11 @@ import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import com.voria.umsh.R
 import com.voria.umsh.core.MobileNotificationEventRecord
-import com.voria.umsh.designsystem.ChannelNaming
+import com.voria.umsh.designsystem.GroupNaming
 import com.voria.umsh.designsystem.Glyphs
 import com.voria.umsh.designsystem.Graphemes
 import com.voria.umsh.models.AppStateSnapshot
-import com.voria.umsh.models.ChannelSummary
+import com.voria.umsh.models.GroupSummary
 import com.voria.umsh.models.DisplayNames
 import com.voria.umsh.models.PeerSummary
 import com.voria.umsh.services.mobilecore.RecordMapping
@@ -29,14 +29,14 @@ sealed interface NoteText {
 sealed interface NoteAvatar {
     data class Peer(val peer: PeerSummary) : NoteAvatar
 
-    data class Channel(val channel: ChannelSummary) : NoteAvatar
+    data class Group(val group: GroupSummary) : NoteAvatar
 
     data object None : NoteAvatar
 }
 
 /**
  * One conversation's notification: where it posts, what it is titled, and
- * whether it offers Reply. [group] is a channel's conversation.
+ * whether it offers Reply. [group] marks a group's conversation.
  */
 data class ConversationSpec(
     val address: String,
@@ -55,6 +55,9 @@ enum class NoticeKind(val id: Int) {
     DeliveryFailure(11),
     ReplyFailed(12),
     Heard(13),
+
+    /** Someone not yet accepted sent a message; one for all of them, under [NotificationText.REQUESTS_TAG]. */
+    Requests(14),
 }
 
 /** A notification to post, worded. */
@@ -67,32 +70,34 @@ sealed interface NotificationPlan {
         override val address: String get() = spec.address
     }
 
-    /** A notice about the conversation, deliberately unlike a message: no style, no Reply. */
+    /** A notice about the conversation, deliberately unlike a message: no style, no Reply. [text] null: a title alone. */
     data class Notice(
         override val address: String,
         val kind: NoticeKind,
         val channel: String,
         val title: NoteText,
-        val text: NoteText,
+        val text: NoteText?,
         val avatar: NoteAvatar,
     ) : NotificationPlan
 }
 
-/** The peers and channels a notification is worded from: one state read's. */
-class NotificationDirectory(val peers: Map<String, PeerSummary>, val channels: Map<String, ChannelSummary>) {
+/** The peers and groups a notification is worded from: one state read's. */
+class NotificationDirectory(val peers: Map<String, PeerSummary>, val groups: Map<String, GroupSummary>) {
     fun peer(address: String?): PeerSummary? = address?.let(peers::get)
 
-    fun channel(id: String?): ChannelSummary? = id?.let { channels[it.uppercase(Locale.ROOT)] }
+    fun group(id: String?): GroupSummary? = id?.let { groups[it.uppercase(Locale.ROOT)] }
 
-    /** Whether [event] names a peer or channel this directory does not hold yet. */
+    /** Whether [event] names a peer or group this directory does not hold yet. */
     fun misses(event: MobileNotificationEventRecord): Boolean = when (event) {
         is MobileNotificationEventRecord.Message ->
-            if (event.channelId != null) channel(event.channelId) == null else peer(event.conversation) == null
+            if (event.groupRecordId != null) group(event.groupRecordId) == null else peer(event.conversation) == null
         is MobileNotificationEventRecord.Summary ->
-            if (event.channelId != null) channel(event.channelId) == null else peer(event.conversation) == null
+            if (event.groupRecordId != null) group(event.groupRecordId) == null else peer(event.conversation) == null
         is MobileNotificationEventRecord.DeliveryFailure ->
-            if (event.channelId != null) channel(event.channelId) == null else peer(event.conversation) == null
+            if (event.groupRecordId != null) group(event.groupRecordId) == null else peer(event.conversation) == null
         is MobileNotificationEventRecord.PeerHeard -> peer(event.address) == null
+        // Names no one: it says nothing about who sent them.
+        is MobileNotificationEventRecord.Requests -> false
     }
 
     companion object {
@@ -103,7 +108,7 @@ class NotificationDirectory(val peers: Map<String, PeerSummary>, val channels: M
         } else {
             NotificationDirectory(
                 state.peers.associateBy { it.address },
-                state.channels.associateBy { it.id.uppercase(Locale.ROOT) },
+                state.groups.associateBy { it.id.uppercase(Locale.ROOT) },
             )
         }
     }
@@ -121,19 +126,23 @@ object NotificationText {
     /** A reaction has spent a third of the line saying who did what, and wraps rather than clipping to nothing. */
     const val REACTION_QUOTE_LIMIT = 48
 
+    /** The message requests' one notification's tag: not an address, so no conversation's. */
+    const val REQUESTS_TAG = "umsh.requests"
+
     /** The conversation [event] concerns: its notification's tag. */
     fun conversationOf(event: MobileNotificationEventRecord): String = when (event) {
         is MobileNotificationEventRecord.Message -> event.conversation
         is MobileNotificationEventRecord.Summary -> event.conversation
         is MobileNotificationEventRecord.DeliveryFailure -> event.conversation
         is MobileNotificationEventRecord.PeerHeard -> event.address
+        is MobileNotificationEventRecord.Requests -> REQUESTS_TAG
     }
 
     fun plan(event: MobileNotificationEventRecord, directory: NotificationDirectory, names: DisplayNames): NotificationPlan =
         when (event) {
             is MobileNotificationEventRecord.Message -> {
-                val spec = spec(event.conversation, event.channelId, directory, names, event.senderHandle)
-                val speaker = if (event.channelId != null) {
+                val spec = spec(event.conversation, event.groupRecordId, directory, names, event.senderHandle)
+                val speaker = if (event.groupRecordId != null) {
                     val known = directory.peer(event.senderAddress)
                     Speaker(
                         key = event.senderAddress,
@@ -154,7 +163,7 @@ object NotificationText {
                 }
             }
             is MobileNotificationEventRecord.Summary -> {
-                val spec = spec(event.conversation, event.channelId, directory, names, null)
+                val spec = spec(event.conversation, event.groupRecordId, directory, names, null)
                 NotificationPlan.Line(
                     spec,
                     Speaker(if (spec.group) null else spec.address, spec.title, spec.avatar),
@@ -163,7 +172,7 @@ object NotificationText {
                 )
             }
             is MobileNotificationEventRecord.DeliveryFailure -> {
-                val spec = spec(event.conversation, event.channelId, directory, names, null)
+                val spec = spec(event.conversation, event.groupRecordId, directory, names, null)
                 NotificationPlan.Notice(
                     address = event.conversation,
                     kind = NoticeKind.DeliveryFailure,
@@ -187,6 +196,15 @@ object NotificationText {
                     avatar = peer?.let(NoteAvatar::Peer) ?: NoteAvatar.None,
                 )
             }
+            // Nothing a request's sender wrote or called themselves: anyone can mint a key.
+            is MobileNotificationEventRecord.Requests -> NotificationPlan.Notice(
+                address = REQUESTS_TAG,
+                kind = NoticeKind.Requests,
+                channel = NotificationChannels.REQUESTS,
+                title = NoteText.Plural(R.plurals.notif_message_requests, event.count.toInt()),
+                text = null,
+                avatar = NoteAvatar.None,
+            )
         }
 
     /** A notice that a reply typed into a notification did not go out; [saved] in the draft. */
@@ -202,28 +220,28 @@ object NotificationText {
 
     /**
      * Where a conversation's notification posts and what it is titled. A
-     * channel not read yet is titled "New message", as on iOS; a peer not
+     * group not read yet is titled "New message", as on iOS; a peer not
      * read yet by the name its message carried, else "Unnamed node".
      */
     fun spec(
         address: String,
-        channelId: String?,
+        groupRecordId: String?,
         directory: NotificationDirectory,
         names: DisplayNames,
         senderHandle: String?,
     ): ConversationSpec {
-        if (channelId != null) {
-            val channel = directory.channel(channelId)
-            val emergency = channel?.canonicalName == ChannelNaming.EMERGENCY
+        if (groupRecordId != null) {
+            val summary = directory.group(groupRecordId)
+            val emergency = summary?.canonicalName == GroupNaming.EMERGENCY
             return ConversationSpec(
                 address = address,
-                channel = if (emergency) NotificationChannels.EMERGENCY else NotificationChannels.CHANNELS,
-                title = channel?.let { NoteText.Plain(names.channel(it)) } ?: NoteText.Res(R.string.notification_public_title),
+                channel = if (emergency) NotificationChannels.EMERGENCY else NotificationChannels.GROUPS,
+                title = summary?.let { NoteText.Plain(names.group(it)) } ?: NoteText.Res(R.string.notification_public_title),
                 group = true,
                 // A reply from a notification would skip EMERGENCY's warning,
                 // which only the thread shows.
                 offersReply = !emergency,
-                avatar = channel?.let(NoteAvatar::Channel) ?: NoteAvatar.None,
+                avatar = summary?.let(NoteAvatar::Group) ?: NoteAvatar.None,
             )
         }
         val peer = directory.peer(address)
@@ -239,7 +257,7 @@ object NotificationText {
     }
 
     /**
-     * A channel member, in descending order of authority: a name this phone
+     * A group member, in descending order of authority: a name this phone
      * holds for them, the name the message carried (unverified, so never
      * above one the phone established), "Member" and their hint, "Member".
      */
@@ -276,9 +294,11 @@ object NotificationSuppression {
     /**
      * [foreground]: an activity of the app's is resumed. [visible]: the
      * conversation the screen shows. A watched node is always told: it is
-     * what the user asked for, whatever is open.
+     * what the user asked for, whatever is open. So are message requests,
+     * which no conversation shows.
      */
     fun suppressed(event: MobileNotificationEventRecord, foreground: Boolean, visible: String?): Boolean =
         event !is MobileNotificationEventRecord.PeerHeard &&
+            event !is MobileNotificationEventRecord.Requests &&
             foreground && visible != null && visible == NotificationText.conversationOf(event)
 }

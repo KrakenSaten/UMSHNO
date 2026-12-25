@@ -21,11 +21,11 @@ use umsh_crypto::{
     AesCipher, AesProvider, CryptoEngine, NodeIdentity, Sha256Provider, SharedSecret,
 };
 use umsh_hal::{
-    Clock, CounterStore, KeyValueStore, Radio, RxInfo, RxOrigin, Snr, TxError, TxOptions,
+    CadPolicy, Clock, CounterStore, KeyValueStore, Radio, RxInfo, RxOrigin, Snr, TxError, TxOptions,
 };
 
 use crate::{
-    DEFAULT_ACKS, DEFAULT_CHANNELS, DEFAULT_DUP, DEFAULT_FRAME, DEFAULT_IDENTITIES, DEFAULT_PEERS,
+    DEFAULT_ACKS, DEFAULT_DUP, DEFAULT_FRAME, DEFAULT_GROUPS, DEFAULT_IDENTITIES, DEFAULT_PEERS,
     DEFAULT_TX, Mac, OperatingPolicy, Platform, RepeaterConfig,
 };
 
@@ -36,23 +36,23 @@ const DEFAULT_SNR: Snr = Snr::from_decibels(10);
 pub type TestMac<
     const IDENTITIES: usize = DEFAULT_IDENTITIES,
     const PEERS: usize = DEFAULT_PEERS,
-    const CHANNELS: usize = DEFAULT_CHANNELS,
+    const GROUPS: usize = DEFAULT_GROUPS,
     const ACKS: usize = DEFAULT_ACKS,
     const TX: usize = DEFAULT_TX,
     const FRAME: usize = DEFAULT_FRAME,
     const DUP: usize = DEFAULT_DUP,
-> = Mac<TestPlatform, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP>;
+> = Mac<TestPlatform, IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP>;
 
 /// Convenience alias for a `Mac` instantiated with the modeled simulated components.
 pub type ModeledTestMac<
     const IDENTITIES: usize = DEFAULT_IDENTITIES,
     const PEERS: usize = DEFAULT_PEERS,
-    const CHANNELS: usize = DEFAULT_CHANNELS,
+    const GROUPS: usize = DEFAULT_GROUPS,
     const ACKS: usize = DEFAULT_ACKS,
     const TX: usize = DEFAULT_TX,
     const FRAME: usize = DEFAULT_FRAME,
     const DUP: usize = DEFAULT_DUP,
-> = Mac<ModeledTestPlatform, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP>;
+> = Mac<ModeledTestPlatform, IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP>;
 
 /// Platform bundle for the simulated test components.
 pub struct TestPlatform;
@@ -88,7 +88,7 @@ impl Platform for ModeledTestPlatform {
 pub fn make_test_mac<
     const IDENTITIES: usize,
     const PEERS: usize,
-    const CHANNELS: usize,
+    const GROUPS: usize,
     const ACKS: usize,
     const TX: usize,
     const FRAME: usize,
@@ -96,7 +96,7 @@ pub fn make_test_mac<
 >(
     radio: SimulatedRadio,
     clock: DummyClock,
-) -> TestMac<IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP> {
+) -> TestMac<IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP> {
     Mac::new(
         radio,
         CryptoEngine::new(DummyAes, DummySha),
@@ -112,7 +112,7 @@ pub fn make_test_mac<
 pub fn make_modeled_test_mac<
     const IDENTITIES: usize,
     const PEERS: usize,
-    const CHANNELS: usize,
+    const GROUPS: usize,
     const ACKS: usize,
     const TX: usize,
     const FRAME: usize,
@@ -120,7 +120,7 @@ pub fn make_modeled_test_mac<
 >(
     radio: ModeledRadio,
     clock: DummyClock,
-) -> ModeledTestMac<IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP> {
+) -> ModeledTestMac<IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP> {
     Mac::new(
         radio,
         CryptoEngine::new(DummyAes, DummySha),
@@ -142,6 +142,8 @@ struct NetworkState {
     inboxes: Vec<VecDeque<QueuedFrame>>,
     links: Vec<Vec<LinkProfile>>,
     receivers: Receivers,
+    /// Transmit attempts left that each radio finds the channel busy for.
+    busy: Vec<u32>,
 }
 
 /// The waker each radio left when it found its inbox empty.
@@ -182,6 +184,9 @@ struct QueuedFrame {
     rssi: i16,
     snr: Snr,
     origin: RxOrigin,
+    /// When the frame finished arriving, on the network's clock; 0 where
+    /// the network keeps no time.
+    rx_end_ms: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +220,7 @@ impl SimulatedNetwork {
                 inboxes: Vec::new(),
                 links: Vec::new(),
                 receivers: Receivers::default(),
+                busy: Vec::new(),
             })),
         }
     }
@@ -233,6 +239,7 @@ impl SimulatedNetwork {
         }
         state.inboxes.push(VecDeque::new());
         state.receivers.add();
+        state.busy.push(0);
         state.links.push(vec![LinkProfile::default(); id + 1]);
         SimulatedRadio {
             network: self.clone(),
@@ -240,6 +247,29 @@ impl SimulatedNetwork {
             max_frame_size,
             t_frame_ms,
         }
+    }
+
+    /// Makes radio `id` find the channel busy on its next `attempts`
+    /// sensed transmit attempts, each refused as channel-activity detection
+    /// refuses one. A transmit that may go unsensed goes, and spends none.
+    /// Zero clears the channel again.
+    pub fn hold_channel_busy(&self, id: usize, attempts: u32) {
+        let mut state = self.inner.borrow_mut();
+        let Some(busy) = state.busy.get_mut(id) else {
+            panic!("unknown simulated radio id {id}");
+        };
+        *busy = attempts;
+    }
+
+    /// Spends one of radio `id`'s busy attempts; whether there was one.
+    fn channel_busy(&self, id: usize) -> bool {
+        let mut state = self.inner.borrow_mut();
+        let Some(busy) = state.busy.get_mut(id) else {
+            panic!("unknown simulated radio id {id}");
+        };
+        let held = *busy > 0;
+        *busy = busy.saturating_sub(1);
+        held
     }
 
     /// Connect `from` to `to` with default signal values.
@@ -291,6 +321,7 @@ impl SimulatedNetwork {
                 rssi,
                 snr,
                 origin: RxOrigin::Air,
+                rx_end_ms: 0,
             });
             state.receivers.take(to)
         };
@@ -314,6 +345,7 @@ impl SimulatedNetwork {
                 rssi,
                 snr,
                 origin: RxOrigin::Air,
+                rx_end_ms: 0,
             });
             wakers.extend(state.receivers.take(to));
         }
@@ -337,6 +369,7 @@ impl SimulatedNetwork {
                 lqi: None,
                 origin: RxOrigin::Air,
                 buffered: None,
+                rx_end_ms: Some(0),
             };
         };
         let len = frame.data.len().min(buf.len());
@@ -348,6 +381,7 @@ impl SimulatedNetwork {
             lqi: None,
             origin: frame.origin,
             buffered: None,
+            rx_end_ms: Some(frame.rx_end_ms),
         }
     }
 }
@@ -374,8 +408,14 @@ impl Radio for SimulatedRadio {
     async fn transmit(
         &mut self,
         data: &[u8],
-        _options: TxOptions,
+        options: TxOptions,
     ) -> Result<(), TxError<Self::Error>> {
+        // The network keeps no clock, so a deadline to skip sensing by is
+        // taken as met.
+        let sensed = !matches!(options.cad, CadPolicy::Skip | CadPolicy::SkipUntil { .. });
+        if sensed && self.network.channel_busy(self.id) {
+            return Err(TxError::CadTimeout);
+        }
         self.network.transmit(self.id, data);
         Ok(())
     }
@@ -647,6 +687,7 @@ impl ModeledNetwork {
                 rssi: 0,
                 snr: Snr::from_centibels(0),
                 origin: RxOrigin::Bearer(bearer),
+                rx_end_ms: self.clock.now_ms(),
             });
             state.receivers.take(to)
         };
@@ -685,6 +726,7 @@ impl ModeledNetwork {
                 rssi: delivery.rssi,
                 snr: delivery.snr,
                 origin: RxOrigin::Air,
+                rx_end_ms: delivery.end_ms,
             });
             wakers.extend(state.receivers.take(delivery.to));
         }
@@ -730,7 +772,7 @@ impl ModeledNetwork {
     ) -> Result<(), TxError<()>> {
         self.promote_due_frames();
         let now_ms = self.clock.now_ms();
-        if !matches!(options.cad, umsh_hal::CadPolicy::Skip) && self.channel_busy(from, now_ms) {
+        if !options.cad.skips_cad_at(now_ms) && self.channel_busy(from, now_ms) {
             return Err(TxError::CadTimeout);
         }
 
@@ -866,6 +908,7 @@ impl ModeledNetwork {
                 lqi: None,
                 origin: RxOrigin::Air,
                 buffered: None,
+                rx_end_ms: Some(0),
             };
         };
         let len = frame.data.len().min(buf.len());
@@ -877,6 +920,7 @@ impl ModeledNetwork {
             lqi: None,
             origin: frame.origin,
             buffered: None,
+            rx_end_ms: Some(frame.rx_end_ms),
         }
     }
 }

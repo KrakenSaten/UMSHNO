@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,6 +40,7 @@ import com.voria.umsh.designsystem.SignalPresentation
 import com.voria.umsh.designsystem.ageText
 import com.voria.umsh.designsystem.isolated
 import com.voria.umsh.designsystem.rememberCopier
+import com.voria.umsh.designsystem.secondaryClick
 import com.voria.umsh.models.DisplayNames
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.models.PeerSummary
@@ -48,6 +48,9 @@ import com.voria.umsh.models.RepeaterNeighbor
 import java.time.Instant
 import java.util.Locale
 import kotlinx.coroutines.Deferred
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.reflowLines
+import com.voria.umsh.designsystem.RowTrailing
 
 /**
  * One neighbor a repeater reported (`repeaters-discover.svg` 1): the known
@@ -108,8 +111,8 @@ fun NeighborRow(
     val showOnMap = onShowOnMap.takeIf { coordinates != null }
 
     Box {
-        ListItem(
-            headlineContent = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = fade) },
+        ReflowingRow(
+            headlineContent = { Text(title, maxLines = reflowLines(1), overflow = TextOverflow.Ellipsis, modifier = fade) },
             supportingContent = {
                 Text(if (detail != null) "$heard\n$detail" else heard, modifier = fade)
             },
@@ -122,11 +125,14 @@ fun NeighborRow(
                     }
                 }
             },
+            // Add hop's "In path" is a value; the lookup button stays beside the text.
+            trailing = if (trailing != null) RowTrailing.Value else RowTrailing.Beside,
             trailingContent = trailing ?: lookUp?.let { ask ->
                 { HintLookupButton(ask, Modifier.testTag(Tags.hintLookup(neighbor.hint.hex()))) }
             },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             modifier = Modifier
+                .secondaryClick(if (coordinates != null) ({ menuOpen = true }) else null)
                 .then(
                     when {
                         onOpen != null -> Modifier.combinedClickable(

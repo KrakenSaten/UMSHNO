@@ -59,10 +59,25 @@ pub struct MobileManagedDeviceRecord {
     pub supports_wifi_station: bool,
     /// The device answered for its Bluetooth bonds.
     pub supports_bluetooth_pairing: bool,
+    /// The node this device is a companion radio for, as the card last
+    /// told. `None` when it serves none or did not say, and for this
+    /// phone's own attached radio.
+    pub companion_host: Option<MobileCompanionHostRecord>,
     /// The peer-nodes reading's peer table, once read.
     pub peers: Option<MobileKeyTableRecord>,
     /// The peer-nodes reading's administrators, once read.
     pub administrators: Option<MobileKeyTableRecord>,
+}
+
+/// The node a device is a companion radio for.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileCompanionHostRecord {
+    /// Its node key, 32 octets.
+    pub key: Vec<u8>,
+    pub is_this_phone: bool,
+    /// Whether it is on the device's Bluetooth. `None` when the device has
+    /// none, or did not say.
+    pub connected: Option<bool>,
 }
 
 /// A category this device offers, with the properties it covers.
@@ -235,6 +250,9 @@ pub struct MobileKeyTableRecord {
 pub struct MobileKeyEntryRecord {
     pub key: Vec<u8>,
     pub is_this_phone: bool,
+    /// Whether the entry can be taken out over this link. Across the mesh,
+    /// this phone's own administrator entry and the last administrator
+    /// cannot.
     pub removable: bool,
 }
 
@@ -445,6 +463,9 @@ pub enum MobileDraftKind {
     Bluetooth,
     Gnss,
     Time,
+    /// `UlcpManageCategory::Limits`, named apart from the core's own
+    /// picker bounds (`MobileLimitsRecord`).
+    DeviceLimits,
 }
 
 // Field records. `reported` and `known` are the baseline the draft was
@@ -625,7 +646,7 @@ pub struct MobileNetworkDraft {
     pub v6_gateway: MobileTextField,
     /// Resolver addresses; blank rows are dropped.
     pub dns: MobileTextListField,
-    /// Empty is the device's default.
+    /// The IP multicast group. Empty is the device's default.
     pub group: MobileTextField,
 }
 
@@ -638,7 +659,7 @@ pub struct MobileBridgeDraft {
     /// A UMSH address; empty clears it.
     pub server_key: MobileTextField,
     pub local_enabled: MobileToggleField,
-    /// Empty is the device's default.
+    /// The IP multicast group. Empty is the device's default.
     pub group: MobileTextField,
     /// Frames per minute; `None` is the device's default.
     pub ingress_limit: MobileOptionalIntegerField,
@@ -666,6 +687,15 @@ pub struct MobileTimeDraft {
     pub time_trust: MobileToggleField,
 }
 
+/// How far the device's own interface is limited. The PIN is not a
+/// field: it is write-only, and set on its own.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDeviceLimitsDraft {
+    pub reading_revision: u64,
+    /// 0 off, 1 settings, 2 supervised.
+    pub level: MobileChoiceField,
+}
+
 /// One editor's draft.
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum MobileManagementDraft {
@@ -679,6 +709,7 @@ pub enum MobileManagementDraft {
     Bluetooth { draft: MobileBluetoothDraft },
     Gnss { draft: MobileGnssDraft },
     Time { draft: MobileTimeDraft },
+    DeviceLimits { draft: MobileDeviceLimitsDraft },
 }
 
 /// What a draft would do if applied now.

@@ -90,6 +90,10 @@ static SNAPSHOT: CriticalSectionMutex<Cell<GnssSnapshot>> =
 /// screen.
 static FIX_UI_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+/// Raised whenever the snapshot changes at all, for a panel showing the
+/// reading itself. A `Signal` for the same reason as [`FIX_UI_CHANGED`].
+static READING_UI_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 /// `PROP_GNSS_ENABLED`, as the pump sees it.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -198,10 +202,19 @@ pub fn has_fix() -> bool {
 /// Complete when [`has_fix`] changes.
 ///
 /// Single-caller: the board's display task. Only the edge between
-/// searching and fixed raises it; a 2D–3D change is not something the
-/// panel draws.
+/// searching and fixed raises it; see [`reading_ui_changed`] for the rest.
 pub async fn fix_ui_changed() {
     FIX_UI_CHANGED.wait().await;
+}
+
+/// Complete when any part of the [`snapshot`] changes: position, fix
+/// dimension, accuracy or satellite counts.
+///
+/// Single-caller: the board's display task, while it shows the reading.
+/// A receiver reports about once a second, so a panel that is costly to
+/// refresh paces itself.
+pub async fn reading_ui_changed() {
+    READING_UI_CHANGED.wait().await;
 }
 
 fn is_fix(snapshot: &GnssSnapshot) -> bool {
@@ -213,6 +226,9 @@ fn store(current: GnssSnapshot) -> GnssSnapshot {
     let previous = SNAPSHOT.lock(|cell| cell.replace(current));
     if is_fix(&previous) != is_fix(&current) {
         FIX_UI_CHANGED.signal(());
+    }
+    if previous != current {
+        READING_UI_CHANGED.signal(());
     }
     previous
 }
@@ -372,11 +388,8 @@ pub fn absorb(fix: &Fix, policy: Policy) -> Outcome {
             // own clock, which is a restore rather than a correction.
             TimeSource::GnssRtc
         };
-        let update = wall_clock::apply(epoch, source, policy.trust_time);
-        if update.is_notable() {
-            outcome.clock_changed = true;
-            publish(Announce::Time(Some(epoch)));
-        }
+        let update = offer_time(epoch, source, policy.trust_time);
+        outcome.clock_changed = update.is_notable();
         debug_assert!(
             !matches!(update, Update::Refused) || !policy.trust_time || !fix.time_from_fix,
             "a trusted fix time was refused"
@@ -400,6 +413,19 @@ pub fn absorb(fix: &Fix, policy: Policy) -> Outcome {
     }
 
     outcome
+}
+
+/// Offer the wall clock a time the receiver gave, and announce it when it
+/// moved the clock: the announcement is what carries it to a host and to
+/// a hardware RTC.
+///
+/// For a fix, and for a time sought without one.
+pub fn offer_time(epoch: u32, source: TimeSource, trust_time: bool) -> Update {
+    let update = wall_clock::apply(epoch, source, trust_time);
+    if update.is_notable() {
+        publish(Announce::Time(Some(epoch)));
+    }
+    update
 }
 
 /// Apply the device domain's positioning settings.

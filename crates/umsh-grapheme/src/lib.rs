@@ -11,11 +11,63 @@
 
 #![no_std]
 
-use unicode_segmentation::UnicodeSegmentation;
+// Run the embedded implementation in this crate's tests alongside the
+// upstream reference. The only cursor edits are in tools/checked-slices.patch.
+#[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+#[allow(dead_code, clippy::collapsible_if, clippy::manual_is_multiple_of)]
+#[rustfmt::skip]
+#[path = "upstream/grapheme.rs"]
+mod grapheme;
+#[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+mod tables;
+
+#[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+use grapheme::Graphemes;
+#[cfg(not(any(test, all(target_arch = "arm", target_os = "none"))))]
+use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 /// The extended grapheme clusters of `text`, in order.
-pub fn clusters(text: &str) -> impl DoubleEndedIterator<Item = &str> + Clone {
-    text.graphemes(true)
+pub fn clusters(text: &str) -> Clusters<'_> {
+    #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+    let iter = grapheme::new_graphemes(text, true);
+    #[cfg(not(any(test, all(target_arch = "arm", target_os = "none"))))]
+    let iter = text.graphemes(true);
+    Clusters(iter)
+}
+
+/// The extended grapheme clusters of a text, from [`clusters`].
+///
+/// Each step goes through one out-of-line function, so the segmenter is
+/// not inlined again into every loop that walks clusters.
+#[derive(Clone)]
+pub struct Clusters<'a>(Graphemes<'a>);
+
+impl<'a> Iterator for Clusters<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        step(&mut self.0)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a> DoubleEndedIterator for Clusters<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        step_back(&mut self.0)
+    }
+}
+
+#[inline(never)]
+fn step<'a>(graphemes: &mut Graphemes<'a>) -> Option<&'a str> {
+    graphemes.next()
+}
+
+#[inline(never)]
+fn step_back<'a>(graphemes: &mut Graphemes<'a>) -> Option<&'a str> {
+    graphemes.next_back()
 }
 
 /// The longest prefix of `text` that is at most `max` bytes long and ends
@@ -33,7 +85,7 @@ pub fn cut(text: &str, max: usize) -> &str {
         }
         end = next;
     }
-    &text[..end]
+    text.get(..end).expect("UTF-8 boundary")
 }
 
 /// The length of the longest prefix of `bytes` that is at most `max` bytes
@@ -53,6 +105,23 @@ pub fn first_cluster(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    #[test]
+    fn compact_clusters_match_the_reference_in_both_directions() {
+        for text in [
+            "",
+            "abc\r\nxyz",
+            "a\u{301}👨‍👩‍👧👍🏽🇧🇷🇫🇷🇨",
+            "각가힣힤\u{1100}\u{1161}\u{11a8}",
+            "\u{abff}가\u{d7a4}히\u{d7a3}",
+            "क्‍ष क्‌ष ক্ষि",
+            "中\u{e0100}文\u{10ffff}",
+        ] {
+            assert!(clusters(text).eq(text.graphemes(true)));
+            assert!(clusters(text).rev().eq(text.graphemes(true).rev()));
+        }
+    }
 
     #[test]
     fn cut_keeps_clusters_whole() {

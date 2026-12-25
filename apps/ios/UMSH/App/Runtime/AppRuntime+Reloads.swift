@@ -69,31 +69,38 @@ extension AppRuntime {
                 record = try await read { try $0.state(conversationsOnly: false) }
             }
             var loaded = MappedApplicationState(record, chatRevisions: coordinator.chatRevisions)
+            let requests = try await read { try $0.messageRequests() }.map {
+                MessageRequestSummary(
+                    record: $0,
+                    messageRevision: coordinator.chatRevisions[$0.conversationAddress] ?? 0
+                )
+            }
             guard localIdentity?.id == owner, !Task.isCancelled else { return }
             for index in loaded.conversations.indices {
                 let key = ConversationDraftKey(owner: owner, address: loaded.conversations[index].conversationAddress)
                 if let text = drafts.pendingText(for: key) { loaded.conversations[index].draftText = text }
             }
-            for index in loaded.channelConversations.indices {
-                let key = ConversationDraftKey(owner: owner, address: loaded.channelConversations[index].conversationAddress)
-                if let text = drafts.pendingText(for: key) { loaded.channelConversations[index].draftText = text }
+            for index in loaded.groupConversations.indices {
+                let key = ConversationDraftKey(owner: owner, address: loaded.groupConversations[index].conversationAddress)
+                if let text = drafts.pendingText(for: key) { loaded.groupConversations[index].draftText = text }
             }
             // Assign only on a real change: most reloads are triggered by
             // radio or chat activity that leaves the displayed state
             // identical, and an equal-value write to an observed property
             // still invalidates everything that reads it.
             if let read = loaded.peers, peers != read { peers = read }
-            if channels != loaded.channels { channels = loaded.channels }
+            if groups != loaded.groups { groups = loaded.groups }
             if let read = loaded.neighborReports, neighborReports != read { neighborReports = read }
             if let read = loaded.mapNodes, mapNodes != read { mapNodes = read }
             if conversations != loaded.conversations { conversations = loaded.conversations }
-            if channelConversations != loaded.channelConversations { channelConversations = loaded.channelConversations }
+            if groupConversations != loaded.groupConversations { groupConversations = loaded.groupConversations }
+            if messageRequests != requests { messageRequests = requests }
             // A name saved while the read ran is newer than the one it read.
             let name = loaded.advertisedName ?? ""
             if advertisedNameRevision == nameRevision, advertisedName != name {
                 advertisedName = name
             }
-            if full, failedReadAddress == nil { stateLoadError = nil }
+            if full, failedRead == nil { stateLoadError = nil }
         } catch is CancellationError {
             return
         } catch MobileAppError.Store(let error) {

@@ -7,24 +7,28 @@
 //! read inside the same transaction, so it describes exactly what was
 //! written.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::mobile_chat::{
-    CHANNEL_ADDRESS_PREFIX, MobileChatAliasRecord, MobileChatArchiveLookupRecord,
-    MobileChatDeliveryRecord, MobileChatDeliveryState, MobileChatDirection,
-    MobileChatMutationRecord, MobileChatRepeatRecord, MobileChatResendRecord,
-    MobileChatSenderResolutionRecord,
+    GROUP_ADDRESS_PREFIX, MobileChatAliasRecord, MobileChatArchiveLookupRecord,
+    MobileChatDeliveryRecord, MobileChatDeliveryState, MobileChatDirection, MobileChatMutationKind,
+    MobileChatMutationRecord, MobileChatPartsRequestRecord, MobileChatRepeatRecord,
+    MobileChatResendRecord, MobileChatSenderResolutionRecord,
 };
 
 use super::chat::{
     MobileStoredChatDeliveryFailureRecord, MobileStoredChatNotificationTargetRecord,
     MobileStoredChatReactionNotificationTargetRecord, apply_aliases, apply_deliveries,
-    apply_mutations, apply_repeats, apply_resends, apply_sender_resolution, chat_archive,
-    chat_notification_target, chat_reaction_notification_target, conversation_address_for_message,
+    apply_mutations, apply_parts_requests, apply_repeats, apply_resends, apply_sender_resolution,
+    chat_archive, chat_notification_target, chat_reaction_notification_target,
+    conversation_address_for_message,
 };
 use super::peers::touch_last_heard;
+use super::requests::{
+    accepts, clear_request, is_request, open_request, prune_requests, request_notice, sender_of,
+};
 use super::{MobileAppStore, MobileStoreError};
 
 /// What stored chat effects changed, for the app to show.
@@ -53,6 +57,9 @@ pub enum MobileChatNotificationRecord {
     Reaction {
         target: MobileStoredChatReactionNotificationTargetRecord,
     },
+    /// A request opened, and none was told of recently. `count` is how
+    /// many requests hold unread messages.
+    Requests { count: u32 },
 }
 
 impl MobileChatChangesRecord {
@@ -84,6 +91,7 @@ pub(crate) struct ChatBatchEffects {
     pub mutations: Vec<MobileChatMutationRecord>,
     pub resends: Vec<MobileChatResendRecord>,
     pub aliases: Vec<MobileChatAliasRecord>,
+    pub parts_requests: Vec<MobileChatPartsRequestRecord>,
     pub deliveries: Vec<MobileChatDeliveryRecord>,
     pub repeats: Vec<MobileChatRepeatRecord>,
     pub archive_lookups: Vec<MobileChatArchiveLookupRecord>,
@@ -101,9 +109,9 @@ pub(crate) struct AppliedChatBatch {
 /// Where the batch is stored, and what it is stored against.
 pub(crate) struct ChatBatchContext<'a> {
     pub owner_identity_id: &'a str,
-    /// The key digest of each channel the session holds a key for, by the
+    /// The key digest of each group the session holds a key for, by the
     /// address of its group conversation.
-    pub channel_digests: &'a HashMap<String, String>,
+    pub group_digests: &'a HashMap<String, String>,
     /// `EMERGENCY`'s conversation, while its test messages arrive silently.
     pub silent_tests_in: Option<&'a str>,
     pub now_ms: i64,
@@ -131,27 +139,28 @@ fn apply_batch(
     let now_ms = context.now_ms;
     // Ahead of the mutations, which may already answer under the new handle.
     apply_aliases(transaction, owner, &effects.aliases)?;
-    // Edits whose originals this phone never stored become messages of
-    // their own here; the engine could not flag them to notify, so they are
-    // flagged below by hand.
-    let materialized: HashSet<(u64, u32)> = apply_mutations(
+    // Edits whose originals this phone never had become the messages
+    // themselves here; the engine could not flag them to notify, so they are
+    // told of below by hand.
+    let materialized = apply_mutations(
         transaction,
         owner,
         &effects.mutations,
         context.silent_tests_in,
         now_ms,
-    )?
-    .into_iter()
-    .map(|mutation| (mutation.session_id, mutation.handle))
-    .collect();
+    )?;
+    // After the mutations: a request is reported ended once what it brought
+    // has been said.
+    apply_parts_requests(transaction, owner, &effects.parts_requests)?;
     let mut opened = BTreeSet::new();
+    let mut new_request = false;
     for address in effects
         .mutations
         .iter()
         .filter_map(|mutation| mutation.conversation_address.as_deref())
     {
         if opened.insert(address) {
-            open_conversation(transaction, context, address)?;
+            new_request |= open_conversation(transaction, context, address)? == Opened::NewRequest;
         }
     }
     for resolution in &effects.sender_resolutions {
@@ -164,7 +173,15 @@ fn apply_batch(
     let delivery_failures = apply_deliveries(transaction, owner, &effects.deliveries, now_ms)?;
     apply_repeats(transaction, owner, &effects.repeats, now_ms)?;
 
-    let (conversations, all_conversations) = changed_conversations(transaction, owner, effects)?;
+    // Ahead of the notifications, so what it evicts never notifies.
+    let pruned = prune_requests(transaction, owner)?;
+    let (mut conversations, all_conversations) =
+        changed_conversations(transaction, owner, effects)?;
+    for address in pruned {
+        if !conversations.contains(&address) {
+            conversations.push(address);
+        }
+    }
     let mut archive_answers = Vec::with_capacity(effects.archive_lookups.len());
     for lookup in &effects.archive_lookups {
         archive_answers.push((lookup.request_id, chat_archive(transaction, owner, lookup)?));
@@ -176,23 +193,36 @@ fn apply_batch(
         }
     }
     let mut notifications = Vec::new();
-    for mutation in &effects.mutations {
-        let key = (mutation.session_id, mutation.handle);
-        if !mutation.notify && !materialized.contains(&key) {
-            continue;
+    // A request's messages are never told of one by one.
+    let mut requests: HashMap<String, bool> = HashMap::new();
+    let mut in_request = |address: &str| -> Result<bool, MobileStoreError> {
+        if let Some(&request) = requests.get(address) {
+            return Ok(request);
         }
+        let request = is_request(transaction, owner, address)?;
+        requests.insert(address.to_owned(), request);
+        Ok(request)
+    };
+    let flagged = effects.mutations.iter().filter(|mutation| mutation.notify);
+    for mutation in flagged.chain(&materialized) {
         if let Some(target) =
             chat_notification_target(transaction, owner, mutation.session_id, mutation.handle)?
         {
-            notifications.push(MobileChatNotificationRecord::Message { target });
+            if !in_request(&target.conversation_address)? {
+                notifications.push(MobileChatNotificationRecord::Message { target });
+            }
         } else if let Some(target) = chat_reaction_notification_target(
             transaction,
             owner,
             mutation.session_id,
             mutation.handle,
-        )? {
+        )? && !in_request(&target.conversation_address)?
+        {
             notifications.push(MobileChatNotificationRecord::Reaction { target });
         }
+    }
+    if let Some(count) = request_notice(transaction, owner, now_ms, new_request)? {
+        notifications.push(MobileChatNotificationRecord::Requests { count });
     }
     Ok(AppliedChatBatch {
         changes: MobileChatChangesRecord {
@@ -206,40 +236,90 @@ fn apply_batch(
     })
 }
 
-fn is_channel_address(address: &str) -> bool {
-    address.starts_with(CHANNEL_ADDRESS_PREFIX)
+fn is_group_address(address: &str) -> bool {
+    address.starts_with(GROUP_ADDRESS_PREFIX)
 }
 
-/// Open the conversation a message landed in, if it is not open: a direct
-/// one with a peer this phone stores, or the group conversation of a
-/// channel the phone has joined. Traffic from anyone else stays in the
-/// transcript without a conversation to list it.
+/// Where an arrival's address led.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    /// A conversation, open now or already, or nothing to open.
+    Conversation,
+    /// A request already kept.
+    Request,
+    /// A request kept from now on.
+    NewRequest,
+}
+
+/// Open what a message landed in, if it is not open. From an accepted
+/// sender, that is a direct conversation with a peer this phone stores, or
+/// the conversation of a group the phone has joined; from anyone else, a
+/// request. A group-unicast address from an accepted member opens nothing,
+/// as there is no conversation for one to list it.
 fn open_conversation(
     transaction: &Connection,
     context: &ChatBatchContext<'_>,
     address: &str,
-) -> Result<(), MobileStoreError> {
-    if is_channel_address(address) {
-        let Some(digest) = context.channel_digests.get(address) else {
-            return Ok(());
+) -> Result<Opened, MobileStoreError> {
+    let owner = context.owner_identity_id;
+    if is_group_address(address) {
+        let Some(digest) = context.group_digests.get(address) else {
+            return Ok(Opened::Conversation);
         };
         transaction.execute(
-            "INSERT OR IGNORE INTO channel_conversation (
-                owner_identity_id, channel_id, conversation_address, created_at_ms
+            "INSERT OR IGNORE INTO group_conversation (
+                owner_identity_id, group_record_id, conversation_address, created_at_ms
             )
-            SELECT ?1, id, ?2, ?3 FROM channel
+            SELECT ?1, id, ?2, ?3 FROM mesh_group
             WHERE owner_identity_id = ?1 AND key_digest = ?4 AND joined_phone = 1",
-            params![context.owner_identity_id, address, context.now_ms, digest],
+            params![owner, address, context.now_ms, digest],
         )?;
-    } else {
-        transaction.execute(
-            "INSERT OR IGNORE INTO direct_conversation (owner_identity_id, node_id, created_at_ms)
-            SELECT ?1, id, ?2 FROM node
-            WHERE owner_identity_id = ?1 AND public_address = ?3",
-            params![context.owner_identity_id, context.now_ms, address],
-        )?;
+        return Ok(Opened::Conversation);
     }
-    Ok(())
+    let Some(sender) = sender_of(address) else {
+        return Ok(Opened::Conversation);
+    };
+    let direct = sender == address;
+    if accepts(transaction, owner, sender)? {
+        if direct {
+            transaction.execute(
+                "INSERT OR IGNORE INTO direct_conversation (
+                    owner_identity_id, node_id, created_at_ms
+                )
+                SELECT ?1, id, ?2 FROM node
+                WHERE owner_identity_id = ?1 AND public_address = ?3",
+                params![owner, context.now_ms, address],
+            )?;
+            clear_request(transaction, owner, address)?;
+            return Ok(Opened::Conversation);
+        }
+        // A member saved from its request still has it to show.
+        return Ok(if is_request(transaction, owner, address)? {
+            Opened::Request
+        } else {
+            Opened::Conversation
+        });
+    }
+    // Only for what was kept: an edit of nothing it held was dropped.
+    let kept = transaction
+        .query_row(
+            "SELECT 1 FROM chat_message
+            WHERE owner_identity_id = ? AND conversation_address = ? LIMIT 1",
+            params![owner, address],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !kept {
+        return Ok(Opened::Conversation);
+    }
+    Ok(
+        if open_request(transaction, owner, address, sender, context.now_ms)? {
+            Opened::NewRequest
+        } else {
+            Opened::Request
+        },
+    )
 }
 
 /// The conversations whose transcripts the batch changed, and whether any
@@ -255,6 +335,15 @@ fn changed_conversations(
         match &mutation.conversation_address {
             Some(address) => {
                 addresses.insert(address.clone());
+            }
+            // One whose row is gone changed nothing.
+            None if mutation.kind == MobileChatMutationKind::Placeholder => {
+                addresses.extend(conversation_address_for_message(
+                    transaction,
+                    owner,
+                    mutation.session_id,
+                    mutation.handle,
+                )?);
             }
             None => {
                 unplaced.insert((mutation.session_id, mutation.handle));
@@ -282,6 +371,12 @@ fn changed_conversations(
             .iter()
             .map(|repeat| (repeat.session_id, repeat.handle)),
     );
+    unplaced.extend(
+        effects
+            .parts_requests
+            .iter()
+            .map(|request| (request.session_id, request.handle)),
+    );
     let mut all = false;
     for (session_id, handle) in unplaced {
         match conversation_address_for_message(transaction, owner, session_id, handle)? {
@@ -296,7 +391,7 @@ fn changed_conversations(
 
 /// The peers the batch shows were heard from: the sender of each message
 /// that arrived, and the peer of each direct conversation an
-/// acknowledgment came back from. A channel is not a peer; a member of one
+/// acknowledgment came back from. A group is not a peer; a member of one
 /// is, once their hint has resolved.
 fn heard_from(
     transaction: &Connection,
@@ -311,7 +406,7 @@ fn heard_from(
         if let Some(address) = &mutation.sender_address {
             heard.insert(address.clone());
         } else if let Some(address) = &mutation.conversation_address
-            && !is_channel_address(address)
+            && !is_group_address(address)
         {
             heard.insert(address.clone());
         }
@@ -325,7 +420,7 @@ fn heard_from(
             owner,
             delivery.session_id,
             delivery.handle,
-        )? && !is_channel_address(&address)
+        )? && !is_group_address(&address)
         {
             heard.insert(address);
         }

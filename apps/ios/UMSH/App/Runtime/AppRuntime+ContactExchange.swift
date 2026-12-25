@@ -13,10 +13,9 @@ extension AppRuntime {
             radioReady: radioSnapshot.carriesThisPhone,
             exchangedPeer: exchangedPeer,
             setWanted: setMeetWanted,
-            ask: askToExchange(device:),
-            answer: answerExchange(accept:),
+            tap: tapMeetDevice(_:),
             confirm: confirmCode(same:),
-            backOut: backOutOfExchange,
+            leaveComparison: leaveCodeComparison,
             openAgain: openMeetAgain
         )
     }
@@ -37,34 +36,51 @@ extension AppRuntime {
         }
     }
 
+    /// A device on Add Peer's radar was tapped. What that does depends on
+    /// the live state, not the one the radar was drawn from: by the time
+    /// the tap lands, the device may have stopped asking. Each gesture is
+    /// one call. Only accepting a device that asked begins an attempt,
+    /// which spends the session key.
+    func tapMeetDevice(_ device: UInt32) async {
+        guard let exchange = meet?.exchange else { return }
+        switch MeetGesture.forTap(on: device, while: exchange) {
+        case let .ask(device):
+            await askToExchange(device: device)
+        case .withdraw:
+            await withdrawAsk()
+        case .ignore:
+            break
+        }
+    }
+
+    /// Asks the device, or accepts it if it is asking this phone.
     func askToExchange(device: UInt32) async {
         _ = try? await core?.askToExchange(device: device)
     }
 
-    /// Answers the device that asked; on Not now the core opens again under
-    /// a new key. Views can call this after the question has gone (a card
-    /// dismissing once the answer has moved the exchange on), so it checks
-    /// that a device is still asking.
-    func answerExchange(accept: Bool) async {
-        guard meet?.exchange.askedBy != nil else { return }
-        try? await core?.answerExchange(accept: accept)
+    /// Withdraws this phone's own ask; the session goes on.
+    func withdrawAsk() async {
+        _ = try? await core?.withdrawAsk()
     }
 
     func confirmCode(same: Bool) async {
         try? await core?.confirmCode(same: same)
     }
 
-    /// Ends the attempt under way; the core opens a fresh one. Like
-    /// answering, it checks the live state: the screen it backs out of can
-    /// be leaving because the attempt is already over.
-    func backOutOfExchange() async {
-        guard meet?.exchange.isUnderWay == true else { return }
+    /// The code screen was left while the codes were up: the attempt ends
+    /// and a fresh one opens. Nothing once the comparison is over, since the
+    /// screen also goes when the attempt ends on its own.
+    func leaveCodeComparison() async {
+        guard meet?.exchange.isComparing == true else { return }
         try? await core?.backOutOfExchange()
     }
 
-    /// Try again, after an attempt ended: the core counts an ended attempt
-    /// as one to back out of, and backing out opens a fresh one.
+    /// After an attempt ended and the radar said why: the core counts an
+    /// ended attempt as one to back out of, and backing out opens a fresh
+    /// one. Nothing once the state has moved on, so a late call cannot
+    /// cancel an attempt that started since.
     func openMeetAgain() async {
+        guard case .ended = meet?.exchange else { return }
         exchangedPeer = nil
         try? await core?.backOutOfExchange()
     }

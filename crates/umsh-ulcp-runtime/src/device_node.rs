@@ -56,8 +56,9 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use umsh_radio_loraphy::LatestSlot;
 
-use umsh_core::{ChannelKey, PublicKey};
+use umsh_core::{GroupKey, PublicKey};
 use umsh_crypto::CryptoEngine;
 use umsh_crypto::software::{SoftwareAes, SoftwareIdentity, SoftwareSha256};
 use umsh_hal::{CounterStore, EmbassyClock, NoKeyValueStore};
@@ -67,7 +68,7 @@ use umsh_mac::{
 };
 use umsh_node::location::NodeLocation;
 use umsh_node::{
-    Channel as NodeChannel, Host, LocalNode, NodeCapabilities, NodeIdentityProfile, NodeRole,
+    Group as NodeGroup, Host, LocalNode, NodeCapabilities, NodeIdentityProfile, NodeRole,
     default_respond_policy, never_respond_policy,
 };
 use umsh_sync::AsyncRefCell;
@@ -75,8 +76,8 @@ use umsh_ulcp::announce::AnnouncementKind;
 use umsh_ulcp::ids::{repeater_mode, repeater_state};
 use umsh_ulcp::stats::{Counter, Mirror, StatsLedger};
 use umsh_ulcp_device::{
-    AnnounceRequest, IdentityForm, MAX_CHANNEL_KEYS, MAX_DEV_ADMINS, MAX_DEV_PEERS,
-    MAX_DEVICE_NAME_LEN,
+    AnnounceRequest, IdentityForm, MAX_DEV_ADMINS, MAX_DEV_PEERS, MAX_DEVICE_NAME_LEN,
+    MAX_GROUP_KEYS,
 };
 
 use crate::driver::DevDomainSnapshot;
@@ -170,7 +171,7 @@ impl<CS: CounterStore + 'static> umsh_mac::Platform for DeviceNodePlatform<CS> {
 pub const MAX_NODE_PEERS: usize = MAX_DEV_PEERS + MAX_DEV_ADMINS;
 
 /// The MAC peer table. A communicator also talks with nodes it has not
-/// saved—whoever it chats with directly, and channel members it asks
+/// saved—whoever it chats with directly, and group members it asks
 /// something of—so it holds twice what the device domain names.
 #[cfg(not(feature = "communicator"))]
 pub const NODE_PEERS: usize = MAX_NODE_PEERS;
@@ -193,6 +194,14 @@ pub const NODE_IDENTITIES: usize = 1 + 4;
 /// Strangers—senders not registered as peers—whose receive windows the
 /// device node's MAC keeps.
 pub const NODE_RX_STRANGERS: usize = 8;
+/// Retired addresses the device node's MAC watches: one for each session
+/// with forward secrecy a communicator's chats ended or lost to a restart
+/// whose peer has not yet acknowledged the End. Only a communicator holds
+/// such sessions.
+#[cfg(not(feature = "communicator"))]
+pub const NODE_RETIRED: usize = 0;
+#[cfg(feature = "communicator")]
+pub const NODE_RETIRED: usize = umsh_mac::DEFAULT_RETIRED;
 
 /// Pending acknowledgments and transmit slots: beacons and answers alone,
 /// or on a communicator its chats' frames as well.
@@ -215,35 +224,38 @@ pub const NODE_ROUTE_HOLDS: usize = 8;
 /// Device-node MAC sized to the session's device-domain tables, which are
 /// the only provisioning source it has: [`NODE_IDENTITIES`] identities,
 /// [`NODE_PEERS`] peers,
-/// `MAX_CHANNEL_KEYS` channels (a smaller MAC table would refuse channels
+/// `MAX_GROUP_KEYS` groups (a smaller MAC table would refuse groups
 /// the property surface accepted), [`NODE_ACKS`] pending ACKs,
 /// [`NODE_TX`] TX slots, 255-byte frames, 32-entry dup cache,
-/// [`NODE_ROUTE_HOLDS`] held routes, and [`NODE_RX_STRANGERS`] stranger
-/// receive windows beside one per peer.
+/// [`NODE_ROUTE_HOLDS`] held routes, [`NODE_RX_STRANGERS`] stranger
+/// receive windows beside one per peer, and [`NODE_RETIRED`] retired
+/// addresses.
 pub type DeviceNodeMac<CS> = umsh_mac::Mac<
     DeviceNodePlatform<CS>,
     NODE_IDENTITIES,
     NODE_PEERS,
-    MAX_CHANNEL_KEYS,
+    MAX_GROUP_KEYS,
     NODE_ACKS,
     NODE_TX,
     255,
     32,
     NODE_ROUTE_HOLDS,
     NODE_RX_STRANGERS,
+    NODE_RETIRED,
 >;
 pub type DeviceNodeHandle<CS> = MacHandle<
     'static,
     DeviceNodePlatform<CS>,
     NODE_IDENTITIES,
     NODE_PEERS,
-    MAX_CHANNEL_KEYS,
+    MAX_GROUP_KEYS,
     NODE_ACKS,
     NODE_TX,
     255,
     32,
     NODE_ROUTE_HOLDS,
     NODE_RX_STRANGERS,
+    NODE_RETIRED,
 >;
 pub type DeviceNodeHost<CS> = Host<DeviceNodeHandle<CS>>;
 pub type DeviceNode<CS> = LocalNode<DeviceNodeHandle<CS>>;
@@ -266,10 +278,10 @@ pub static NODE_CH: umsh_radio_loraphy::Channels<NodeMutex, 4, 2> =
     umsh_radio_loraphy::Channels::new();
 
 /// Latest-wins hand-off from the session driver to the sync loop. A
-/// `Signal` rather than a queue: intermediate table states are
+/// [`LatestSlot`] rather than a queue: intermediate table states are
 /// irrelevant, only convergence on the newest snapshot matters. A
 /// snapshot published before node startup waits for the sync loop.
-pub static DEV_SYNC: Signal<NodeMutex, DevDomainSnapshot> = Signal::new();
+pub static DEV_SYNC: LatestSlot<NodeMutex, DevDomainSnapshot> = LatestSlot::new();
 
 /// Hand a snapshot to the sync loop, publishing the mirrors a reader can
 /// see synchronously on the way past.
@@ -293,6 +305,8 @@ pub fn publish_snapshot(snapshot: DevDomainSnapshot) {
     }
     #[cfg(feature = "meshcore-forwarder")]
     crate::meshcore::publish(&snapshot);
+    #[cfg(feature = "communicator")]
+    ACCEPTED.lock(|accepted| accepted.borrow_mut().refuse = snapshot.refuse_strangers);
     DEV_SYNC.signal(snapshot);
 }
 
@@ -357,7 +371,7 @@ static NODE_KEY: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<[u8; 32]>
 /// Reads the same state the session's `PROP_MAC_REPEATER_MODE` names,
 /// published here so a display can glance at it without borrowing the
 /// coordinator or racing `dev_sync_loop` for the mirror—which is a
-/// single-consumer `Signal` and already has one.
+/// single-consumer slot and already has one.
 pub fn repeater_mode() -> u8 {
     NODE_REPEATER_MODE.load(Ordering::Relaxed)
 }
@@ -395,6 +409,8 @@ static MAC_FORWARD_DROPPED_OVERSIZE: AtomicU32 = AtomicU32::new(0);
 static MAC_ROUTE_RETRY_OVERSIZE: AtomicU32 = AtomicU32::new(0);
 static MAC_RX_COUNTER_PERSIST_FAILURES: AtomicU32 = AtomicU32::new(0);
 static MAC_RX_COUNTER_RESTORE_FAILURES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "communicator")]
+static MAC_RX_SENDER_DECLINED: AtomicU32 = AtomicU32::new(0);
 
 /// The most recently published MAC tallies.
 ///
@@ -416,6 +432,8 @@ pub fn mac_counters() -> MacCounters {
         route_retry_oversize: MAC_ROUTE_RETRY_OVERSIZE.load(Ordering::Relaxed),
         rx_counter_persist_failures: MAC_RX_COUNTER_PERSIST_FAILURES.load(Ordering::Relaxed),
         rx_counter_restore_failures: MAC_RX_COUNTER_RESTORE_FAILURES.load(Ordering::Relaxed),
+        #[cfg(feature = "communicator")]
+        rx_sender_declined: MAC_RX_SENDER_DECLINED.load(Ordering::Relaxed),
         // Tallies no ULCP property publishes yet read as zero.
         ..MacCounters::default()
     }
@@ -435,7 +453,80 @@ fn publish_mac_counters(counters: MacCounters) {
     MAC_ROUTE_RETRY_OVERSIZE.store(counters.route_retry_oversize, Ordering::Relaxed);
     MAC_RX_COUNTER_PERSIST_FAILURES.store(counters.rx_counter_persist_failures, Ordering::Relaxed);
     MAC_RX_COUNTER_RESTORE_FAILURES.store(counters.rx_counter_restore_failures, Ordering::Relaxed);
+    #[cfg(feature = "communicator")]
+    MAC_RX_SENDER_DECLINED.store(counters.rx_sender_declined, Ordering::Relaxed);
 }
+
+// ─── Accepted senders ────────────────────────────────────────────────────────
+
+/// The senders a communicator's chats accept that the device node
+/// holds at once: every saved peer and a chat's worth more. Past it the
+/// device identity declines no one, and the chats still drop strangers'
+/// text themselves.
+#[cfg(feature = "communicator")]
+pub const ACCEPTED_SENDERS: usize = MAX_DEV_PEERS + 64;
+
+/// Whom the device identity takes acknowledgment-requested frames from.
+#[cfg(feature = "communicator")]
+struct Accepted {
+    /// `PROP_REFUSE_STRANGERS`.
+    refuse: bool,
+    /// The chats have named whom they accept since boot. Until they have,
+    /// no one is declined.
+    named: bool,
+    /// More were named than [`ACCEPTED_SENDERS`]: no one is declined.
+    overflowed: bool,
+    keys: heapless::Vec<[u8; 32], ACCEPTED_SENDERS>,
+}
+
+#[cfg(feature = "communicator")]
+static ACCEPTED: BlockingMutex<CriticalSectionRawMutex, RefCell<Accepted>> =
+    BlockingMutex::new(RefCell::new(Accepted {
+        refuse: false,
+        named: false,
+        overflowed: false,
+        keys: heapless::Vec::new(),
+    }));
+
+/// Name the senders the communicator's chats accept: its saved and
+/// aliased peers and those of its accepted chats. `keys` lists each once,
+/// as the communicator's `PublishAccepted` does. Each call replaces the
+/// last. The device's administrators are accepted besides.
+#[cfg(feature = "communicator")]
+pub fn accept_senders(keys: &[[u8; 32]]) {
+    ACCEPTED.lock(|accepted| {
+        let mut accepted = accepted.borrow_mut();
+        accepted.named = true;
+        accepted.keys.clear();
+        accepted.overflowed = accepted.keys.extend_from_slice(keys).is_err();
+    });
+}
+
+/// Whether the device identity takes acknowledgment-requested frames from
+/// `sender`: anyone while it does not refuse strangers, else a sender the
+/// chats accept or an administrator.
+#[cfg(feature = "communicator")]
+fn admits_sender(sender: &[u8; 32]) -> bool {
+    let accepted = ACCEPTED.lock(|accepted| {
+        let accepted = accepted.borrow();
+        !accepted.refuse || !accepted.named || accepted.overflowed || accepted.keys.contains(sender)
+    });
+    accepted || crate::admin_responder::administers(sender)
+}
+
+/// The device identity's sender admission, over [`ACCEPTED`].
+#[cfg(feature = "communicator")]
+struct Admission;
+
+#[cfg(feature = "communicator")]
+impl umsh_mac::SenderAdmission for Admission {
+    fn admits(&self, _local: &PublicKey, sender: &PublicKey) -> bool {
+        admits_sender(&sender.0)
+    }
+}
+
+#[cfg(feature = "communicator")]
+static ADMISSION: Admission = Admission;
 
 /// The transmit power the radio was last configured with, in dBm, offset
 /// by 128 so the sentinel for "not yet configured" is a value no real
@@ -608,7 +699,7 @@ fn stamp_position(profile: &mut NodeIdentityProfile, snapshot: &DevDomainSnapsho
 // ─── Device-domain sync ──────────────────────────────────────────────────────
 
 /// Reconciles the node's MAC against each [`DevDomainSnapshot`]: joins
-/// newly provisioned channels, removes de-provisioned ones (dropping
+/// newly provisioned groups, removes de-provisioned ones (dropping
 /// their replay state), registers peers and administrators, and removes
 /// the ones no longer listed.
 pub async fn dev_sync_loop<CS: CounterStore + 'static>(
@@ -616,9 +707,9 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
     mac: DeviceNodeHandle<CS>,
     node_key: [u8; 32],
 ) {
-    // Channel keys currently applied to the MAC. Starts empty: the MAC is
-    // built bare at bring-up and every channel arrives through here.
-    let mut applied: heapless::Vec<[u8; 32], MAX_CHANNEL_KEYS> = heapless::Vec::new();
+    // Group keys currently applied to the MAC. Starts empty: the MAC is
+    // built bare at bring-up and every group arrives through here.
+    let mut applied: heapless::Vec<[u8; 32], MAX_GROUP_KEYS> = heapless::Vec::new();
     // Peers and administrators registered from a snapshot, likewise.
     let mut registered: heapless::Vec<[u8; 32], MAX_NODE_PEERS> = heapless::Vec::new();
     loop {
@@ -646,11 +737,10 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
             _ => RepeaterMode::On,
         })
         .await;
-        let regions: heapless::Vec<[u8; 2], 8> =
-            snapshot.repeater_region_codes.iter().copied().collect();
+        let regions = snapshot.repeater_region_codes.as_slice();
         let stored = mac
             .set_repeater_policy(
-                &regions,
+                regions,
                 snapshot.repeater_default_region,
                 snapshot.repeater_min_rssi,
                 snapshot.repeater_min_snr,
@@ -704,28 +794,28 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
         }
         let mut index = 0;
         while index < applied.len() {
-            if snapshot.channel_keys.contains(&applied[index]) {
+            if snapshot.group_keys.contains(&applied[index]) {
                 index += 1;
                 continue;
             }
             let key = applied.swap_remove(index);
-            let channel = umsh_node::Channel::private(ChannelKey(key), "");
-            let _ = node.leave(&channel).await;
-            let id = u16::from_be_bytes(channel.channel_id().0);
-            debug_log(format_args!("node dev-sync: channel {id:04x} removed"));
+            let group = umsh_node::Group::private(GroupKey(key), "");
+            let _ = node.leave(&group).await;
+            let hint = u16::from_be_bytes(group.group_hint().0);
+            debug_log(format_args!("node dev-sync: group {hint:04x} removed"));
         }
-        for key in snapshot.channel_keys.iter() {
+        for key in snapshot.group_keys.iter() {
             if applied.contains(key) {
                 continue;
             }
-            let channel = umsh_node::Channel::private(ChannelKey(*key), "");
-            let id = u16::from_be_bytes(channel.channel_id().0);
-            match node.join(&channel).await {
+            let group = umsh_node::Group::private(GroupKey(*key), "");
+            let hint = u16::from_be_bytes(group.group_hint().0);
+            match node.join(&group).await {
                 Ok(_) => {
                     let _ = applied.push(*key);
-                    debug_log(format_args!("node dev-sync: channel {id:04x} joined"));
+                    debug_log(format_args!("node dev-sync: group {hint:04x} joined"));
                 }
-                Err(_) => debug_log(format_args!("node dev-sync: channel {id:04x} join FAILED")),
+                Err(_) => debug_log(format_args!("node dev-sync: group {hint:04x} join FAILED")),
             }
         }
         // A node no longer listed loses its registration, and with it
@@ -790,8 +880,8 @@ pub async fn dev_sync_loop<CS: CounterStore + 'static>(
             startup_beacon: snapshot.startup_beacon,
         });
         debug_log(format_args!(
-            "node dev-sync: {} channels, {} peers, identity-matches-live={}",
-            snapshot.channel_keys.len(),
+            "node dev-sync: {} groups, {} peers, identity-matches-live={}",
+            snapshot.group_keys.len(),
             snapshot.peers.len(),
             matches_live
         ));
@@ -826,7 +916,7 @@ pub enum BeaconTrigger {
     /// announces a path back to the device rather than who it is.
     Beacon,
     /// `CMD_ANNOUNCE`: announce exactly what the host asked for. The
-    /// kind, flood budget, source form, and channel all come from the
+    /// kind, flood budget, source form, and group all come from the
     /// request rather than from a policy of this layer's.
     Host(AnnounceRequest),
     /// What the device's own interface asked for, shaped as a host's
@@ -1161,7 +1251,7 @@ pub async fn beacon_loop<CS: CounterStore + 'static>(node: DeviceNode<CS>, hooks
                     "node announce: hops={} full_source={} multicast={} accepted={accepted}",
                     shape.flood_hops,
                     shape.full_source,
-                    shape.channel_key.is_some()
+                    shape.group_key.is_some()
                 ));
             }
             BeaconTrigger::Local(request) => {
@@ -1201,8 +1291,8 @@ struct AnnounceShape {
     /// Whether Trace Route and Trace Signal ride along. They are read as
     /// one list, so they travel together or not at all.
     trace: bool,
-    /// The channel to send on, or `None` for a broadcast.
-    channel_key: Option<ChannelKey>,
+    /// The group to send on, or `None` for a broadcast.
+    group_key: Option<GroupKey>,
 }
 
 impl AnnounceShape {
@@ -1212,7 +1302,7 @@ impl AnnounceShape {
         flood_hops: BEACON_FLOOD_HOPS,
         full_source: true,
         trace: true,
-        channel_key: None,
+        group_key: None,
     };
     /// A scheduled advertisement. No flood budget and no trace: it is
     /// already the largest packet this node originates, it is a standing
@@ -1222,7 +1312,7 @@ impl AnnounceShape {
         flood_hops: 0,
         full_source: true,
         trace: false,
-        channel_key: None,
+        group_key: None,
     };
     /// An unsolicited beacon, which exists to publish a path and so has
     /// to travel far enough for there to be a path worth publishing.
@@ -1230,7 +1320,7 @@ impl AnnounceShape {
         flood_hops: BEACON_FLOOD_HOPS,
         full_source: false,
         trace: true,
-        channel_key: None,
+        group_key: None,
     };
 
     fn options(&self) -> SendOptions {
@@ -1265,28 +1355,28 @@ impl From<AnnounceRequest> for AnnounceShape {
                 AnnouncementKind::Beacon => true,
                 AnnouncementKind::Advertisement => request.flood_hops > 0,
             },
-            channel_key: request.channel_key.map(ChannelKey),
+            group_key: request.group_key.map(GroupKey),
         }
     }
 }
 
-/// Send an announcement, as a broadcast or on one of the node's channels.
+/// Send an announcement, as a broadcast or on one of the node's groups.
 ///
-/// A channel key the node is not bound to is dropped with a note: the
+/// A group key the node is not bound to is dropped with a note: the
 /// command answered "queued" when it was validated, and de-provisioning
-/// the channel in between is not something a status can still report.
+/// the group in between is not something a status can still report.
 async fn transmit_announcement<CS: CounterStore + 'static>(
     node: &DeviceNode<CS>,
     payload: &[u8],
     options: &SendOptions,
-    channel_key: Option<ChannelKey>,
+    group_key: Option<GroupKey>,
 ) -> Option<umsh_node::SendProgressTicket> {
     use umsh_node::Transport as _;
-    let Some(key) = channel_key else {
+    let Some(key) = group_key else {
         return node.send_all(payload, options).await.ok();
     };
-    let Some(bound) = node.bound_channel(&NodeChannel::private(key, "")) else {
-        debug_log(format_args!("node announce: channel no longer joined"));
+    let Some(bound) = node.bound_group(&NodeGroup::private(key, "")) else {
+        debug_log(format_args!("node announce: group no longer joined"));
         return None;
     };
     bound.send_all(payload, options).await.ok()
@@ -1299,7 +1389,7 @@ async fn send_beacon<CS: CounterStore + 'static>(
     node: &DeviceNode<CS>,
     shape: AnnounceShape,
 ) -> Option<umsh_node::SendProgressTicket> {
-    transmit_announcement(node, &[], &shape.options(), shape.channel_key).await
+    transmit_announcement(node, &[], &shape.options(), shape.group_key).await
 }
 
 /// Build and send an advertisement: the node identity payload (role, live
@@ -1321,7 +1411,7 @@ async fn send_advertisement<CS: CounterStore + 'static>(
     // drifting copy here.
     let payload = node.with_identity_profile(|profile| profile.to_payload(nonce))?;
     let options = shape.options().with_signature();
-    let destination = match &shape.channel_key {
+    let destination = match &shape.group_key {
         Some(key) => SendDestination::Multicast(key),
         None => SendDestination::Broadcast,
     };
@@ -1343,7 +1433,7 @@ async fn send_advertisement<CS: CounterStore + 'static>(
     // anyone who does not already hold the key, which is exactly the
     // audience an advertisement is for—so a host that asks for one gets
     // what it asked for and nothing here second-guesses it.
-    transmit_announcement(node, &buf[..1 + body_len], &options, shape.channel_key).await
+    transmit_announcement(node, &buf[..1 + body_len], &options, shape.group_key).await
 }
 
 /// Emits the device's unsolicited announcements: one beacon at bring-up
@@ -1597,7 +1687,7 @@ pub async fn reboot_quiesce_loop<CS: CounterStore + 'static>(mac: DeviceNodeHand
 /// that arrives after its caller gave up cannot satisfy the next request.
 static IDENT_SEQ: AtomicU32 = AtomicU32::new(0);
 static IDENT_REQUEST: Signal<NodeMutex, (u32, IdentityForm)> = Signal::new();
-static IDENT_RESPONSE: Signal<NodeMutex, (u32, Option<IdentityBlob>)> = Signal::new();
+static IDENT_RESPONSE: LatestSlot<NodeMutex, (u32, Option<IdentityBlob>)> = LatestSlot::new();
 
 /// How long [`sign_identity_blob`] waits for the node's answer. Building
 /// and signing the blob is a few milliseconds of work; a node that has
@@ -1736,7 +1826,29 @@ fn initialize_mac<CS: CounterStore + 'static>(
 /// The caller spawns the loops and must do so promptly: `NODE_UP` is set
 /// here, so a `PROP_IDENT` read arriving between this returning and the
 /// spawns would wait on the signal.
-pub async fn bring_up<CS: CounterStore + 'static>(
+pub fn bring_up<CS: CounterStore + 'static>(
+    mac_arena: &'static mut DeviceNodeMacArena<CS>,
+    identity_secret: &[u8; 32],
+    node_seed: [u8; 32],
+    t_frame_ms: u32,
+    counters: CS,
+    duty: &'static umsh_ulcp_device::DutyLedger,
+    hooks: NodeHooks,
+) -> impl core::future::Future<Output = DeviceNodeParts<CS>> {
+    bring_up_with_packet_logging::<CS, true>(
+        mac_arena,
+        identity_secret,
+        node_seed,
+        t_frame_ms,
+        counters,
+        duty,
+        hooks,
+    )
+}
+
+/// Like [`bring_up`], with a choice of whether to install the debug sink's
+/// per-packet observers. Boards without a sink can omit them.
+pub async fn bring_up_with_packet_logging<CS: CounterStore + 'static, const LOG_PACKETS: bool>(
     mac_arena: &'static mut DeviceNodeMacArena<CS>,
     identity_secret: &[u8; 32],
     node_seed: [u8; 32],
@@ -1750,7 +1862,8 @@ pub async fn bring_up<CS: CounterStore + 'static>(
     let identity = SoftwareIdentity::from_secret_bytes(identity_secret);
     // Retained for the device-domain sync gate, which compares the
     // session's live PROP_DEV_KEY against the key this MAC actually holds.
-    let node_key = umsh_crypto::NodeIdentity::public_key(&identity).0;
+    let public_key = *umsh_crypto::NodeIdentity::public_key(&identity);
+    let node_key = public_key.0;
     NODE_KEY.lock(|key| key.replace(Some(node_key)));
     let identity_id = mac_cell
         .try_borrow_mut()
@@ -1772,23 +1885,25 @@ pub async fn bring_up<CS: CounterStore + 'static>(
     let node = host.add_node(identity_id);
     // Permanent observability tap: every packet the node processes is one
     // debug line. This is the device-domain acceptance instrument
-    // (multicast on a provisioned device channel shows up here) and it
+    // (multicast on a provisioned device group shows up here) and it
     // never consumes the packet. The subscription is leaked because the
     // node lives for the rest of the boot.
-    core::mem::forget(node.on_receive(|packet| {
-        let channel = packet
-            .channel()
-            .map(|info| u16::from_be_bytes(info.id().0))
-            .unwrap_or(0);
-        debug_log(format_args!(
-            "node rx: {:?} ch={:04x} len={} auth={}",
-            packet.packet_family(),
-            channel,
-            packet.payload().len(),
-            packet.source_authenticated(),
-        ));
-        false
-    }));
+    if LOG_PACKETS {
+        core::mem::forget(node.on_receive(|packet| {
+            let group_hint = packet
+                .group()
+                .map(|info| u16::from_be_bytes(info.hint().0))
+                .unwrap_or(0);
+            debug_log(format_args!(
+                "node rx: {:?} group={:04x} len={} auth={}",
+                packet.packet_family(),
+                group_hint,
+                packet.payload().len(),
+                packet.source_authenticated(),
+            ));
+            false
+        }));
+    }
     // Node Management Requests. The tap only decides whether the sender
     // is entitled to be heard and queues what is; the exchange itself is
     // run by `admin_responder::responder_loop`, which the board spawns.
@@ -1810,33 +1925,39 @@ pub async fn bring_up<CS: CounterStore + 'static>(
             .set_payload_admission(Some(crate::node_msg::admits))
             .await;
     }
+    // A communicator's person may refuse strangers: the device identity
+    // then declines what they ask acknowledgment for.
+    #[cfg(feature = "communicator")]
+    MacHandle::new(mac_cell)
+        .set_sender_admission(Some(&ADMISSION))
+        .await;
     // Identity Request observability tap. The actual reply is produced by
     // the built-in responder enabled below (a targeted unicast identity,
     // echoing any NONCE); this handler only logs, and never consumes.
-    core::mem::forget(node.on_mac_command(|from, command| {
-        if let umsh_node::OwnedMacCommand::IdentityRequest { options } = command {
-            let nonce = umsh_node::mac_command::IdentityRequestFilters::new(options)
-                .nonce()
-                .ok()
-                .flatten();
-            debug_log(format_args!(
-                "node identity-request: from {:02x}{:02x}.. nonce={:?}",
-                from.0[0], from.0[1], nonce
-            ));
-        }
-    }));
+    if LOG_PACKETS {
+        core::mem::forget(node.on_mac_command(|from, command| {
+            if let umsh_node::OwnedMacCommand::IdentityRequest { options } = command {
+                let nonce = umsh_node::mac_command::IdentityRequestFilters::new(options)
+                    .nonce()
+                    .ok()
+                    .flatten();
+                debug_log(format_args!(
+                    "node identity-request: from {:02x}{:02x}.. nonce={:?}",
+                    from.0[0], from.0[1], nonce
+                ));
+            }
+        }));
+    }
     // Enable the built-in Identity Request responder. Role and
     // capabilities start derived and are corrected by the first
     // device-domain sync; the name tracks the live device name via
     // `identity_profile_loop`. The default policy answers every request
-    // whose filters select us, including our full source key when the
-    // request wasn't authenticated to us. Replies are authenticated
-    // unicast—never signed, never a broadcast fallback: a request whose
-    // source can't be resolved to a key is dropped by the MAC before the
-    // responder runs.
+    // whose filters select us, naming us by hint only when the requester
+    // must already hold our key (an authenticated unicast or group
+    // unicast). Replies are authenticated unicast—never signed, never a
+    // broadcast fallback: a request whose source can't be resolved to a key
+    // is dropped by the node's receive path before the responder runs.
     {
-        use umsh_crypto::NodeIdentity as _;
-        let public_key = *SoftwareIdentity::from_secret_bytes(identity_secret).public_key();
         let (role, capabilities) = advertised_identity(repeater_mode::OFF, false, false, None);
         let mut profile = NodeIdentityProfile::new(public_key, role, capabilities);
         profile.name = profile_name();
@@ -1853,7 +1974,7 @@ pub async fn bring_up<CS: CounterStore + 'static>(
     NODE_UP.store(true, Ordering::Relaxed);
     DeviceNodeParts {
         host,
-        node: node.clone(),
+        node,
         mac: MacHandle::new(mac_cell),
         node_key,
     }
@@ -1873,7 +1994,7 @@ mod tests {
             kind: AnnouncementKind::Advertisement,
             flood_hops: 0,
             full_source: true,
-            channel_key: None,
+            group_key: None,
         };
         while BEACON_TRIGGER.try_receive().is_ok() {}
         LOCAL_ANNOUNCE_OUTCOME.reset();

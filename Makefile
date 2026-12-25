@@ -28,8 +28,8 @@
 	merged-bin-tbeam-supreme merged-bin-tlora-pager \
 	merged-bin-xiao-esp32s3 \
 	release-artifacts release-stage release-publish release-mirror \
-	ios-mobile-core ios-archive ios-upload \
-	android-mobile-core android-debug android-release android-test \
+	ios-mobile-core ios-strings ios-archive ios-upload \
+	android-mobile-core android-debug android-release android-bundle android-sign-bundle android-upload-keys android-ykcs11-cfg android-test \
 	android-install android-avd android-emulator android-connected-test android-notification-ask-test android-shots android-bridge android-bridge-config \
 	android-ble-peripheral android-ble-device ble-test-peripheral-check ble-test-vectors \
 	build-simulator-communicator run-simulator-communicator \
@@ -62,6 +62,9 @@
 # property values (docs/firmware-architecture.md).
 
 TARGET_DIR := target/thumbv7em-none-eabihf/release
+
+# Cargo appends the generated path remaps to each board's linker flags.
+NRF_CARGO_FLAGS := --config ../../target/nrf52-paths.toml
 
 # Release staging. `VERSION` is the release *tag*—`fw-2026.08.01`, never the
 # bare number—and it defaults to the tag on HEAD, so cutting a release takes
@@ -119,6 +122,11 @@ export UMSH_FW_VERSION
 # The five boards that ship a UF2 and a DFU package.
 RELEASE_BOARDS_NRF52 = techo t1000e sensecap-solar wio-tracker-l1 xiao-nrf52
 
+.PHONY: nrf52-paths
+$(addprefix build-,$(RELEASE_BOARDS_NRF52)): nrf52-paths
+nrf52-paths:
+	python3 scripts/nrf52_paths.py $(RELEASE_BOARDS_NRF52)
+
 # The Espressif images, which ship a merged `.bin` instead: no UF2
 # bootloader, so no family id or app base, and a different artifact
 # entirely. These are ESP32-S3, which `merged-bin-%` assumes. heltec-v2 is
@@ -128,7 +136,7 @@ RELEASE_BOARDS_ESP32 = heltec-v3 heltec-v3-bridge tbeam-supreme tlora-pager \
 	tdeck xiao-esp32s3
 
 build-techo:
-	cd firmware/techo && cargo build --release
+	cd firmware/techo && cargo build --release $(NRF_CARGO_FLAGS)
 	scripts/mkimage.py --board techo --hex $(TARGET_DIR)/firmware-techo
 
 flash-techo: build-techo
@@ -136,7 +144,7 @@ flash-techo: build-techo
 		$(TARGET_DIR)/firmware-techo.uf2
 
 build-wio-tracker-l1:
-	cd firmware/wio-tracker-l1 && cargo build --release
+	cd firmware/wio-tracker-l1 && cargo build --release $(NRF_CARGO_FLAGS)
 	scripts/mkimage.py --board wio-tracker-l1 --hex $(TARGET_DIR)/firmware-wio-tracker-l1
 
 flash-wio-tracker-l1: build-wio-tracker-l1
@@ -187,22 +195,21 @@ endef
 # preset in scripts/firmware_image.py is EXPECTED pending Phase 0 confirmation of
 # the family ID and volume name.
 build-sensecap-solar:
-	cd firmware/sensecap-solar && cargo build --release
+	cd firmware/sensecap-solar && cargo build --release $(NRF_CARGO_FLAGS)
 	scripts/mkimage.py --board sensecap-solar --hex $(TARGET_DIR)/firmware-sensecap-solar
 
 flash-sensecap-solar: build-sensecap-solar
 	scripts/flash.py --board sensecap-solar --copy-default \
 		$(TARGET_DIR)/firmware-sensecap-solar.uf2
 
-# Seeed XIAO nRF52840 + Wio-SX1262 Kit. Retail units mount their DFU
-# volume as XIAO-SENSE (Seeed ships the *Sense* bootloader config on plain
-# hardware); a re-bootloadered unit may present XIAO-BOOT instead, so
-# --copy-default can miss. Override with `--copy-to` or drag the .uf2
-# across by hand if it does. The image is packed with the generic
-# 0xADA52840 family, which both configs accept—a wrong-family UF2 is
-# copied with no error and silently not written.
+# Seeed XIAO nRF52840 + Wio-SX1262 Kit. The OTAFIX bootloader mounts its
+# DFU volume as XIAO-BOOT; retail units on Seeed's original bootloader
+# mount as XIAO-SENSE. --copy-default takes either, and warns on the old
+# one. The image is packed with the generic 0xADA52840 family, which both
+# accept—a wrong-family UF2 is copied with no error and silently not
+# written.
 build-xiao-nrf52:
-	cd firmware/xiao-nrf52 && cargo build --release
+	cd firmware/xiao-nrf52 && cargo build --release $(NRF_CARGO_FLAGS)
 	scripts/mkimage.py --board xiao-nrf52 --hex $(TARGET_DIR)/firmware-xiao-nrf52
 
 flash-xiao-nrf52: build-xiao-nrf52
@@ -261,7 +268,7 @@ flash-ble-xiao-nrf52 flash-ble-sensecap-solar: flash-ble-%: ble-dfu-check
 		flash "$(FW_DIR)/umsh-$*-$(FW_VERSION)-dfu.zip" --address "$(DFU_BLE_ADDRESS)"
 
 build-t1000e:
-	cd firmware/t1000e && cargo build --release
+	cd firmware/t1000e && cargo build --release $(NRF_CARGO_FLAGS)
 	scripts/mkimage.py --board t1000e --hex $(TARGET_DIR)/firmware-t1000e
 
 flash-t1000e: build-t1000e
@@ -743,6 +750,15 @@ IOS_UPLOAD_ARCHIVE ?= $(shell ls -dt $(IOS_ARCHIVES_ROOT)/*/UMSH*.xcarchive 2>/d
 ios-mobile-core:
 	scripts/ios/build-mobile-core.sh
 
+# Bring the string catalogs up to date with the code, with no need to open
+# Xcode. Run it after changing any text in the app, and commit the catalogs
+# with the change; CI fails on one that is out of date. The core is built only
+# if it never was, since the strings come from the Swift sources.
+ios-strings:
+	@test -d packages/UMSHMobileCore/Artifacts/UMSHMobileCoreFFI.xcframework || \
+		$(MAKE) ios-mobile-core
+	scripts/ios/export-localizations.sh
+
 ios-archive: ios-mobile-core
 	@test -f regions/dist/world.regiondb || \
 		{ echo "No regions/dist/world.regiondb—an archive must bundle the real"; \
@@ -782,7 +798,14 @@ ifneq ($(JAVA_HOME),)
 export JAVA_HOME
 endif
 
-GRADLE := apps/android/gradlew -p apps/android
+# Every build's version code is the commit count of HEAD, as with
+# IOS_BUILD_NUMBER; Gradle reads it from git, so Android Studio's builds carry
+# it too. A shorter side branch reuses a number Play has accepted, and Play
+# rejects the duplicate. Override it for that case, or any one-off:
+#
+#     make android-sign-bundle UPLOAD_KEY_SLOT=9c ANDROID_BUILD_NUMBER=$(date -u +%s)
+ANDROID_BUILD_NUMBER ?=
+GRADLE := apps/android/gradlew -p apps/android $(if $(ANDROID_BUILD_NUMBER),-Pumsh.versionCode=$(ANDROID_BUILD_NUMBER))
 
 # The `.so` for each ABI and the Kotlin bindings, without the app.
 android-mobile-core:
@@ -793,6 +816,78 @@ android-debug:
 
 android-release:
 	$(GRADLE) assembleRelease
+
+# The release app bundle for Play, unsigned. `android-sign-bundle` builds it
+# and signs it with the upload key on a YubiKey (PIV, through ykcs11) into
+# app-release-signed.aab; jarsigner asks for the PIV PIN. UPLOAD_KEY_SLOT is
+# the key's PIV slot (9a, 9c, 9d, 9e, or 82–95), which becomes ykcs11's name
+# for it; UPLOAD_KEY_ALIAS gives that name directly instead.
+# `android-upload-keys` lists the names. See docs/android-releases.md.
+#
+# The upload key is also the app signing key, so the same target makes the
+# GitHub APK: bundletool's universal APK of the same bundle, signed by
+# apksigner with that key (it asks for the PIN again) into UMSH-<code>.apk.
+# It and Play's builds install over each other. apksigner builds its PKCS#11
+# provider by reflection, which Java 17 refuses unless the provider's package
+# is exported to it.
+ANDROID_BUNDLE_DIR := apps/android/app/build/outputs/bundle/release
+ANDROID_VERSION_CODE = $(or $(ANDROID_BUILD_NUMBER),$(shell git rev-list --count HEAD))
+ANDROID_APK = $(ANDROID_BUNDLE_DIR)/UMSH-$(ANDROID_VERSION_CODE).apk
+ANDROID_BUILD_TOOLS ?= $(lastword $(sort $(wildcard $(ANDROID_HOME)/build-tools/*)))
+APKSIGNER = $(if $(JAVA_HOME),PATH="$(JAVA_HOME)/bin:$$PATH") $(ANDROID_BUILD_TOOLS)/apksigner \
+	-J-add-exports=jdk.crypto.cryptoki/sun.security.pkcs11=ALL-UNNAMED
+APKSIGNER_PKCS11 = --provider-class sun.security.pkcs11.SunPKCS11 --provider-arg $(YKCS11_CFG) \
+	--ks NONE --ks-type PKCS11 --v4-signing-enabled false
+YKCS11_LIBRARY ?= $(firstword $(wildcard /opt/homebrew/lib/libykcs11.dylib /usr/local/lib/libykcs11.dylib))
+PIV_SLOT_NAME_9a := PIV Authentication
+PIV_SLOT_NAME_9c := Digital Signature
+PIV_SLOT_NAME_9d := Key Management
+PIV_SLOT_NAME_9e := Card Authentication
+PIV_RETIRED_SLOTS := 82:1 83:2 84:3 85:4 86:5 87:6 88:7 89:8 8a:9 8b:10 \
+	8c:11 8d:12 8e:13 8f:14 90:15 91:16 92:17 93:18 94:19 95:20
+$(foreach p,$(PIV_RETIRED_SLOTS),$(eval PIV_SLOT_NAME_$(word 1,$(subst :, ,$(p))) := Retired Key $(word 2,$(subst :, ,$(p)))))
+UPLOAD_KEY_SLOT ?=
+UPLOAD_KEY_SLOT_NAME = $(PIV_SLOT_NAME_$(shell printf '%s' '$(UPLOAD_KEY_SLOT)' | tr A-F a-f))
+UPLOAD_KEY_ALIAS ?= $(if $(UPLOAD_KEY_SLOT_NAME),X.509 Certificate for $(UPLOAD_KEY_SLOT_NAME))
+YKCS11_CFG := apps/android/app/build/ykcs11.cfg
+JAVA_BIN := $(if $(JAVA_HOME),$(JAVA_HOME)/bin/,)
+PKCS11_KEYSTORE = -keystore NONE -storetype PKCS11 -addprovider SunPKCS11 -providerArg $(YKCS11_CFG)
+
+android-bundle:
+	$(GRADLE) :app:bundleRelease
+
+android-ykcs11-cfg:
+	@test -n "$(YKCS11_LIBRARY)" || { echo "libykcs11 not found: brew install yubico-piv-tool, or set YKCS11_LIBRARY"; exit 1; }
+	@mkdir -p $(dir $(YKCS11_CFG))
+	@printf 'name = yubikey\nlibrary = %s\n' "$(YKCS11_LIBRARY)" > $(YKCS11_CFG)
+
+android-upload-keys: android-ykcs11-cfg
+	$(JAVA_BIN)keytool -list $(PKCS11_KEYSTORE)
+
+android-sign-bundle: android-ykcs11-cfg
+	@command -v bundletool >/dev/null || { echo "bundletool not found: brew install bundletool"; exit 1; }
+	@test -x "$(ANDROID_BUILD_TOOLS)/apksigner" || { echo "No Android build-tools under $(ANDROID_HOME)/build-tools: sdkmanager \"build-tools;36.0.0\""; exit 1; }
+	@test -n "$(UPLOAD_KEY_ALIAS)" || { echo "Set UPLOAD_KEY_SLOT to the upload key's PIV slot (9a, 9c, 9d, 9e, 82–95)"; exit 1; }
+	$(MAKE) android-bundle
+	rm -f $(ANDROID_BUNDLE_DIR)/app-release-signed.aab
+	$(JAVA_BIN)jarsigner $(PKCS11_KEYSTORE) -sigalg SHA256withRSA -digestalg SHA-256 \
+		-signedjar $(ANDROID_BUNDLE_DIR)/app-release-signed.aab \
+		$(ANDROID_BUNDLE_DIR)/app-release.aab "$(UPLOAD_KEY_ALIAS)"
+	$(JAVA_BIN)jarsigner -verify $(ANDROID_BUNDLE_DIR)/app-release-signed.aab
+	$(JAVA_BIN)keytool -printcert -jarfile $(ANDROID_BUNDLE_DIR)/app-release-signed.aab | grep -E 'Owner|SHA256'
+	rm -f $(ANDROID_BUNDLE_DIR)/universal.apks $(ANDROID_BUNDLE_DIR)/universal*.apk $(ANDROID_BUNDLE_DIR)/UMSH-*.apk
+	bundletool build-apks --mode=universal --bundle=$(ANDROID_BUNDLE_DIR)/app-release.aab \
+		--output=$(ANDROID_BUNDLE_DIR)/universal.apks
+	unzip -p $(ANDROID_BUNDLE_DIR)/universal.apks universal.apk > $(ANDROID_BUNDLE_DIR)/universal.apk
+	$(ANDROID_BUILD_TOOLS)/zipalign -f -P 16 4 $(ANDROID_BUNDLE_DIR)/universal.apk $(ANDROID_BUNDLE_DIR)/universal-aligned.apk
+	$(APKSIGNER) sign $(APKSIGNER_PKCS11) --ks-key-alias "$(UPLOAD_KEY_ALIAS)" \
+		--out $(ANDROID_APK) $(ANDROID_BUNDLE_DIR)/universal-aligned.apk
+	rm -f $(ANDROID_BUNDLE_DIR)/universal.apks $(ANDROID_BUNDLE_DIR)/universal*.apk
+	$(APKSIGNER) verify --print-certs $(ANDROID_APK) | grep -E 'DN|SHA-256'
+	@echo "Version code $(ANDROID_VERSION_CODE)"
+	@echo "Upload $(ANDROID_BUNDLE_DIR)/app-release-signed.aab with apps/android/app/build/outputs/mapping/release/mapping.txt"
+	@echo "Attach $(ANDROID_APK) to the GitHub release, with its SHA-256:"
+	@shasum -a 256 $(ANDROID_APK)
 
 # The JVM unit tests, against a host build of the core, and the custom lint
 # checks' own tests.
@@ -850,8 +945,8 @@ android-notification-ask-test:
 # FONTSCALE, WINDOW (phone, tablet, medium, fold, landscape; without it, the
 # device's own) and A11Y go to the tests' ShotRule; DENSITY is the Display
 # size. The files land in SHOTS_OUT; the target fails when any test does.
-#   make android-shots CLASS=ChannelsShots
-#   make android-shots CLASS=ChannelsShots,PeersShots LOCALE=ar-XB A11Y=1
+#   make android-shots CLASS=GroupsShots
+#   make android-shots CLASS=GroupsShots,PeersShots LOCALE=ar-XB A11Y=1
 SHOTS ?= light
 SHOTS_TIMEOUT ?= 1800
 SHOTS_OUT ?= build/android-shots
@@ -862,7 +957,7 @@ SHOTS_ARGS = -e shots $(SHOTS) \
 	$(if $(A11Y),-e a11y $(A11Y))
 
 android-shots:
-	@test -n "$(CLASS)" || { echo "android-shots: name the classes, CLASS=ChannelsShots,..."; exit 2; }
+	@test -n "$(CLASS)" || { echo "android-shots: name the classes, CLASS=GroupsShots,..."; exit 2; }
 	$(GRADLE) :app:assembleDebug :app:assembleDebugAndroidTest
 	$(ADB) $(if $(ANDROID_SERIAL),-s $(ANDROID_SERIAL)) install -r -t apps/android/app/build/outputs/apk/debug/app-debug.apk
 	$(ADB) $(if $(ANDROID_SERIAL),-s $(ANDROID_SERIAL)) install -r -t apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -1001,7 +1096,7 @@ install-umsh-bridge:
 #   make simulator-communicator-tours    # the walkthroughs, on both boards
 #
 # The tours in tours/ run on both boards, those in tours/tdeck/ on the T-Deck
-# alone, and those in tours/long/ on both boards with the public channel's
+# alone, and those in tours/long/ on both boards with the Public group's
 # long history, each into $(TOURS_OUT)/BOARD/TOUR/. Those in tours/tiles/ (both
 # boards) and tours/tdeck/tiles/ (the T-Deck) read map tiles from the synthetic
 # card in $(TOURS_CARD), which scripts/map_tile_card.py writes. To see what a change did to
@@ -1330,9 +1425,11 @@ site-preview: docs rust-docs-nightly
 		{ echo "zola not found. Install it with: brew install zola"; exit 1; }
 	$(ZOLA) --root site build --base-url $(SITE_PREVIEW_URL)
 	rm -rf target/site-preview
-	mkdir -p target/site-preview/docs/protocol target/site-preview/docs/rust
+	mkdir -p target/site-preview/docs/protocol target/site-preview/docs/ueps \
+		target/site-preview/docs/rust
 	cp -R site/public/. target/site-preview/
 	cp -R docs/protocol-legacy/book/. target/site-preview/docs/protocol/
+	cp -R docs/protocol/book/. target/site-preview/docs/ueps/
 	cp -R target/doc/. target/site-preview/docs/rust/
 	cp docs/rust-index.html target/site-preview/docs/rust/index.html
 	@# Layer in whatever release has been staged locally, in the same shape
@@ -1355,6 +1452,7 @@ site-preview: docs rust-docs-nightly
 #
 #   /              the Zola site—wiped and replaced on every run
 #   /docs/protocol the legacy mdBook spec (docs/protocol-legacy)—wiped and replaced on every run
+#   /docs/ueps     the UEP mdBook (docs/protocol)—wiped and replaced on every run
 #   /docs/rust     rustdoc—wiped and replaced by `gh-pages`, left alone by
 #                  `gh-pages-site`
 #   /firmware      release artifacts, written by `release-mirror`
@@ -1412,10 +1510,11 @@ define gh-pages-lay
 	find $(GH_PAGES_WT) -mindepth 1 -maxdepth 1 \
 		! -name .git ! -name docs ! -name firmware ! -name tools \
 		-exec rm -rf {} +
-	rm -rf $(GH_PAGES_WT)/docs/protocol
+	rm -rf $(GH_PAGES_WT)/docs/protocol $(GH_PAGES_WT)/docs/ueps
 	cp -R site/public/. $(GH_PAGES_WT)/
-	mkdir -p $(GH_PAGES_WT)/docs/protocol
+	mkdir -p $(GH_PAGES_WT)/docs/protocol $(GH_PAGES_WT)/docs/ueps
 	cp -R docs/protocol-legacy/book/. $(GH_PAGES_WT)/docs/protocol/
+	cp -R docs/protocol/book/. $(GH_PAGES_WT)/docs/ueps/
 	touch $(GH_PAGES_WT)/.nojekyll
 endef
 

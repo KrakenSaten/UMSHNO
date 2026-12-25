@@ -1,8 +1,8 @@
 use core::num::NonZeroU8;
 use heapless::Vec;
 use umsh_core::{
-    ChannelId, ChannelKey, FloodHops, MicSize, NodeHint, PacketHeader, PacketType, ParsedOptions,
-    PayloadType, PublicKey, RepeaterHint, SecInfo, options::TraceRef,
+    FloodHops, GroupHint, GroupKey, MicSize, NodeHint, PacketHeader, PacketType, ParsedOptions,
+    PayloadType, PublicKey, RegionList, RegionOption, RepeaterHint, SecInfo, options::TraceRef,
 };
 use umsh_hal::Snr;
 
@@ -19,7 +19,7 @@ use crate::{
 /// implies that the receiver heard the packet.
 ///
 /// When [`Mac::queue_unicast`](crate::Mac::queue_unicast) or
-/// [`Mac::queue_blind_unicast`](crate::Mac::queue_blind_unicast) is called with
+/// [`Mac::queue_group_unicast`](crate::Mac::queue_group_unicast) is called with
 /// `options.ack_requested = true`, the coordinator allocates a `SendReceipt` from the
 /// identity slot's internal sequence counter and returns it wrapped in `Some(...)`.
 /// The application stores this token and watches for it to appear in a future MAC event
@@ -61,13 +61,13 @@ pub struct SendReceipt(pub u32);
 ///   preferred for unicast; 4-byte may be acceptable for low-bandwidth broadcast beacons.
 /// - **`flood_hops`**—`None` disables flood forwarding (point-to-point or source-routed
 ///   only). `Some(n)` caps the initial `FHOPS_REM` budget; repeaters decrement it and drop
-///   at zero. For unicast and blind unicast this is a ceiling rather than a fixed value:
+///   at zero. For unicast and group unicast this is a ceiling rather than a fixed value:
 ///   a route already learned for the peer narrows the budget to what that route costs plus
 ///   whatever slack the route's far end earns (see
 ///   [`established_route_slack`](crate::established_route_slack)), so an
 ///   established path does not re-flood the whole mesh. Clear the cached
 ///   route to restore the full requested discovery budget.
-/// - **`trace`**—unicast and blind unicast trace automatically when the peer
+/// - **`trace`**—unicast and group unicast trace automatically when the peer
 ///   may hold no working path back: no route is known to it, its latest packet
 ///   had to flood to reach us, or nothing from it has reached us without
 ///   flooding for [`TRACE_ROUTE_REFRESH_MS`](crate::TRACE_ROUTE_REFRESH_MS).
@@ -106,8 +106,9 @@ pub struct SendOptions {
     pub source_route: Option<Vec<RepeaterHint, MAX_SOURCE_ROUTE_HINTS>>,
     /// Flood budget past the end of the route, overriding the MAC's own.
     pub route_slack: Option<u8>,
-    /// Optional region-code option.
-    pub region_code: Option<[u8; 2]>,
+    /// The regions a flood of the frame is confined to. Empty sends no
+    /// Region option.
+    pub regions: RegionList,
     /// Whether to include a random salt in SECINFO.
     pub salt: bool,
     /// Optional delay before the first transmit attempt, in milliseconds.
@@ -119,7 +120,7 @@ pub struct SendOptions {
     /// actual transmit, not at queue time.
     pub tx_delay_ms: Option<u16>,
     /// The `ack_mic` of a received packet this send answers, carried as a
-    /// piggy-backed acknowledgment (the Ack MIC option). Unicast and blind
+    /// piggy-backed acknowledgment (the Ack MIC option). Unicast and group
     /// unicast only; left off when it would not fit the frame.
     pub ack_mic: Option<[u8; 4]>,
     /// Whether to sign the frame with the sending identity: a Frame
@@ -154,7 +155,7 @@ impl Default for SendOptions {
             trace: false,
             source_route: None,
             route_slack: None,
-            region_code: None,
+            regions: RegionList::new(),
             salt: false,
             tx_delay_ms: None,
             ack_mic: None,
@@ -202,7 +203,7 @@ impl SendOptions {
 
     /// Request that a trace-route option be added.
     ///
-    /// This is a floor, not a switch: a unicast or blind unicast to a peer
+    /// This is a floor, not a switch: a unicast or group unicast to a peer
     /// that may hold no working path back carries a trace route whether or
     /// not the caller asked for one, so the destination can learn a path
     /// back. Leaving it unset means "no trace beyond what routing needs",
@@ -254,9 +255,9 @@ impl SendOptions {
         self
     }
 
-    /// Set the region-code option.
-    pub fn with_region_code(mut self, code: [u8; 2]) -> Self {
-        self.region_code = Some(code);
+    /// Confine a flood of the frame to `regions`.
+    pub fn with_regions(mut self, regions: RegionList) -> Self {
+        self.regions = regions;
         self
     }
 
@@ -425,7 +426,7 @@ pub enum CompletionSignal {
 ///
 /// The coordinator's [`IdentitySlot`](crate::IdentitySlot) maintains a `LinearMap` of
 /// `PendingAck` records keyed by [`SendReceipt`], one per active tracked send—every
-/// ACK-requested send, plus every non-ACK unicast or blind unicast that travels through
+/// ACK-requested send, plus every non-ACK unicast or group unicast that travels through
 /// repeaters and therefore retries until a repeat is heard ([`CompletionSignal`]). The
 /// record holds everything needed to detect completion, detect timeout, and retransmit:
 ///
@@ -467,7 +468,9 @@ pub struct PendingAck<const FRAME: usize = MAX_RESEND_FRAME_LEN> {
     pub peer: PublicKey,
     /// Retransmission data.
     pub resend: ResendRecord<FRAME>,
-    /// Initial send timestamp in milliseconds.
+    /// When the send first went on the air, in milliseconds. Neither a
+    /// retransmission nor a Route Retry moves it, so it bounds how long
+    /// further Route Retries may follow.
     pub sent_ms: u64,
     /// Absolute deadline for the final ACK—or, for a
     /// [`CompletionSignal::RepeatOnly`] entry, the terminal deadline after
@@ -492,12 +495,25 @@ pub struct PendingAck<const FRAME: usize = MAX_RESEND_FRAME_LEN> {
     /// ([`PeerRegistry::provisional_route`](crate::PeerRegistry::provisional_route)).
     /// Consumed when the attempt enters route recovery.
     pub(crate) provisional_route: bool,
+    /// The attempt followed a candidate route, as a Route Retry
+    /// ([`PeerRegistry::offer_candidate_route`](crate::PeerRegistry)).
+    /// Consumed when the attempt enters route recovery.
+    pub(crate) candidate_route: bool,
     /// The attempt rode a held route and missed, so whatever acknowledges
     /// this send now came back through the flood fallback.
     pub(crate) held_route_missed: bool,
-    /// This send has had its one Route Retry, even if the retry had to go
-    /// out as the original frame rather than its rewrite.
-    pub(crate) route_retry_spent: bool,
+    /// Route Retries this send has made, and so the count its latest one
+    /// carried, even if a retry had to go out as the frame before it rather
+    /// than its rewrite.
+    pub(crate) route_retries: u8,
+    /// The count this send's one flooded Route Retry carried; zero while it
+    /// is unspent.
+    pub(crate) flooded_retry: u8,
+    /// Some attempt of this send followed a provisional or candidate route.
+    /// Unlike the two flags above, it is never consumed: a Route Retry
+    /// count is anyone's to rewrite in flight, so no report on this send
+    /// can be told apart from one about a trial copy.
+    pub(crate) followed_trial: bool,
     /// The send was a [reachability test](SendOptions::reachability_test),
     /// which earns its Route Retry without the peer having been heard.
     pub(crate) reachability_test: bool,
@@ -546,8 +562,11 @@ impl<const FRAME: usize> PendingAck<FRAME> {
             confirm_key: None,
             cached_route_revision: 0,
             provisional_route: false,
+            candidate_route: false,
             held_route_missed: false,
-            route_retry_spent: false,
+            route_retries: 0,
+            flooded_retry: 0,
+            followed_trial: false,
             reachability_test: false,
             reply: false,
             adopt_on_ack: None,
@@ -572,8 +591,11 @@ impl<const FRAME: usize> PendingAck<FRAME> {
             confirm_key: None,
             cached_route_revision: 0,
             provisional_route: false,
+            candidate_route: false,
             held_route_missed: false,
-            route_retry_spent: false,
+            route_retries: 0,
+            flooded_retry: 0,
+            followed_trial: false,
             reachability_test: false,
             reply: false,
             adopt_on_ack: None,
@@ -599,8 +621,11 @@ impl<const FRAME: usize> PendingAck<FRAME> {
             confirm_key: None,
             cached_route_revision: 0,
             provisional_route: false,
+            candidate_route: false,
             held_route_missed: false,
-            route_retry_spent: false,
+            route_retries: 0,
+            flooded_retry: 0,
+            followed_trial: false,
             reachability_test: false,
             reply: false,
             adopt_on_ack: None,
@@ -644,9 +669,10 @@ pub enum PendingAckError {
 ///
 /// Priority levels from highest to lowest:
 ///
-/// - **`ImmediateAck`** (rank 0)—MAC ACK frames generated in response to a received
-///   unicast or blind-unicast with ACK-requested. Must be sent as quickly as possible so
-///   the original sender's retransmit timer does not expire.
+/// - **`ImmediateAck`** (rank 0)—acknowledgments of a received unicast or group-unicast
+///   with ACK-requested. Must be sent as quickly as possible so the original sender's
+///   retransmit timer does not expire. The one that holds the immediate slot goes without
+///   sensing the channel until its deadline; the others sense it.
 /// - **`EmergencyForward`** (rank 1)—a forward of an `EMERGENCY` multicast: unencrypted,
 ///   with its full source address, and verified under the group's key. It goes ahead of
 ///   the other forwards (UEP-0021), and behind immediate ACKs, which are short and answer
@@ -892,11 +918,6 @@ impl<const FRAME: usize> QueuedTx<FRAME> {
     pub fn is_ready(&self, now_ms: u64) -> bool {
         self.not_before_ms <= now_ms
     }
-
-    /// Whether the entry is an immediate ACK whose time has passed.
-    fn is_ready_immediate_ack(&self, now_ms: u64) -> bool {
-        self.priority == TxPriority::ImmediateAck && self.is_ready(now_ms)
-    }
 }
 
 /// The frame counter `frame` was sealed or signed with: its SECINFO
@@ -981,6 +1002,28 @@ impl<const N: usize, const FRAME: usize> TxQueue<N, FRAME> {
         Ok(sequence)
     }
 
+    /// Return an entry that [`take`](Self::take) removed to the place it
+    /// had in line.
+    pub(crate) fn put_back(&mut self, entry: QueuedTx<FRAME>) -> Result<(), CapacityError> {
+        self.entries.push(entry).map_err(|_| CapacityError)
+    }
+
+    /// Whether an earlier send of the same identity, at the same priority,
+    /// is waiting out a busy channel. A later one does not go around it:
+    /// the channel was busy for both, and a peer is best served the parts
+    /// of a message in order.
+    pub(crate) fn is_behind_a_busy_send(&self, entry: &QueuedTx<FRAME>, now_ms: u64) -> bool {
+        entry.identity_id.is_some()
+            && entry.priority != TxPriority::ImmediateAck
+            && self.entries.iter().any(|earlier| {
+                earlier.sequence < entry.sequence
+                    && earlier.priority == entry.priority
+                    && earlier.identity_id == entry.identity_id
+                    && earlier.cad_attempts > 0
+                    && !earlier.is_ready(now_ms)
+            })
+    }
+
     /// Enqueue a frame with explicit timer and CAD state.
     #[allow(
         clippy::too_many_arguments,
@@ -1029,23 +1072,13 @@ impl<const N: usize, const FRAME: usize> TxQueue<N, FRAME> {
         self.pop_best_matching(|entry| entry.is_ready(now_ms))
     }
 
-    /// Remove and return the oldest immediate-ACK entry that is ready to send
-    /// at `now_ms`. Only these may transmit during a post-transmit listen
-    /// window; everything else stays queued until the window closes.
-    pub fn pop_ready_immediate_ack(&mut self, now_ms: u64) -> Option<QueuedTx<FRAME>> {
-        self.pop_best_matching(|entry| entry.is_ready_immediate_ack(now_ms))
-    }
-
-    /// The entry [`pop_ready`](Self::pop_ready) would return, left in place.
-    pub fn peek_ready(&self, now_ms: u64) -> Option<&QueuedTx<FRAME>> {
-        self.best_matching(|entry| entry.is_ready(now_ms))
-            .map(|index| &self.entries[index])
-    }
-
-    /// The entry [`pop_ready_immediate_ack`](Self::pop_ready_immediate_ack)
-    /// would return, left in place.
-    pub fn peek_ready_immediate_ack(&self, now_ms: u64) -> Option<&QueuedTx<FRAME>> {
-        self.best_matching(|entry| entry.is_ready_immediate_ack(now_ms))
+    /// The highest-priority queued frame that matches `predicate`, left in
+    /// place.
+    pub fn peek_matching(
+        &self,
+        predicate: impl FnMut(&QueuedTx<FRAME>) -> bool,
+    ) -> Option<&QueuedTx<FRAME>> {
+        self.best_matching(predicate)
             .map(|index| &self.entries[index])
     }
 
@@ -1110,16 +1143,6 @@ impl<const N: usize, const FRAME: usize> TxQueue<N, FRAME> {
     /// Return whether the queue contains any entry that is ready to send now.
     pub fn has_ready(&self, now_ms: u64) -> bool {
         self.entries.iter().any(|entry| entry.is_ready(now_ms))
-    }
-
-    /// Return whether the queue contains an immediate-ACK entry that is
-    /// ready to send now. Only these may transmit during a post-transmit
-    /// listen window, so a wait predicate must not treat other ready
-    /// entries as actionable while one is open.
-    pub fn has_ready_immediate_ack(&self, now_ms: u64) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.is_ready_immediate_ack(now_ms))
     }
 
     /// Remove and return the first queued frame matching `predicate`.
@@ -1195,17 +1218,17 @@ impl<const N: usize, const FRAME: usize> TxQueue<N, FRAME> {
 
 /// Borrowing view of an inbound MAC event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelInfoRef<'a> {
-    pub id: ChannelId,
-    pub key: &'a ChannelKey,
+pub struct GroupInfoRef<'a> {
+    pub hint: GroupHint,
+    pub key: &'a GroupKey,
 }
 
-impl<'a> ChannelInfoRef<'a> {
-    pub fn id(&self) -> ChannelId {
-        self.id
+impl<'a> GroupInfoRef<'a> {
+    pub fn hint(&self) -> GroupHint {
+        self.hint
     }
 
-    pub fn key(&self) -> &'a ChannelKey {
+    pub fn key(&self) -> &'a GroupKey {
         self.key
     }
 }
@@ -1213,7 +1236,7 @@ impl<'a> ChannelInfoRef<'a> {
 /// Coarser grouping of on-wire packet types.
 ///
 /// This is useful for applications that care about "unicast-like" or
-/// "blind-unicast-like" traffic without matching both ACK and non-ACK packet
+/// "group-unicast-like" traffic without matching both ACK and non-ACK packet
 /// variants individually.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketFamily {
@@ -1221,7 +1244,7 @@ pub enum PacketFamily {
     MacAck,
     Unicast,
     Multicast,
-    BlindUnicast,
+    GroupUnicast,
     Reserved,
 }
 
@@ -1232,10 +1255,10 @@ impl PacketFamily {
             Self::MacAck => packet_type == PacketType::MacAck,
             Self::Unicast => matches!(packet_type, PacketType::Unicast | PacketType::UnicastAckReq),
             Self::Multicast => packet_type == PacketType::Multicast,
-            Self::BlindUnicast => {
+            Self::GroupUnicast => {
                 matches!(
                     packet_type,
-                    PacketType::BlindUnicast | PacketType::BlindUnicastAckReq
+                    PacketType::GroupUnicast | PacketType::GroupUnicastAckReq
                 )
             }
             Self::Reserved => packet_type == PacketType::Reserved5,
@@ -1364,7 +1387,7 @@ pub enum SignatureStatus {
 /// `ReceivedPacketRef` is meant to stay close to the original packet rather than eagerly
 /// translating it into application-level events. It includes the accepted wire bytes, the
 /// decrypted/usable payload slice, parsed header and option metadata, resolved sender and
-/// channel information, and security details such as frame counter, salt, MIC bytes, and
+/// group information, and security details such as frame counter, salt, MIC bytes, and
 /// authentication status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceivedPacketRef<'a> {
@@ -1381,7 +1404,7 @@ pub struct ReceivedPacketRef<'a> {
     forward_secret: bool,
     acceptance: Option<RxAcceptance>,
     signature: SignatureStatus,
-    channel: Option<ChannelInfoRef<'a>>,
+    group: Option<GroupInfoRef<'a>>,
     rx: RxMetadata,
 }
 
@@ -1398,7 +1421,7 @@ impl<'a> ReceivedPacketRef<'a> {
         from_key: Option<PublicKey>,
         from_hint: Option<NodeHint>,
         source_authenticated: bool,
-        channel: Option<ChannelInfoRef<'a>>,
+        group: Option<GroupInfoRef<'a>>,
         rx: RxMetadata,
     ) -> Self {
         let (payload_type, payload) = if payload_bytes.is_empty() {
@@ -1421,7 +1444,7 @@ impl<'a> ReceivedPacketRef<'a> {
             forward_secret: false,
             acceptance: None,
             signature: SignatureStatus::Unsigned,
-            channel,
+            group,
             rx,
         }
     }
@@ -1437,7 +1460,7 @@ impl<'a> ReceivedPacketRef<'a> {
             PacketType::MacAck => PacketFamily::MacAck,
             PacketType::Unicast | PacketType::UnicastAckReq => PacketFamily::Unicast,
             PacketType::Multicast => PacketFamily::Multicast,
-            PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => PacketFamily::BlindUnicast,
+            PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => PacketFamily::GroupUnicast,
             PacketType::Reserved5 => PacketFamily::Reserved,
         }
     }
@@ -1533,15 +1556,15 @@ impl<'a> ReceivedPacketRef<'a> {
     }
 
     /// Whether the sender is authenticated as the key the frame names: its
-    /// signature verified, or a unicast or blind-unicast MIC authenticated
+    /// signature verified, or a unicast or group-unicast MIC authenticated
     /// it pairwise. A multicast MIC alone never counts; it proves only that
-    /// the sender holds the channel key.
+    /// the sender holds the group key.
     pub fn sender_authenticated(&self) -> bool {
         self.signature == SignatureStatus::Verified
             || (self.source_authenticated
                 && matches!(
                     self.packet_family(),
-                    PacketFamily::Unicast | PacketFamily::BlindUnicast
+                    PacketFamily::Unicast | PacketFamily::GroupUnicast
                 ))
     }
 
@@ -1585,9 +1608,9 @@ impl<'a> ReceivedPacketRef<'a> {
         self.header.fcf.full_source()
     }
 
-    /// Resolved channel metadata, when this packet was accepted via a known private channel.
-    pub fn channel(&self) -> Option<ChannelInfoRef<'a>> {
-        self.channel
+    /// Resolved group metadata, when this packet was accepted via a configured group.
+    pub fn group(&self) -> Option<GroupInfoRef<'a>> {
+        self.group
     }
 
     pub fn ack_requested(&self) -> bool {
@@ -1647,8 +1670,9 @@ impl<'a> ReceivedPacketRef<'a> {
         self.header.flood_hops
     }
 
-    pub fn region_code(&self) -> Option<[u8; 2]> {
-        self.options.region_code
+    /// The packet's first Region option.
+    pub fn region(&self) -> Option<RegionOption> {
+        self.options.region
     }
 
     pub fn min_rssi(&self) -> Option<i16> {
@@ -1761,7 +1785,7 @@ pub enum TxAbandonReason {
     reason = "no allocator here; an event is a transient view handed to a callback"
 )]
 pub enum MacEventRef<'a> {
-    /// Accepted inbound packet with parsed metadata and resolved sender/channel information.
+    /// Accepted inbound packet with parsed metadata and resolved sender/group information.
     Received(ReceivedPacketRef<'a>),
     /// Matching transport ACK received.
     ///
@@ -1771,9 +1795,17 @@ pub enum MacEventRef<'a> {
     AckReceived {
         peer: PublicKey,
         receipt: SendReceipt,
-        /// The acknowledged attempt was the route-retry flood that followed a
-        /// miss on the cached route, not the original send.
-        via_route_retry: bool,
+        /// The Route Retry count of the acknowledged attempt: zero for the
+        /// original send, otherwise which retry it was.
+        route_retry: u8,
+        /// The acknowledged attempt was the send's flooded Route Retry,
+        /// which followed a miss on the route the send went out on.
+        flooded: bool,
+        /// The [Route Report] that carried the acknowledgment, when the
+        /// destination answered with one: how it heard the packet.
+        ///
+        /// [Route Report]: umsh_core::route_report::RouteReport
+        report: Option<umsh_core::route_report::RouteReport<'a>>,
         /// How the frame was heard, and when.
         rx: RxMetadata,
         /// The hops the frame took to get here, counted as
@@ -1781,6 +1813,21 @@ pub enum MacEventRef<'a> {
         hop_count: Option<u8>,
         /// The frame's trace, most recent hop first.
         trace: Option<TraceRef<'a>>,
+    },
+    /// A [Route Report] that completed no send of this identity's arrived
+    /// from `peer`: an unsolicited one, which names no packet and carries
+    /// no Ack MIC option, or one whose send was already settled. It is
+    /// read only for what it says about the way to the peer, and offers
+    /// only candidate routes (UEP-0016 § Trust).
+    ///
+    /// Raised only with the `route-report-requester` feature.
+    ///
+    /// [Route Report]: umsh_core::route_report::RouteReport
+    RouteReportReceived {
+        peer: PublicKey,
+        report: umsh_core::route_report::RouteReport<'a>,
+        /// How the frame that carried it was heard, and when.
+        rx: RxMetadata,
     },
     /// Pending ACK timed out.
     AckTimeout {
@@ -1822,7 +1869,7 @@ pub enum MacEventRef<'a> {
         receipt: Option<SendReceipt>,
         reason: TxAbandonReason,
     },
-    /// A unicast or blind unicast arrived for one of this identity's
+    /// A unicast or group unicast arrived for one of this identity's
     /// retired addresses, from the peer that address was shared with; see
     /// [`Mac::watch_retired_address`](crate::Mac::watch_retired_address).
     ///

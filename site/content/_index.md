@@ -25,10 +25,12 @@ UMSH is an experimental mesh networking protocol for long-range text messaging \
 without relying on cellular connectivity or internet access—designed from the ground up \
 for strong security and ease of use."""
 
-# The first button points at TestFlight once `ios_beta_url` is set in
-# config.toml, and at the app page until then—hence the two labels.
-hero_cta_beta = "Join the iOS beta"
-hero_cta_beta_pending = "Get the iOS beta"
+# Each beta button points at its store once `ios_beta_url` or
+# `android_beta_url` is set in config.toml. With neither set, one button points
+# at the app page instead—hence the pending label.
+hero_cta_beta_ios = "iOS beta"
+hero_cta_beta_android = "Android beta"
+hero_cta_beta_pending = "Get the app beta"
 hero_cta_spec = "Read the specification"
 hero_note = "Open source, and open to anyone who wants to build on it."
 
@@ -45,7 +47,8 @@ While UMSH works today, it is not finalized. The protocol will continue to evolv
 over the next several months. Expect breaking changes, and expect to reflash your
 radios when they land.
 
-You can take part right now: flash a supported board, and [join the iOS beta](/app/).
+You can take part right now: flash a supported board, and join the
+[app beta](/app/) for iPhone or Android.
 
 Much of this project was written with the help of LLMs (large language models).
 You can learn more about this project's LLM use [here](https://github.com/darconeous/umsh/blob/main/docs/AI.md).
@@ -90,16 +93,16 @@ link_text = "PFS sessions"
 [[extra.pillars]]
 title = "Beyond Private Group Chat"
 body = """
-In UMSH, private channels enable more than just encrypted group chat—they can protect \
+In UMSH, private groups enable more than just encrypted group chat—they can protect \
 unicast chats as well while also obfuscating the sender and destination, kind of like a VPN.
-UMSH calls this *blind unicast*. \
-To anyone without the channel key the traffic is unreadable and unalterable. \
-You can easily invite others to a private channel by sharing a QR code in person \
+UMSH calls this *group unicast*. \
+To anyone without the group key the traffic is unreadable and unalterable. \
+You can easily invite others to a private group by sharing a QR code in person \
 or with a simple UMSH text message."""
 disclaimer = """
-Blind unicast support is implemented in the stack and will be exposed in the iOS app soon."""
-link = "/docs/protocol/multicast-channels.html"
-link_text = "Channels"
+Group unicast support is implemented in the stack and will be exposed in the app soon."""
+link = "/docs/protocol/groups.html"
+link_text = "Groups"
 
 [[extra.pillars]]
 title = "Resilient Repeating"
@@ -185,7 +188,8 @@ below. If you find anything inaccurate or out-of-date, please \
 [file an issue](https://github.com/darconeous/umsh/issues/new) so we can correct it!"""
 
 # Each table is `columns` plus `rows`, so a row is read left to right exactly
-# as it appears on the page. `link` is relative to `protocol_url`.
+# as it appears on the page. `link` is relative to `protocol_url`. `note` is
+# optional, a line of Markdown under the link.
 [[extra.comparisons]]
 heading = "MeshCore Comparison"
 columns = ["Aspect", "UMSH", "MeshCore"]
@@ -200,6 +204,7 @@ rows = [
 ]
 link = "meshcore-comparison.html"
 link_text = "Read the full comparison"
+note = "Coming from MeshCore? See [UMSH for MeshCore users](/meshcore/)."
 
 [[extra.comparisons]]
 heading = "Meshtastic Comparison" 
@@ -207,14 +212,15 @@ columns = ["Aspect", "UMSH", "Meshtastic"]
 rows = [
   ["Identity", "An Ed25519 public key, which is also the address", "A 32-bit node number derived from the Bluetooth address"],
   ["Spoofing", "The address is a cryptographic credential", "Node numbers are not bound to any key"],
-  ["Authentication", "Private messages bound to the sender's key; channel traffic carries an integrity tag", "None on channel traffic; direct messages only, since v2.5"],
-  ["Header privacy", "Compact hints; Channel-based source/destination concealment", "16-byte cleartext header on every packet"],
+  ["Authentication", "Private messages bound to the sender's key; group traffic carries an integrity tag", "None on channel traffic; direct messages only, since v2.5"],
+  ["Header privacy", "Compact hints; group-based source/destination concealment", "16-byte cleartext header on every packet"],
   ["Typical overhead", "16 to 28 bytes, authentication included", "About 22 bytes for channel traffic, about 42 for direct messages"],
   ["Forward secrecy", "Available", "Not available"],
   ["Maturity", "Experimental, one app, ten boards", "Mature, huge community, dozens of devices, a rich application layer"],
 ]
 link = "meshtastic-comparison.html"
 link_text = "Read the full comparison"
+note = "Coming from Meshtastic? See [UMSH for Meshtastic users](/meshtastic/)."
 
 [extra.steps_head]
 title = "Getting started"
@@ -242,7 +248,7 @@ link_text = "Open the flasher"
 [[extra.steps]]
 title = "Pair your phone"
 body = """
-The iPhone app connects to your radio over Bluetooth and gives you \
+The app, on iPhone or Android, connects to your radio over Bluetooth and gives you \
 conversations, contacts, and a map. It is in beta. A \
 [communicator](/hardware/#communicator) needs no phone at all."""
 link = "@/app.md"

@@ -253,23 +253,74 @@ class ScannerTest {
         compose.waitUntil(TIMEOUT) { shell.stacks.getValue(Destination.Conversations).last() is UmshKey.Thread }
     }
 
-    /** The Add peer field's scan button: the field is filled with the code and previewed. */
-    @Test
-    fun theAddPeerFieldsScanFillsTheField() {
-        show(runtime())
+    /** Peers › Add peer. */
+    private fun addPeer() {
         peersTab()
         compose.onNodeWithTag(Tags.PEERS_ADD).performClick()
+        waitForTag(Tags.ADD_PEER)
+    }
+
+    /** Enter address's field scan button: the field is filled with the code and previewed. */
+    @Test
+    fun theEnterAddressFieldsScanFillsTheField() {
+        show(runtime())
+        addPeer()
+        compose.onNodeWithTag(Tags.ADD_PEER_ENTER_ADDRESS).performScrollTo().performClick()
         waitForTag(Tags.ADD_PEER_SCAN)
         scanFrom(Tags.ADD_PEER_SCAN)
         assertEquals(UmshKey.Scanner(ScanTarget.AddPeerField, Destination.Peers), shell.appStack.last())
         val link = strangerLink(0x74)
         camera.show(link)
         waitForTag(Tags.IMPORT_SHEET)
-        assertEquals(UmshKey.AddPeer(Destination.Peers), shell.stacks.getValue(Destination.Peers).last())
+        assertEquals(UmshKey.EnterAddress(Destination.Peers), shell.stacks.getValue(Destination.Peers).last())
         closeSheet()
         waitGone(Tags.IMPORT_SHEET)
         val field = compose.onNodeWithTag(Tags.ADD_PEER_FIELD).fetchSemanticsNode().config.getOrNull(SemanticsProperties.EditableText)?.text
         assertEquals(link, field)
+    }
+
+    /**
+     * Add peer's Scan code tile: a node no one here has heard of opens
+     * Enter address over Add peer, prefilled and previewed, so its preview
+     * never sits over a live radar.
+     */
+    @Test
+    fun theScanCodeTileOpensEnterAddressPrefilled() {
+        show(runtime())
+        addPeer()
+        compose.onNodeWithTag(Tags.ADD_PEER_SCAN_CODE).performScrollTo()
+        scanFrom(Tags.ADD_PEER_SCAN_CODE)
+        assertEquals(UmshKey.Scanner(ScanTarget.AddPeer, Destination.Peers), shell.appStack.last())
+        val link = strangerLink(0x76)
+        camera.show(link)
+        waitForTag(Tags.IMPORT_SHEET)
+        waitGone(Tags.SCANNER)
+        assertEquals(
+            listOf(UmshKey.PeersRoot, UmshKey.AddPeer(Destination.Peers), UmshKey.EnterAddress(Destination.Peers, link)),
+            shell.stacks.getValue(Destination.Peers).toList(),
+        )
+        closeSheet()
+        waitGone(Tags.IMPORT_SHEET)
+        val field = compose.onNodeWithTag(Tags.ADD_PEER_FIELD).fetchSemanticsNode().config.getOrNull(SemanticsProperties.EditableText)?.text
+        assertEquals(link, field)
+        // Previewed once: it does not open again by itself.
+        Thread.sleep(SETTLE_MS)
+        compose.onNodeWithTag(Tags.IMPORT_SHEET).assertDoesNotExist()
+    }
+
+    /** This phone's own code on Add peer's Scan code tile is a brief notice; Add peer stays. */
+    @Test
+    fun ownCodeOnTheScanCodeTileIsANotice() {
+        val runtime = runtime()
+        show(runtime)
+        addPeer()
+        compose.onNodeWithTag(Tags.ADD_PEER_SCAN_CODE).performScrollTo()
+        scanFrom(Tags.ADD_PEER_SCAN_CODE)
+        camera.show(nodeUriForAddress(runtime.identity.value.address))
+        waitGone(Tags.SCANNER)
+        compose.waitUntil(TIMEOUT) { compose.onAllNodesWithText(string(R.string.add_peer_own_code)).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(listOf(UmshKey.PeersRoot, UmshKey.AddPeer(Destination.Peers)), shell.stacks.getValue(Destination.Peers).toList())
+        compose.onNodeWithTag(Tags.IMPORT_SHEET).assertDoesNotExist()
     }
 
     /** Board 2: any other code is a pill, the scanner keeps running, and the pill goes once the code is out of the frame. */
@@ -320,48 +371,48 @@ class ScannerTest {
     }
 
     /**
-     * A channel code (`qr-scanner.svg` 4): the scanner closes and the
-     * channel's join preview opens over the root; Join channel joins and
+     * A group code (`qr-scanner.svg` 4): the scanner closes and the
+     * group's join preview opens over the root; Join group joins and
      * opens the conversation (staged air: nothing is sent).
      */
     @Test
-    fun aChannelCodeOpensItsPreview() {
+    fun aGroupCodeOpensItsPreview() {
         val runtime = runtime()
         show(runtime)
         scanFrom(Tags.CONVERSATIONS_SCAN)
         camera.show("umsh:gs:ridge-runners")
         waitGone(Tags.SCANNER)
-        waitForTag(Tags.CHANNEL_SHEET)
-        compose.waitUntil(TIMEOUT) { present(Tags.CHANNEL_PREVIEW_NAME) }
+        waitForTag(Tags.GROUP_SHEET)
+        compose.waitUntil(TIMEOUT) { present(Tags.GROUP_PREVIEW_NAME) }
         compose.onNodeWithTag(Tags.IMPORT_SHEET).assertDoesNotExist()
         compose.onNodeWithTag(Tags.CONVERSATIONS_ROOT).assertExists()
 
-        // Join channel joins and opens the new conversation on the stack the scan began on.
-        compose.onNodeWithTag(Tags.CHANNEL_SHEET_JOIN).performClick()
-        waitGone(Tags.CHANNEL_SHEET)
+        // Join group joins and opens the new conversation on the stack the scan began on.
+        compose.onNodeWithTag(Tags.GROUP_SHEET_JOIN).performClick()
+        waitGone(Tags.GROUP_SHEET)
         compose.waitUntil(TIMEOUT) { shell.stacks.getValue(Destination.Conversations).last() is UmshKey.Thread }
         assertEquals(Destination.Conversations, shell.selected)
         val thread = shell.stacks.getValue(Destination.Conversations).last() as UmshKey.Thread
-        val joined = runtime.appState.value!!.channels.first { it.canonicalName == "ridge-runners" }
+        val joined = runtime.appState.value!!.groups.first { it.canonicalName == "ridge-runners" }
         assertTrue(joined.joinedPhone)
         assertEquals(joined.conversationAddress, thread.address)
     }
 
-    /** Join channel's scan button (`channels.svg` 5): the code fills the field and is looked up in place. */
+    /** Join group's scan button (`groups.svg` 5): the code fills the field and is looked up in place. */
     @Test
-    fun joinChannelsScanFillsTheFieldAndLooksItUp() {
+    fun joinGroupsScanFillsTheFieldAndLooksItUp() {
         show(runtime())
-        compose.runOnIdle { shell.openChannelJoin() }
-        waitForTag(Tags.CHANNEL_JOIN_SCAN)
-        scanFrom(Tags.CHANNEL_JOIN_SCAN)
-        assertEquals(UmshKey.Scanner(ScanTarget.JoinChannelField, Destination.Settings), shell.appStack.last())
+        compose.runOnIdle { shell.openGroupJoin() }
+        waitForTag(Tags.GROUP_JOIN_SCAN)
+        scanFrom(Tags.GROUP_JOIN_SCAN)
+        assertEquals(UmshKey.Scanner(ScanTarget.JoinGroupField, Destination.Settings), shell.appStack.last())
         camera.show("umsh:gs:ridge-runners")
         waitGone(Tags.SCANNER)
-        compose.waitUntil(TIMEOUT) { present(Tags.CHANNEL_PREVIEW_NAME) }
-        val field = compose.onNodeWithTag(Tags.CHANNEL_JOIN_FIELD).fetchSemanticsNode().config.getOrNull(SemanticsProperties.EditableText)?.text
+        compose.waitUntil(TIMEOUT) { present(Tags.GROUP_PREVIEW_NAME) }
+        val field = compose.onNodeWithTag(Tags.GROUP_JOIN_FIELD).fetchSemanticsNode().config.getOrNull(SemanticsProperties.EditableText)?.text
         assertEquals("umsh:gs:ridge-runners", field)
-        compose.onNodeWithTag(Tags.CHANNEL_SHEET).assertDoesNotExist()
-        assertEquals(UmshKey.ChannelJoin(), shell.appStack.last())
+        compose.onNodeWithTag(Tags.GROUP_SHEET).assertDoesNotExist()
+        assertEquals(UmshKey.GroupJoin(), shell.appStack.last())
     }
 
     /** Close and Back both return to where the scan began, as it was. */
@@ -528,7 +579,7 @@ class ScannerTest {
         waitGone(Tags.SCANNER_IN_USE)
     }
 
-    /** Without a camera there is nothing to scan with: no Scan on either root or in Add peer's field (§3.9). */
+    /** Without a camera there is nothing to scan with: no Scan on either root, Add peer or Enter address's field (§3.9). */
     @Test
     fun noCameraNoScan() {
         show(runtime(), hasCamera = false)
@@ -538,6 +589,10 @@ class ScannerTest {
         waitForTag(Tags.PEERS_SEARCH)
         compose.onNodeWithTag(Tags.PEERS_SCAN).assertDoesNotExist()
         compose.onNodeWithTag(Tags.PEERS_ADD).performClick()
+        waitForTag(Tags.ADD_PEER_ENTER_ADDRESS)
+        compose.onNodeWithTag(Tags.ADD_PEER_SCAN_CODE).assertDoesNotExist()
+        compose.onNodeWithTag(Tags.ADD_PEER_MY_CODE).assertExists()
+        compose.onNodeWithTag(Tags.ADD_PEER_ENTER_ADDRESS).performScrollTo().performClick()
         waitForTag(Tags.ADD_PEER_FIELD)
         compose.onNodeWithTag(Tags.ADD_PEER_SCAN).assertDoesNotExist()
     }

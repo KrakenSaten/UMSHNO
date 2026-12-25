@@ -1,13 +1,19 @@
 package com.voria.umsh.services.mobilecore
 
-import com.voria.umsh.core.ChannelKindRecord
+import com.voria.umsh.core.GroupKindRecord
 import com.voria.umsh.core.IdentitySignatureState
-import com.voria.umsh.core.MobileAppChannelPreviewRecord
-import com.voria.umsh.core.MobileAppChannelConversationRecord
+import com.voria.umsh.core.MobileAppGroupPreviewRecord
+import com.voria.umsh.core.MobileAppGroupConversationRecord
 import com.voria.umsh.core.MobileAppDirectConversationRecord
 import com.voria.umsh.core.MobileAppMessageRecord
+import com.voria.umsh.core.MobileAppMessageRequestRecord
 import com.voria.umsh.core.MobileAppPeerRecord
+import com.voria.umsh.core.MobileAppPingDirection
+import com.voria.umsh.core.MobileAppPingLostRecord
+import com.voria.umsh.core.MobileAppPingPathRecord
+import com.voria.umsh.core.MobileAppPingReading
 import com.voria.umsh.core.MobileAppPingReplyRecord
+import com.voria.umsh.core.MobileAppPingStop
 import com.voria.umsh.core.MobileAppPingResult
 import com.voria.umsh.core.MobileAppRouteRecord
 import com.voria.umsh.core.MobileMeshExplicitPath
@@ -27,10 +33,12 @@ import com.voria.umsh.core.MobileMeetStateRecord
 import com.voria.umsh.core.MobileMessageActionsRecord
 import com.voria.umsh.core.MobileReaction
 import com.voria.umsh.core.MobileRepeaterEvidence
-import com.voria.umsh.core.MobileStoredChannelKind
-import com.voria.umsh.core.MobileStoredChannelRecord
+import com.voria.umsh.core.MobileStoredGroupKind
+import com.voria.umsh.core.MobileStoredGroupRecord
 import com.voria.umsh.core.MobileStoredChatDeliveryState
+import com.voria.umsh.core.MobileStoredChatGap
 import com.voria.umsh.core.MobileStoredChatMessageRefRecord
+import com.voria.umsh.core.MobileStoredChatPiece
 import com.voria.umsh.core.MobileStoredChatQuoteRecord
 import com.voria.umsh.core.MobileStoredChatReactionRecord
 import com.voria.umsh.core.MobileStoredNodeKind
@@ -41,12 +49,13 @@ import com.voria.umsh.core.PublicIdentityRecord
 import com.voria.umsh.models.AdvertisedIdentity
 import com.voria.umsh.models.ManualPath
 import com.voria.umsh.models.MapNode
+import com.voria.umsh.models.MessageRequest
 import com.voria.umsh.models.RouteCandidate
 import com.voria.umsh.models.AppStateSnapshot
-import com.voria.umsh.models.ChannelConversationSummary
-import com.voria.umsh.models.ChannelKind
-import com.voria.umsh.models.ChannelPreview
-import com.voria.umsh.models.ChannelSummary
+import com.voria.umsh.models.GroupConversationSummary
+import com.voria.umsh.models.GroupKind
+import com.voria.umsh.models.GroupPreview
+import com.voria.umsh.models.GroupSummary
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.ConversationPreview
 import com.voria.umsh.models.DeliveryState
@@ -54,15 +63,18 @@ import com.voria.umsh.models.ImportPreview
 import com.voria.umsh.models.DiscoveryVantage
 import com.voria.umsh.models.DirectConversationSummary
 import com.voria.umsh.models.MessageActions
+import com.voria.umsh.models.MeetAskEnd
 import com.voria.umsh.models.MeetDevice
 import com.voria.umsh.models.MeetEnd
 import com.voria.umsh.models.MeetExchange
 import com.voria.umsh.models.MeetState
+import com.voria.umsh.models.MessagePiece
 import com.voria.umsh.models.MessageRef
 import com.voria.umsh.models.NeighborReport
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.models.Octets
 import com.voria.umsh.models.hex
+import com.voria.umsh.models.PartGap
 import com.voria.umsh.models.PeerRole
 import com.voria.umsh.models.PeerSummary
 import com.voria.umsh.models.Presence
@@ -73,7 +85,14 @@ import com.voria.umsh.models.Reception
 import com.voria.umsh.models.RepeaterEvidence
 import com.voria.umsh.models.LegSignal
 import com.voria.umsh.models.PingOutcome
+import com.voria.umsh.models.PingDirection
+import com.voria.umsh.models.PingHop
+import com.voria.umsh.models.PingLost
+import com.voria.umsh.models.PingReading
 import com.voria.umsh.models.PingReply
+import com.voria.umsh.models.PingRoute
+import com.voria.umsh.models.PingRow
+import com.voria.umsh.models.PingStop
 import com.voria.umsh.models.RepeaterHint
 import com.voria.umsh.models.RepeaterListing
 import com.voria.umsh.models.RepeaterNeighbor
@@ -114,6 +133,7 @@ object RecordMapping {
             isFavorite = stored.isFavorite,
             isOnDeviceIdentity = stored.onDeviceIdentity,
             notifyWhenHeard = stored.notifyWhenHeard,
+            autoPfs = stored.autoPfs,
             likelyRepeater = record.likelyRepeater,
             advertisementAttributable = record.advertisementAttributable,
         )
@@ -168,12 +188,50 @@ object RecordMapping {
     fun pingReply(record: MobileAppPingReplyRecord) = PingReply(
         roundTripMs = record.roundTripMs?.toLong(),
         hopCount = record.hopCount?.toInt(),
-        routeHints = record.routeHints.map(::repeaterHint),
-        traceSignal = record.traceSignal.map { LegSignal(it.rssiDbm?.toInt(), it.snrCentibels?.toInt()) },
         ownSignal = LegSignal(record.rssiDbm?.toInt(), record.snrCentibels?.toInt()),
         viaRouteRetry = record.viaRouteRetry,
-        unnamedHops = record.unnamedHops?.toInt(),
+        path = pingRoute(record.path),
     )
+
+    /** Both ways a ping crossed, as the core laid them out. */
+    fun pingRoute(record: MobileAppPingPathRecord) = PingRoute(
+        rows = record.rows.map { row ->
+            PingRow(
+                stop = when (val stop = row.stop) {
+                    MobileAppPingStop.ThisPhone -> PingStop.ThisPhone
+                    is MobileAppPingStop.Repeater -> PingStop.Repeater(repeaterHint(stop.hint))
+                    MobileAppPingStop.Peer -> PingStop.Peer
+                },
+                out = row.out,
+                back = row.back,
+                lookupRoute = row.lookupRoute?.map(::repeaterHint),
+            )
+        },
+        hops = record.hops.map { hop ->
+            PingHop(
+                direction = when (hop.direction) {
+                    MobileAppPingDirection.OUT -> PingDirection.Out
+                    MobileAppPingDirection.BACK -> PingDirection.Back
+                },
+                number = hop.number?.toInt(),
+                heardBy = hop.heardBy.toInt(),
+                gap = hop.gap.toInt(),
+                reading = when (val reading = hop.reading) {
+                    is MobileAppPingReading.Heard -> PingReading.Heard(reading.rssiDbm?.toInt(), reading.snrCentibels?.toInt())
+                    MobileAppPingReading.Bridged -> PingReading.Bridged
+                    MobileAppPingReading.NoReading -> PingReading.NoReading
+                },
+            )
+        },
+        outLost = record.outLost?.let(::pingLost),
+        backLost = record.backLost?.let(::pingLost),
+        outReported = record.outReported,
+        outHops = record.outHops?.toInt(),
+        backHops = record.backHops?.toInt(),
+    )
+
+    private fun pingLost(record: MobileAppPingLostRecord) =
+        PingLost(record.fromRow.toInt(), record.toRow.toInt(), record.unnamed?.toInt())
 
     fun repeaterHint(record: RepeaterHintRecord) = RepeaterHint(Octets(record.bytes), record.text)
 
@@ -214,17 +272,17 @@ object RecordMapping {
         },
     )
 
-    fun channel(record: MobileStoredChannelRecord, conversationAddress: String?) = ChannelSummary(
+    fun group(record: MobileStoredGroupRecord, conversationAddress: String?) = GroupSummary(
         id = record.id,
         kind = when (record.kind) {
-            MobileStoredChannelKind.BUILTIN -> ChannelKind.Builtin
-            MobileStoredChannelKind.NAMED -> ChannelKind.Named
-            MobileStoredChannelKind.PRIVATE_KEY -> ChannelKind.PrivateKey
+            MobileStoredGroupKind.BUILTIN -> GroupKind.Builtin
+            MobileStoredGroupKind.PUBLIC -> GroupKind.Public
+            MobileStoredGroupKind.PRIVATE_KEY -> GroupKind.PrivateKey
         },
         canonicalName = record.canonicalName,
         name = record.name,
         alias = record.alias,
-        channelIdHex = record.channelIdHex,
+        groupHintHex = record.groupHintHex,
         tint = Octets(record.tint),
         regionCode = record.regionCode?.let(::Octets),
         maxFloodHops = record.maxFloodHops?.toInt(),
@@ -234,17 +292,17 @@ object RecordMapping {
         conversationAddress = conversationAddress,
     )
 
-    /** A channel name or invitation as `preview_channel` read it from [input]. */
-    fun channelPreview(input: String, record: MobileAppChannelPreviewRecord) = ChannelPreview(
+    /** A group name or invitation as `preview_group` read it from [input]. */
+    fun groupPreview(input: String, record: MobileAppGroupPreviewRecord) = GroupPreview(
         input = input,
-        isPrivate = record.preview.kind == ChannelKindRecord.PRIVATE_KEY,
+        isPrivate = record.preview.kind == GroupKindRecord.PRIVATE_KEY,
         canonicalName = record.preview.canonicalName,
         displayName = record.preview.displayName,
         key = Octets(record.preview.key),
-        channelIdHex = Octets(record.preview.channelId).hex(),
+        groupHintHex = Octets(record.preview.groupHint).hex(),
         tint = Octets(record.preview.tint),
-        existing = record.existing?.let { channel(it, null) },
-        nameConflict = record.nameConflict?.let { channel(it, null) },
+        existing = record.existing?.let { group(it, null) },
+        nameConflict = record.nameConflict?.let { group(it, null) },
     )
 
     fun preview(record: MobileAppPreviewRecord): ConversationPreview {
@@ -260,6 +318,17 @@ object RecordMapping {
             senderNodeHint = nodeHint(stored.senderHint, record.senderNodeHint),
         )
     }
+
+    /** A message request; [hint] is its sender's, read from their address. */
+    fun request(record: MobileAppMessageRequestRecord, hint: NodeHint?) = MessageRequest(
+        address = record.conversationAddress,
+        senderAddress = record.senderAddress,
+        senderHint = hint,
+        viaGroup = record.viaGroup,
+        senderHandle = record.senderHandle?.takeIf { it.isNotBlank() },
+        lastMessage = record.lastMessage?.let(::preview),
+        unreadCount = record.unreadCount,
+    )
 
     /** A hint with the text the core rendered for it, when there is both. */
     private fun nodeHint(bytes: ByteArray?, text: String?): NodeHint? =
@@ -280,10 +349,10 @@ object RecordMapping {
         )
     }
 
-    fun channelConversation(record: MobileAppChannelConversationRecord, revision: Long) =
-        ChannelConversationSummary(
+    fun groupConversation(record: MobileAppGroupConversationRecord, revision: Long) =
+        GroupConversationSummary(
             id = record.id,
-            channel = channel(record.channel, record.conversationAddress),
+            group = group(record.group, record.conversationAddress),
             address = record.conversationAddress,
             draftText = record.draftText,
             lastReadAtMs = record.lastReadAtMs,
@@ -329,7 +398,7 @@ object RecordMapping {
         previous: AppStateSnapshot?,
     ): AppStateSnapshot {
         val peers = record.peers?.map(::peer) ?: previous?.peers.orEmpty()
-        val conversationAddresses = record.channels.associate { it.stored.id to it.conversationAddress }
+        val conversationAddresses = record.groups.associate { it.stored.id to it.conversationAddress }
         val reports = record.neighborReports?.let { reports ->
             val byAddress = peers.associateBy { it.address }
             // A report whose reporter is not among the peers read with it
@@ -342,12 +411,12 @@ object RecordMapping {
         val mapNodes = record.mapNodes?.let { MapNode.nodes(it, peers) } ?: previous?.mapNodes.orEmpty()
         return AppStateSnapshot(
             peers = peers,
-            channels = record.channels.map { channel(it.stored, conversationAddresses[it.stored.id]) },
+            groups = record.groups.map { group(it.stored, conversationAddresses[it.stored.id]) },
             directConversations = record.directConversations.map {
                 direct(it, revisions[it.peer.identity.canonicalAddress] ?: 0)
             },
-            channelConversations = record.channelConversations.map {
-                channelConversation(it, revisions[it.conversationAddress] ?: 0)
+            groupConversations = record.groupConversations.map {
+                groupConversation(it, revisions[it.conversationAddress] ?: 0)
             },
             neighborReports = reports,
             advertisedName = record.advertisedName,
@@ -419,6 +488,18 @@ object RecordMapping {
             repeats = stored.repeats?.let { Repeats(repeaters, it.anonymous, it.progressAtMs) },
             reviseUntilMs = record.reviseUntilMs,
             actions = actions(record.actions),
+            pieces = stored.parts?.pieces.orEmpty().map(::piece),
+        )
+    }
+
+    fun piece(record: MobileStoredChatPiece): MessagePiece = when (record) {
+        is MobileStoredChatPiece.Text -> MessagePiece.Text(record.text)
+        is MobileStoredChatPiece.Gap -> MessagePiece.Gap(
+            when (record.gap) {
+                MobileStoredChatGap.COMING -> PartGap.Coming
+                MobileStoredChatGap.MISSING -> PartGap.Missing
+                MobileStoredChatGap.UNAVAILABLE -> PartGap.Unavailable
+            },
         )
     }
 
@@ -497,30 +578,39 @@ object RecordMapping {
         )
     }
 
-    fun meet(record: MobileMeetStateRecord) = MeetState(
+    /**
+     * The core's exchange as Add peer shows it, as it stands: any number of
+     * devices may ask at once, each marked [MeetDevice.asks] and listed in
+     * [MeetState.askers], beside whatever this phone's own exchange is doing.
+     */
+    fun meet(record: MobileMeetStateRecord): MeetState = MeetState(
         ownColorRgb = record.ownColorRgb?.toInt(),
         devices = record.devices.map(::meetDevice),
         device = record.device?.let(::meetDevice),
-        exchange = when (val exchange = record.exchange) {
-            MobileMeetExchange.Closed -> MeetExchange.Closed
-            MobileMeetExchange.Opening -> MeetExchange.Opening
-            MobileMeetExchange.Idle -> MeetExchange.Idle
-            is MobileMeetExchange.Asking -> MeetExchange.Asking(meetDevice(exchange.device))
-            is MobileMeetExchange.Asked -> MeetExchange.Asked(meetDevice(exchange.device))
-            is MobileMeetExchange.Accepted -> MeetExchange.Accepted(meetDevice(exchange.device))
-            is MobileMeetExchange.Comparing ->
-                MeetExchange.Comparing(meetDevice(exchange.device), exchange.code.toInt(), exchange.sent)
-            is MobileMeetExchange.Ended -> MeetExchange.Ended(meetEnd(exchange.reason))
-            is MobileMeetExchange.Exchanged ->
-                MeetExchange.Exchanged(exchange.contact.peerAddress, exchange.contact.signed)
-        },
+        exchange = meetExchange(record.exchange),
+        askers = record.askers.map { it.toLong() },
+        askEnded = record.askEnded?.let { MeetAskEnd(meetDevice(it.device), meetEnd(it.reason), it.seq.toLong()) },
     )
+
+    private fun meetExchange(exchange: MobileMeetExchange): MeetExchange = when (exchange) {
+        MobileMeetExchange.Closed -> MeetExchange.Closed
+        MobileMeetExchange.Opening -> MeetExchange.Opening
+        MobileMeetExchange.Idle -> MeetExchange.Idle
+        is MobileMeetExchange.Asking -> MeetExchange.Asking(meetDevice(exchange.device))
+        is MobileMeetExchange.Accepted -> MeetExchange.Accepted(meetDevice(exchange.device))
+        is MobileMeetExchange.Comparing ->
+            MeetExchange.Comparing(meetDevice(exchange.device), exchange.code.toInt(), exchange.sent)
+        is MobileMeetExchange.Ended -> MeetExchange.Ended(meetEnd(exchange.reason))
+        is MobileMeetExchange.Exchanged ->
+            MeetExchange.Exchanged(exchange.contact.peerAddress, exchange.contact.signed)
+    }
 
     private fun meetDevice(record: MobileMeetDeviceRecord) = MeetDevice(
         id = record.id.toLong(),
         model = record.model.toInt(),
         colorRgb = record.colorRgb.toInt(),
         nearness = record.nearness?.toInt(),
+        asks = record.asks,
     )
 
     private fun meetEnd(end: MobileMeetEnd): MeetEnd = when (end) {

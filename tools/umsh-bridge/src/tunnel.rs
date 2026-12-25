@@ -43,7 +43,11 @@ pub struct TunnelFrame {
 }
 
 impl TunnelFrame {
-    pub fn new(data: Vec<u8>, metadata: Vec<u8>) -> Self {
+    /// A frame to relay. Metadata past `RX_AGE` is dropped: `RX_END` is a
+    /// time on the delivering device's own clock, meaningless anywhere
+    /// else.
+    pub fn new(data: Vec<u8>, mut metadata: Vec<u8>) -> Self {
+        metadata.truncate(BufferedRxMeta::WIRE_LEN);
         Self { data, metadata }
     }
 
@@ -63,10 +67,7 @@ impl TunnelFrame {
         let (length, rest) = body.split_at_checked(2)?;
         let data_len = u16::from_le_bytes([length[0], length[1]]) as usize;
         let (data, metadata) = rest.split_at_checked(data_len)?;
-        Some(Self {
-            data: data.to_vec(),
-            metadata: metadata.to_vec(),
-        })
+        Some(Self::new(data.to_vec(), metadata.to_vec()))
     }
 
     /// Time this frame already spent queued on the device, from the
@@ -325,7 +326,14 @@ pub enum ReadError {
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Closed(error) => write!(f, "tunnel closed: {error}"),
+            // A FIN, with or without a TLS close_notify ahead of it,
+            // is the peer ending the session on purpose; a reset may
+            // come from the peer or from anything on the path.
+            Self::Closed(error) => match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => f.write_str("the peer closed the connection"),
+                std::io::ErrorKind::ConnectionReset => f.write_str("the connection was reset"),
+                _ => write!(f, "tunnel read failed: {error}"),
+            },
             Self::Idle => f.write_str("tunnel idle: nothing received within the idle timeout"),
         }
     }
@@ -421,6 +429,33 @@ mod tests {
         }
     }
 
+    /// `RX_END` is a time on the delivering device's own clock, so it
+    /// never crosses the bridge.
+    #[test]
+    fn a_relayed_frame_carries_no_reception_time() {
+        let mut metadata = [0u8; BufferedRxMeta::MAX_WIRE_LEN];
+        let len = BufferedRxMeta {
+            rx: RxMeta::default(),
+            flags: 0,
+            age_s: 0,
+            rx_end_ms: Some(1_234),
+        }
+        .encode(&mut metadata)
+        .unwrap();
+        let mut body = vec![1, 0, 0xAA];
+        body.extend_from_slice(&metadata[..len]);
+        for relayed in [
+            TunnelFrame::new(vec![0xAA], metadata[..len].to_vec()),
+            TunnelFrame::parse(&body).unwrap(),
+        ] {
+            assert_eq!(relayed.metadata.len(), BufferedRxMeta::WIRE_LEN);
+            assert_eq!(
+                BufferedRxMeta::decode(&relayed.metadata).unwrap().rx_end_ms,
+                None
+            );
+        }
+    }
+
     #[test]
     fn a_truncated_or_overlong_body_does_not_parse() {
         assert!(TunnelFrame::parse(&[]).is_none());
@@ -438,6 +473,7 @@ mod tests {
             rx: RxMeta::default(),
             flags: RX_FLAG_BUFFERED,
             age_s: 7,
+            rx_end_ms: None,
         }
         .encode(&mut metadata)
         .unwrap();
@@ -486,6 +522,7 @@ mod tests {
             rx: RxMeta::default(),
             flags: RX_FLAG_BUFFERED,
             age_s: 9,
+            rx_end_ms: None,
         }
         .encode(&mut metadata)
         .unwrap();
@@ -627,6 +664,22 @@ mod tests {
 
         assert!(matches!(reader.read_frame().await, Err(ReadError::Idle)));
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_closed_peer_reads_as_a_close_not_a_failure() {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut reader = TunnelReader::new(server, Duration::from_secs(30));
+        drop(client);
+
+        let error = reader.read_frame().await.unwrap_err();
+        assert_eq!(error.to_string(), "the peer closed the connection");
+    }
+
+    #[test]
+    fn a_reset_is_not_blamed_on_the_peer() {
+        let reset = ReadError::Closed(std::io::ErrorKind::ConnectionReset.into());
+        assert_eq!(reset.to_string(), "the connection was reset");
     }
 
     #[tokio::test(start_paused = true)]

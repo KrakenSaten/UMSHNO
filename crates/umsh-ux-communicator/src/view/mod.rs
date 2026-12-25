@@ -37,6 +37,8 @@ mod rows;
 mod setting;
 mod status;
 
+#[cfg(feature = "touch")]
+pub(crate) use header::on_back_arrow;
 /// Where a glance lies, and the picker's parts: shared with
 /// [`picker_spot`], which finds what a touch is on.
 pub(crate) use picker_geometry::{
@@ -123,15 +125,21 @@ fn name(state: &State, ui: &mut Ui) {
         Screen::Chats { .. } => (screen::CHATS, chats::list_id(state), Transition::Cut),
         Screen::Device { page, .. } => (screen::DEVICE, device::page_id(page), Transition::Cut),
         Screen::Setup { page, .. } => (screen::SETUP, device::setup_page_id(page), Transition::Cut),
-        Screen::Nearby { .. } => (screen::ADD_PEER, 0, Transition::Cut),
+        Screen::Nearby { .. } => (
+            screen::ADD_PEER,
+            u32::from(state.meet_view.crowd),
+            Transition::Cut,
+        ),
         Screen::Exchange { .. } => (screen::EXCHANGE, 0, Transition::Cut),
         Screen::EnterAddress { .. } => (screen::ENTER_ADDRESS, 0, Transition::Cut),
         Screen::ShareContact { peer, .. } => (screen::SHARE_CONTACT, *peer, Transition::Cut),
+        Screen::Requests { .. } => (screen::REQUESTS, 0, Transition::Cut),
         Screen::Route {
             peer, edit: None, ..
         } => (screen::ROUTE, *peer, Transition::Cut),
         Screen::Route { peer, .. } => (screen::ROUTE_EDIT, *peer, Transition::Cut),
         Screen::Ping { peer, .. } => (screen::PING, *peer, Transition::Cut),
+        Screen::Pfs { peer, .. } => (screen::PFS, *peer, Transition::Cut),
         Screen::Neighbors { pick: Some(_), .. } => {
             let hops = state.pick_draft().map_or(0, |draft| draft.hints().len());
             (screen::ADD_HOP, hops as u32, Transition::Cut)
@@ -141,7 +149,7 @@ fn name(state: &State, ui: &mut Ui) {
         }
         Screen::Join { invite, .. } => (screen::JOIN, fnv(&invite.key), Transition::Cut),
         Screen::Peer { peer, .. } => (screen::PEER, *peer, Transition::Cut),
-        Screen::Channel { chat, .. } => (screen::CHANNEL, *chat, Transition::Cut),
+        Screen::Group { chat, .. } => (screen::GROUP, *chat, Transition::Cut),
         Screen::Member { member, .. } => {
             (screen::MEMBER, fnv(member.hint.as_bytes()), Transition::Cut)
         }
@@ -157,6 +165,7 @@ fn body(state: &State, ui: &mut Ui) {
     ui.stack(|ui| match state.screen() {
         Screen::Conversation { chat, .. } => conversation::view(state, ui, *chat),
         Screen::Chats { .. } => chats::view(state, ui),
+        Screen::Requests { .. } => chats::requests::view(state, ui),
         Screen::Device { page, .. } => device::body(state, ui, page),
         Screen::Setup { page, .. } => device::setup_body(state, ui, page),
         Screen::Nearby { .. }
@@ -165,9 +174,10 @@ fn body(state: &State, ui: &mut Ui) {
         | Screen::ShareContact { .. }
         | Screen::Join { .. } => people::body(state, ui),
         Screen::Peer { .. }
-        | Screen::Channel { .. }
+        | Screen::Group { .. }
         | Screen::Member { .. }
-        | Screen::Details { .. } => detail::body(state, ui),
+        | Screen::Details { .. }
+        | Screen::Pfs { .. } => detail::body(state, ui),
         Screen::Route { .. } | Screen::Ping { .. } | Screen::Neighbors { .. } => {
             route::body(state, ui)
         }
@@ -189,9 +199,10 @@ mod screen {
     /// A first-run page, its instance [`super::device::setup_page_id`].
     pub const SETUP: u16 = 3;
     pub const LOCK: u16 = 5;
-    /// Add peer's Nearby.
+    /// Add peer, its instance whether it shows rows rather than the
+    /// radar.
     pub const ADD_PEER: u16 = 6;
-    /// An exchange, in Nearby's place.
+    /// The code an exchange compares, in Add peer's place.
     pub const EXCHANGE: u16 = 7;
     pub const ENTER_ADDRESS: u16 = 8;
     /// Share contact, its instance the peer shared.
@@ -208,20 +219,24 @@ mod screen {
     pub const NEIGHBORS: u16 = 13;
     /// Add hop, its instance how many hops the route has before it.
     pub const ADD_HOP: u16 = 14;
-    /// A channel an invitation offers, its instance the channel's key,
+    /// A group an invitation offers, its instance the group's key,
     /// hashed ([`super::fnv`]).
     pub const JOIN: u16 = 15;
     /// A saved peer's page, its instance the peer.
     pub const PEER: u16 = 16;
-    /// A joined channel's page, its instance the channel.
-    pub const CHANNEL: u16 = 17;
-    /// A channel member's or an unsaved peer's page, its instance their
+    /// A joined group's page, its instance the group.
+    pub const GROUP: u16 = 17;
+    /// A group member's or an unsaved peer's page, its instance their
     /// hint, hashed ([`super::fnv`]): it stays as their identity is
     /// learned.
     pub const MEMBER: u16 = 18;
     /// A message's details, its instance the message.
     pub const DETAILS: u16 = 19;
     pub const MAP: u16 = 20;
+    /// The requests.
+    pub const REQUESTS: u16 = 21;
+    /// A saved peer's PFS session, its instance the peer.
+    pub const PFS: u16 = 22;
 }
 
 /// A 32-bit FNV-1a hash of `bytes`: a screen's instance, where what names
@@ -301,7 +316,7 @@ fn spinner(ui: &mut Ui, phase: u8) {
     .size(2 * RING as u32 + DOT, 2 * RING as u32 + DOT);
 }
 
-/// A peer's or channel's avatar, `size` across.
+/// A peer's or group's avatar, `size` across.
 fn avatar(ui: &mut Ui, style: &crate::avatar::AvatarStyle, size: u32) {
     avatar::view(ui, style, size);
 }
@@ -475,9 +490,9 @@ mod tests {
     }
 
     #[test]
-    fn channels_paint_by_damage() {
+    fn groups_paint_by_damage() {
         for board in [&Board::PAGER, &Board::TDECK] {
-            damage_matches_full(board, "channels", State::open_channels);
+            damage_matches_full(board, "groups", State::open_groups);
         }
     }
 
@@ -566,6 +581,180 @@ mod tests {
             );
             // GNSS's switch alone.
             damage_matches_full_reaching(board, "gnss", State::open_gnss, 1);
+        }
+    }
+
+    #[test]
+    fn battery_gauge_setup_paints_by_damage() {
+        fn offered(s: &mut State) {
+            s.gauge_setup = crate::model::GaugeSetup::Offered {
+                keeps_learning: true,
+                failed: false,
+            };
+            s.open_battery();
+        }
+        for board in [&Board::PAGER, &Board::TDECK] {
+            damage_matches_full_reaching(board, "battery-gauge", offered, 1);
+            // The card keeps focus among its three choices.
+            damage_matches_full_reaching(
+                board,
+                "battery-gauge-confirm",
+                |s| {
+                    offered(s);
+                    s.ask_gauge_setup();
+                },
+                3,
+            );
+            damage_matches_full_reaching(
+                board,
+                "battery-gauge-working",
+                |s| {
+                    offered(s);
+                    s.set_up_gauge();
+                },
+                1,
+            );
+        }
+    }
+
+    /// The Pager's battery controls: Longer life charging, the profile in
+    /// use.
+    fn controlled(s: &mut State) {
+        use crate::model::{BatteryControl, ChargeMode, GaugeProfile};
+        s.battery_control = BatteryControl {
+            mode: Some(ChargeMode::Longer),
+            profile: GaugeProfile::InUse,
+            ..BatteryControl::default()
+        };
+    }
+
+    #[test]
+    fn battery_controls_paint_by_damage() {
+        use crate::model::GaugeProfile;
+        for board in [&Board::PAGER, &Board::TDECK] {
+            // Charge limit and Advanced, over readouts without Health.
+            damage_matches_full_reaching(
+                board,
+                "battery-controls",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                },
+                2,
+            );
+            // A mode being written spins in its row.
+            damage_matches_full_reaching(
+                board,
+                "battery-mode-busy",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.battery_control.mode_busy = true;
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "battery-mode-failed",
+                |s| {
+                    controlled(s);
+                    s.battery_control.mode_failed = true;
+                    s.open_battery();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "battery-mode-custom",
+                |s| {
+                    controlled(s);
+                    s.battery_control.mode = None;
+                    s.battery_control.mode_custom = true;
+                    s.open_battery();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "charge-limit",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.open_charge_limit();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "battery-advanced",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.open_battery_advanced();
+                },
+                2,
+            );
+            // The card keeps focus among its two choices.
+            damage_matches_full_reaching(
+                board,
+                "battery-reset-capacity",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.open_battery_advanced();
+                    s.ask_reset_capacity();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "battery-resetting",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.open_battery_advanced();
+                    s.ask_reset_capacity();
+                    s.reset_capacity();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "gauge-profile-in-use",
+                |s| {
+                    controlled(s);
+                    s.open_battery();
+                    s.open_battery_advanced();
+                    s.open_gauge_profile();
+                },
+                1,
+            );
+            damage_matches_full_reaching(
+                board,
+                "gauge-profile-custom",
+                |s| {
+                    controlled(s);
+                    s.battery_control.profile = GaugeProfile::NotInUse { custom: true };
+                    s.open_battery();
+                    s.open_battery_advanced();
+                    s.open_gauge_profile();
+                    s.press_profile_apply();
+                },
+                2,
+            );
+            damage_matches_full_reaching(
+                board,
+                "gauge-profile-applying",
+                |s| {
+                    controlled(s);
+                    s.battery_control.profile = GaugeProfile::NotInUse { custom: false };
+                    s.open_battery();
+                    s.open_battery_advanced();
+                    s.open_gauge_profile();
+                    s.press_profile_apply();
+                },
+                1,
+            );
         }
     }
 
@@ -796,14 +985,14 @@ mod tests {
                 },
                 1,
             );
-            // The field, and Join once it names a channel.
+            // The field, and Join once it names a group.
             damage_matches_full_reaching(
                 board,
-                "add-channel",
+                "add-group",
                 |s| {
-                    s.open_channels();
-                    s.open_add_channel();
-                    if let Some(text) = s.channel_text_mut() {
+                    s.open_groups();
+                    s.open_add_group();
+                    if let Some(text) = s.group_text_mut() {
                         _ = text.insert_str("hikers");
                     }
                 },
@@ -815,7 +1004,7 @@ mod tests {
     }
 
     /// Identity's rows, its name edited in place among them; and the code
-    /// that shares this node or a channel, which focus rests on.
+    /// that shares this node or a group, which focus rests on.
     #[test]
     fn identity_and_share_paint_by_damage() {
         for board in [&Board::PAGER, &Board::TDECK] {
@@ -831,10 +1020,19 @@ mod tests {
             );
             damage_matches_full_reaching(
                 board,
-                "share-channel",
+                "share-peer",
                 |s| {
-                    s.open_channel(2);
-                    s.open_channel_code();
+                    s.open_peer(1);
+                    s.open_peer_code();
+                },
+                1,
+            );
+            damage_matches_full_reaching(
+                board,
+                "share-group",
+                |s| {
+                    s.open_group(2);
+                    s.open_group_code();
                 },
                 1,
             );
@@ -850,9 +1048,9 @@ mod tests {
         let pages: [(&str, Open); 3] = [
             ("setup-name", State::start_setup),
             ("identity", State::open_identity),
-            ("add-channel", |s| {
-                s.open_channels();
-                s.open_add_channel();
+            ("add-group", |s| {
+                s.open_groups();
+                s.open_add_group();
             }),
         ];
         for board in [&Board::PAGER, &Board::TDECK] {
@@ -917,6 +1115,98 @@ mod tests {
     }
 
     /// Clock, set by hand rather than by the receiver.
+    /// Limits the fixture device to `level` under a PIN, locked.
+    #[cfg(feature = "limits")]
+    fn limit(state: &mut State, level: crate::model::LimitsLevel) {
+        state.node.set_limits_pin("2468");
+        state.node.set_limits(level);
+        state.refresh_settings();
+    }
+
+    /// The Device list with padlocks on what the limits cover; Limits, its
+    /// new PIN, and its administrators; and the PIN screen, wrong too many
+    /// times.
+    #[cfg(feature = "limits")]
+    #[test]
+    fn limits_pages_paint_by_damage() {
+        use crate::model::{LimitsLevel, Section};
+        for board in [&Board::PAGER, &Board::TDECK] {
+            damage_matches_full(board, "device-limited", |s| {
+                limit(s, LimitsLevel::Settings);
+                s.enter_section(Section::Device);
+            });
+            damage_matches_full(board, "limits", |s| {
+                s.enter_section(Section::Device);
+                s.open_limits();
+            });
+            damage_matches_full_reaching(
+                board,
+                "pin",
+                |s| {
+                    limit(s, LimitsLevel::Settings);
+                    s.enter_section(Section::Device);
+                    s.open_identity();
+                    s.type_pin('1');
+                    s.type_pin('2');
+                },
+                1,
+            );
+            damage_matches_full_reaching(
+                board,
+                "pin-wait",
+                |s| {
+                    limit(s, LimitsLevel::Settings);
+                    for _ in 0..6 {
+                        _ = s.node.unlock("1111");
+                    }
+                    s.enter_section(Section::Device);
+                    s.open_identity();
+                },
+                1,
+            );
+            damage_matches_full_reaching(
+                board,
+                "new-pin",
+                |s| {
+                    s.enter_section(Section::Device);
+                    s.open_limits();
+                    s.open_change_pin();
+                },
+                1,
+            );
+            damage_matches_full_reaching(
+                board,
+                "administrators",
+                |s| {
+                    s.enter_section(Section::Device);
+                    s.open_limits();
+                    if let Some(peer) = s.node.peer_at(0) {
+                        s.node.add_admin(peer);
+                    }
+                    s.open_admins();
+                },
+                2,
+            );
+            // Charge limit and Advanced wear padlocks.
+            damage_matches_full_reaching(
+                board,
+                "battery-limited",
+                |s| {
+                    limit(s, LimitsLevel::Settings);
+                    controlled(s);
+                    s.open_battery();
+                },
+                2,
+            );
+            damage_matches_full(board, "add-administrator", |s| {
+                s.enter_section(Section::Device);
+                s.open_limits();
+                s.open_admins();
+                s.open_add_admin();
+            });
+        }
+    }
+
     fn open_clock_by_hand(state: &mut State) {
         state.open_clock();
         if state.clock.automatic == Some(true) {
@@ -1001,6 +1291,32 @@ mod tests {
             damage_matches_from(board, "chats-long", long, |_| {}, Reach::Focus(3));
             damage_matches_full_reaching(board, "rail", State::focus_rail, 3);
             damage_matches_full(board, "peers", |s| s.enter_section(Section::Peers));
+            damage_matches_full_reaching(
+                board,
+                "peers-heard",
+                |s| s.enter_section(Section::Peers),
+                10,
+            );
+            damage_matches_full_reaching(
+                board,
+                "discover",
+                |s| {
+                    s.enter_section(Section::Peers);
+                    s.open_discover();
+                },
+                5,
+            );
+            damage_matches_full_reaching(
+                board,
+                "heard-menu",
+                |s| {
+                    s.enter_section(Section::Peers);
+                    if let Some(peer) = s.node.heard_at(0) {
+                        s.open_heard_menu(peer);
+                    }
+                },
+                3,
+            );
             damage_matches_full(board, "device", |s| s.enter_section(Section::Device));
             damage_matches_from(
                 board,
@@ -1117,7 +1433,7 @@ mod tests {
         }
     }
 
-    /// The fixture's state on `board`, Nearby open and its other holder
+    /// The fixture's state on `board`, Add peer open and its other holder
     /// having done `steps` there.
     fn meeting(board: &'static Board, steps: &[fixture::MeetStep]) -> State {
         let store = Box::leak(Box::new(Store::new(&std::alloc::System)));
@@ -1138,34 +1454,37 @@ mod tests {
         state
     }
 
-    /// Add peer's screens: Nearby and the card asking to exchange, an
-    /// exchange waiting, comparing and ended, Enter an address typed into,
-    /// and Share contact.
+    /// Add peer's screens: the radar with devices and with none, a device
+    /// that asks and one asked, rows past six, the code compared, the
+    /// notice of an ending, Enter address typed into, and Share contact.
     #[test]
     fn the_people_screens_paint_by_damage() {
         use fixture::MeetStep::{Answers, Asks, Different};
         for board in [&Board::PAGER, &Board::TDECK] {
+            // Two devices, then My code and Enter address.
             damage_matches_from(
                 board,
                 "nearby",
                 meeting(board, &[]),
                 |_| {},
-                Reach::Focus(3),
+                Reach::Focus(4),
             );
+            damage_matches_from(board, "nearby-empty", quiet(board), |_| {}, Reach::Focus(2));
             damage_matches_from(
                 board,
                 "asked",
                 meeting(board, &[Asks]),
                 |_| {},
-                Reach::Focus(2),
+                Reach::Focus(4),
             );
             damage_matches_from(
                 board,
-                "exchange-waiting",
+                "asking",
                 meeting(board, &[]),
                 |s| s.ask_to_exchange(1),
-                Reach::Focus(1),
+                Reach::Focus(4),
             );
+            damage_matches_from(board, "crowd", crowd(board, 6), |_| {}, Reach::Focus(3));
             damage_matches_from(
                 board,
                 "exchange-code",
@@ -1175,7 +1494,7 @@ mod tests {
             );
             damage_matches_from(
                 board,
-                "exchange-ended",
+                "notice",
                 meeting(board, &[Answers(true), Different]),
                 |_| {},
                 Reach::Focus(2),
@@ -1199,6 +1518,125 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The fixture's state on `board`, Add peer open with nobody near.
+    fn quiet(board: &'static Board) -> State {
+        let store = Box::leak(Box::new(Store::new(&std::alloc::System)));
+        store.meet_quiet(true);
+        let mut state = fixture::state(store, board);
+        state.open_add_peer();
+        settle_events(&mut state);
+        state
+    }
+
+    /// The fixture's state on `board`, Add peer open and hearing `more`
+    /// devices beside the first two, the first of them asking.
+    fn crowd(board: &'static Board, more: usize) -> State {
+        let store = Box::leak(Box::new(Store::new(&std::alloc::System)));
+        let mut state = fixture::state(store, board);
+        state.open_add_peer();
+        store.meet_hears(more);
+        settle_events(&mut state);
+        store.meet_peer(fixture::MeetStep::Asks);
+        settle_events(&mut state);
+        state
+    }
+
+    fn settle_events(state: &mut State) {
+        while let Some(event) = state.node.next_event() {
+            state.apply(event, 0);
+        }
+    }
+
+    /// Add peer's motion, painted by damage at each of its deadlines and
+    /// the frames after, leaves what a full paint does: the hop of a
+    /// device that asks, the arc about one asked (painted again without a
+    /// build), both at once, and the notice of an ending going as the new
+    /// color grows in.
+    #[test]
+    fn add_peers_motion_paints_by_damage() {
+        use fixture::MeetStep::{Answers, Asks, Different};
+        for board in [&Board::PAGER, &Board::TDECK] {
+            damage_matches_over_time(board, "asked-hops", meeting(board, &[Asks]), 3200);
+            let mut asking = meeting(board, &[]);
+            asking.ask_to_exchange(1);
+            damage_matches_over_time(board, "asking-arc", asking, 1300);
+            // Asking another while one asks: the asker hops as the arc
+            // turns.
+            let mut another = meeting(board, &[Asks]);
+            another.pick_device(2);
+            assert!(
+                matches!(another.meet.exchange, crate::model::Exchange::Asking(d) if d.id == 2)
+            );
+            damage_matches_over_time(board, "asking-another-arc", another, 1300);
+            damage_matches_over_time(
+                board,
+                "notice-expires-and-grows",
+                meeting(board, &[Answers(true), Different]),
+                3600,
+            );
+        }
+    }
+
+    /// Drives `state` on `board` through [`crate::input::expire`] at each
+    /// of its deadlines up to `total_ms`, painting by damage and in full
+    /// at each and over two frames after, which must match. A deadline
+    /// missing shows as motion that stops.
+    fn damage_matches_over_time(board: &'static Board, name: &str, state: State, total_ms: u64) {
+        use crate::dual::Dual;
+        use crate::shell::{Interface, Shell};
+        let name = &std::format!("{}-{name}", label(board));
+        let (w, h) = (board.metrics.width, board.metrics.height);
+        let bytes = (w * h * 2) as usize;
+        let start = state.uptime;
+        let mut shell = Box::new(Shell::new(state));
+        let mut app = Dual::new(&mut shell);
+        let mut partial = vec![0u8; bytes];
+        let mut full = vec![0u8; bytes];
+        let mut steps = 0;
+        let mut seen = Vec::new();
+        let mut now = start;
+        loop {
+            for frame in 0..3 {
+                app.set_time(Duration::from_millis(now + frame * 16));
+                let _ = app.paint(&mut partial, w, h);
+                app.damage_all();
+                let _ = app.paint(&mut full, w, h);
+                if partial != full {
+                    let i = partial
+                        .chunks(2)
+                        .zip(full.chunks(2))
+                        .position(|(a, b)| a != b)
+                        .unwrap();
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    panic!(
+                        "{name}: at {} ms, frame {frame}: stale pixel at ({x}, {y})",
+                        now - start
+                    );
+                }
+            }
+            if steps < 8 {
+                shot(name, steps, &partial, w, h);
+            }
+            seen.push(partial.clone());
+            steps += 1;
+            let Some(next) = app.state().next_deadline() else {
+                break;
+            };
+            assert!(next > now, "{name}: a deadline at {next} not after {now}");
+            if next > start + total_ms {
+                break;
+            }
+            now = next;
+            crate::input::expire(&mut app, now);
+        }
+        assert!(steps > 2, "{name}: {steps} steps");
+        // Something moved.
+        assert!(
+            seen.windows(2).any(|w| w[0] != w[1]),
+            "{name}: nothing moved"
+        );
     }
 
     /// With no chats left, the Chats screen keeps focus on the rail.
@@ -1283,7 +1721,18 @@ mod tests {
     /// Pings to `name`, the latest settled `settled` times over: answered
     /// or not, and pinged again each time before the last.
     fn pinged(board: &'static Board, name: &str, settled: usize) -> State {
+        pinged_with(board, name, settled, |_| {})
+    }
+
+    /// As [`pinged`], the fixture first set up by `prepare`.
+    fn pinged_with(
+        board: &'static Board,
+        name: &str,
+        settled: usize,
+        prepare: fn(&Store),
+    ) -> State {
         let (store, mut state) = with_store(board);
+        prepare(store);
         catch_up(&mut state, 0);
         state.open_peer(peer_named(&state, name));
         state.open_ping();
@@ -1333,6 +1782,58 @@ mod tests {
                 Reach::Focus(3),
             );
         }
+    }
+
+    /// The ping screen's two ways: different ways out and back, the same
+    /// way direct, a way out not reported, one that lost its start, and no
+    /// reply.
+    #[test]
+    fn the_ping_ways_paint_by_damage() {
+        for board in [&Board::PAGER, &Board::TDECK] {
+            for (name, label, least) in [
+                ("Jo Reyes", "ping-ways", 4),
+                ("Pat Okafor", "ping-direct", 1),
+                ("Rick Alvarez", "ping-unreported", 2),
+                ("Dana Cho", "ping-no-reply", 1),
+            ] {
+                damage_matches_from(
+                    board,
+                    label,
+                    pinged(board, name, 1),
+                    |_| {},
+                    Reach::Focus(least),
+                );
+            }
+            damage_matches_from(
+                board,
+                "ping-way-out-cut",
+                pinged_with(board, "Jo Reyes", 1, |store| store.cut_way_out(true)),
+                |_| {},
+                Reach::Focus(2),
+            );
+            turned_to_the_end(board, "ping-earlier", pinged(board, "Jo Reyes", 3));
+        }
+    }
+
+    /// `state` turned as far on as focus goes, painted, which shows what
+    /// lies past its last stop.
+    fn turned_to_the_end(board: &'static Board, name: &str, mut state: State) {
+        let name = &std::format!("{}-{name}", label(board));
+        let config = config(board);
+        let (w, h) = (config.size.width, config.size.height);
+        let mut gui = Gui::new(config);
+        let mut now = Duration::ZERO;
+        gui.settle(&mut state, now);
+        for _ in 0..12 {
+            let _ = gui.move_focus(&mut state, Move::Next);
+        }
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            gui.settle(&mut state, now);
+        }
+        let mut pixels = vec![0u8; (w * h * 2) as usize];
+        let _ = gui.paint(&state, &mut Framebuffer::new(&mut pixels, w, h).unwrap());
+        shot(name, 2, &pixels, w, h);
     }
 
     /// The route to `name` being edited, as `change` leaves it, the route
@@ -1400,7 +1901,7 @@ mod tests {
     }
 
     /// A saved peer's page, turned through to Forget, and the card Forget
-    /// asks; a channel's, and the card Leave asks; and Join, from an
+    /// asks; a group's, and the card Leave asks; and Join, from an
     /// invitation.
     #[test]
     fn the_detail_pages_paint_by_damage() {
@@ -1418,17 +1919,17 @@ mod tests {
                 2,
             );
             // Trail Crew.
-            damage_matches_full(board, "channel", |s| s.open_channel(2));
+            damage_matches_full(board, "group", |s| s.open_group(2));
             damage_matches_full_reaching(
                 board,
-                "channel-leave",
+                "group-leave",
                 |s| {
-                    s.open_channel(2);
+                    s.open_group(2);
                     s.ask_leave();
                 },
                 2,
             );
-            // Jo's invitation to Base Camp: its name and Join channel.
+            // Jo's invitation to Base Camp: its name and Join group.
             damage_matches_full_reaching(
                 board,
                 "join",
@@ -1514,6 +2015,8 @@ mod tests {
     fn a_conversation_paints_by_damage() {
         for board in [&Board::PAGER, &Board::TDECK] {
             damage_matches_full(board, "chat", |state| state.open_chat(3));
+            // Messages that came in part among the rest, and dots.
+            damage_matches_full(board, "chat-torn", |state| state.open_chat(7));
         }
     }
 
@@ -2198,15 +2701,20 @@ mod tests {
         ));
     }
 
+    /// Parts of it are missing, which its sender may still have.
+    fn askable(message: &crate::model::Message) -> bool {
+        message.parts.is_some_and(|parts| parts.askable)
+    }
+
     /// A message that came in part offers to ask for the rest; asked for,
-    /// its lost parts are awaited again and the menu offers it no more.
+    /// they are awaited and the menu offers it no more.
     #[test]
     fn a_message_missing_parts_offers_to_ask_for_them() {
         use crate::message_text::{Over, over};
         const STATES: crate::model::ChatId = 7;
         let mut s = state(&Board::PAGER);
         s.open_chat(STATES);
-        let part = message_where(&s, STATES, |m| m.parts.is_some_and(|p| p.lost != 0));
+        let part = message_where(&s, STATES, askable);
         let whole = message_where(&s, STATES, |m| {
             m.parts.is_none() && m.direction == crate::model::Direction::Inbound
         });
@@ -2221,7 +2729,7 @@ mod tests {
         s.ask_parts_from_actions();
         assert!(over(&s, STATES).is_none(), "the menu closes");
         let asked = s.open_message(part).expect("the message");
-        assert_eq!(asked.parts.map(|p| p.lost), Some(0));
+        assert_eq!(asked.parts.map(|p| p.coming), Some(true));
         assert!(!s.node.repairable(STATES, part));
         s.open_actions(whole);
         assert!(matches!(
@@ -2241,9 +2749,51 @@ mod tests {
         for board in [&Board::PAGER, &Board::TDECK] {
             damage_matches_full(board, "ask-parts", |s| {
                 s.open_chat(STATES);
-                let part = message_where(s, STATES, |m| m.parts.is_some_and(|p| p.lost != 0));
+                let part = message_where(s, STATES, askable);
                 s.open_actions(part);
             });
+        }
+    }
+
+    /// The dots of a part asked for step with nothing built again, and
+    /// paint what a full paint does. A dark panel does not wake for them.
+    #[test]
+    fn the_dots_of_a_part_still_to_come_step_alone() {
+        use crate::nav::keys;
+        const STATES: crate::model::ChatId = 7;
+        for board in [&Board::PAGER, &Board::TDECK] {
+            let mut s = state(board);
+            s.open_chat(STATES);
+            let part = message_where(&s, STATES, askable);
+            s.open_actions(part);
+            s.ask_parts_from_actions();
+            let config = config(board);
+            let (w, h) = (config.size.width, config.size.height);
+            let mut gui = Gui::new(config);
+            let mut partial = vec![0u8; (w * h * 2) as usize];
+            let mut full = partial.clone();
+            for at in 0..60 {
+                gui.settle(&mut s, Duration::from_millis(16 * at));
+            }
+            let _ = gui.paint(&s, &mut Framebuffer::new(&mut partial, w, h).unwrap());
+            let before = partial.clone();
+
+            let step = s.next_deadline().expect("the dots' step");
+            assert_eq!(s.arriving_tick(step - 1), None);
+            let dots = s.arriving_tick(step).expect("the dots");
+            assert_eq!(dots.as_slice(), [keys::arriving(part, 0)]);
+            s.uptime = step;
+            for key in dots {
+                gui.invalidate(key);
+            }
+            let _ = gui.paint(&s, &mut Framebuffer::new(&mut partial, w, h).unwrap());
+            assert_ne!(partial, before, "they stepped");
+            gui.damage_all();
+            let _ = gui.paint(&s, &mut Framebuffer::new(&mut full, w, h).unwrap());
+            assert_eq!(partial, full);
+
+            s.dark = true;
+            assert_eq!(s.next_deadline(), None);
         }
     }
 

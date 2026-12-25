@@ -16,7 +16,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
-import androidx.compose.material3.adaptive.layout.calculatePaneScaffoldDirective
+import androidx.compose.material3.adaptive.layout.rememberPaneExpansionState
 import androidx.compose.material3.adaptive.navigation.BackNavigationBehavior
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
 import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
@@ -33,9 +33,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
@@ -60,46 +63,61 @@ import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import com.voria.umsh.R
 import com.voria.umsh.core.UlcpManageCategory
+import com.voria.umsh.designsystem.AppPageForm
 import com.voria.umsh.designsystem.CopyNotice
+import com.voria.umsh.designsystem.Covered
 import com.voria.umsh.designsystem.DataLoadBanner
 import com.voria.umsh.designsystem.FailureDialog
+import com.voria.umsh.designsystem.LeaveGuards
+import com.voria.umsh.designsystem.LocalAppPageForm
 import com.voria.umsh.designsystem.LocalCopyNotice
+import com.voria.umsh.designsystem.LocalPaneRole
 import com.voria.umsh.designsystem.LocalScreenBanner
 import com.voria.umsh.designsystem.LocalTopBarRadioControl
 import com.voria.umsh.designsystem.NoticeHost
+import com.voria.umsh.designsystem.PaneDragHandle
+import com.voria.umsh.designsystem.PaneRole
+import com.voria.umsh.designsystem.PaneSplit
 import com.voria.umsh.designsystem.RadioBannerAction
 import com.voria.umsh.designsystem.RadioControl
 import com.voria.umsh.designsystem.RadioProblemBanner
+import com.voria.umsh.designsystem.TitledPane
+import com.voria.umsh.designsystem.isLargeDialogWindow
 import com.voria.umsh.designsystem.isRailLayout
 import com.voria.umsh.designsystem.isTwoPaneLayout
-import com.voria.umsh.designsystem.TitledPane
-import com.voria.umsh.designsystem.windowAdaptiveInfo
-import com.voria.umsh.features.channels.ChannelCreateScreen
-import com.voria.umsh.features.channels.ChannelJoinScreen
-import com.voria.umsh.features.channels.ChannelKeyText
-import com.voria.umsh.features.channels.ChannelPageScreen
-import com.voria.umsh.features.channels.ChannelsScreen
+import com.voria.umsh.designsystem.paneDirective
+import com.voria.umsh.features.groups.GroupCreateScreen
+import com.voria.umsh.features.groups.GroupJoinScreen
+import com.voria.umsh.features.groups.GroupKeyText
+import com.voria.umsh.features.groups.GroupPageScreen
+import com.voria.umsh.features.groups.GroupsScreen
 import com.voria.umsh.features.conversations.ConversationInfoScreen
 import com.voria.umsh.features.conversations.ConversationsScreen
 import com.voria.umsh.features.conversations.MessageDetailsScreen
 import com.voria.umsh.features.conversations.NoConversationSelected
+import com.voria.umsh.features.conversations.RequestThreadScreen
+import com.voria.umsh.features.conversations.RequestsScreen
 import com.voria.umsh.features.conversations.ThreadScreen
 import com.voria.umsh.features.devicesetup.DeviceSetupScreen
 import com.voria.umsh.features.map.MapScreen
 import com.voria.umsh.features.map.PlacePickerScreen
 import com.voria.umsh.features.peers.AddPeerExit
 import com.voria.umsh.features.peers.AddPeerScreen
+import com.voria.umsh.features.peers.EnterAddressScreen
 import com.voria.umsh.features.peers.DiscoverScreen
 import com.voria.umsh.features.peers.ExchangeScreen
 import com.voria.umsh.features.peers.LinkImportSheet
 import com.voria.umsh.features.peers.LocalExchangeHost
 import com.voria.umsh.features.peers.NeighborsScreen
+import com.voria.umsh.features.peers.PfsSessionScreen
 import com.voria.umsh.features.peers.NoPeerSelected
 import com.voria.umsh.features.peers.PeerPageScreen
 import com.voria.umsh.features.peers.PeersScreen
 import com.voria.umsh.features.peers.RouteScreen
 import com.voria.umsh.features.peers.RuntimeExchangeHost
 import com.voria.umsh.features.peers.manualpath.ManualPathScreen
+import com.voria.umsh.features.peers.nodepicker.NodePickerRequest
+import com.voria.umsh.features.peers.nodepicker.NodePickerScreen
 import com.voria.umsh.features.radio.RadioDetailScreen
 import com.voria.umsh.features.radio.RadioPickerScreen
 import com.voria.umsh.features.regions.RegionSuggestionScreen
@@ -128,13 +146,19 @@ import com.voria.umsh.services.permissions.rememberNearbyDevicesAsker
 import com.voria.umsh.services.radio.RadioBanner
 import java.time.Instant
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.coroutines.resume
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -145,9 +169,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * under the top app bar on a phone, above both panes beside the rail.
  *
  * Above it, the app-level stack: pages that belong to no destination, such
- * as Radio Detail from the radio control. They open full width over the
- * shell, never change the selected destination, and Back (with its
- * predictive preview) returns to the shell as it was left.
+ * as Radio Detail from the radio control. They never change the selected
+ * destination, and Back (with its predictive preview) returns to the shell
+ * as it was left. Under 600 dp they open over the whole window; from 600 dp
+ * in the content area beside the rail, and on a large window the short
+ * forms in the dialog surface ([AppStackSceneStrategy], D22, D23).
  */
 @Composable
 fun UmshShell(shell: ShellState = rememberShellState()) {
@@ -169,7 +195,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
             if (state == null) return@collect
             shell.closeThreadsNotIn(state.conversations.mapTo(HashSet()) { it.address })
             shell.closePeerPagesNotIn(state.peers.mapTo(HashSet()) { it.address })
-            shell.closeChannelPagesNotIn(state.channels.filter { it.joinedPhone }.mapTo(HashSet()) { it.id })
+            shell.closeGroupPagesNotIn(state.groups.filter { it.joinedPhone }.mapTo(HashSet()) { it.id })
         }
     }
     // Another radio held, or none: management pages on the one before
@@ -215,6 +241,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
             when (request) {
                 is OpenRequest.Conversation -> shell.openConversation(request.address)
                 OpenRequest.RadioDetail -> shell.openRadioDetail()
+                OpenRequest.MessageRequests -> shell.openMessageRequests()
                 is OpenRequest.Peer -> openPeerRequest(runtime, shell, request.address)
                 is OpenRequest.Link -> openLink(runtime, shell, viewModel, request) { twoPane }
             }
@@ -242,11 +269,34 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
         }
     }
 
+    val snackbars = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    // From 600 dp the pages above the shell draw beside the rail, and on a
+    // large window the short forms in the dialog surface (D22, D23).
+    val contentArea = remember { ContentArea() }
+    val guards = remember { LeaveGuards() }
+    val besideRail = isRailLayout()
+    val surfaces = isLargeDialogWindow()
+    val appStackLayer = remember { AppStackLayerState(contentArea, guards) }
+    val appStackStrategy = remember(besideRail, surfaces) { AppStackSceneStrategy(besideRail, surfaces, appStackLayer) }
+    // A rail selection beside pages above the shell closes them first,
+    // through their guards, then shows the destination as it was left
+    // (`large-screen-pages.svg` 7). One at a time: a second waits for none.
+    val closing = remember { ClosingForRail() }
+    val selectDestination: (Destination) -> Unit = { destination ->
+        if (shell.appStack.size <= 1) {
+            shell.select(destination)
+        } else if (closing.job?.isActive != true) {
+            closing.job = scope.launch {
+                if (closeAppPagesThroughGuards(shell, guards) && destination != shell.selected) shell.select(destination)
+            }
+        }
+    }
+
     // The radio control for a full-screen dialog above the shell, as the shell's own bars draw it.
     val radioControl: @Composable () -> Unit = remember(viewModel, shell) { { AppStackRadioControl(viewModel, shell) } }
 
-    val snackbars = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
     val resources = LocalResources.current
     val copyNotice = remember(snackbars, resources) {
         CopyNotice { message -> scope.launch { snackbars.showSnackbar(resources.getString(message)) } }
@@ -262,9 +312,10 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
             backStack = shell.appStack,
             onBack = closeAppPage,
             entryDecorators = rememberAppStackDecorators(),
+            sceneStrategies = listOf(appStackStrategy),
             modifier = Modifier.testTag(Tags.APP_NAV_DISPLAY),
             entryProvider = entryProvider {
-                entry<UmshKey.Shell> { ShellScaffold(shell, viewModel, snackbars) }
+                entry<UmshKey.Shell> { ShellScaffold(shell, viewModel, snackbars, contentArea, onSelect = selectDestination) }
                 entry<UmshKey.RadioDetail> {
                     // Full width above the shell: no radio control in its bar
                     // (it is what opened the page), and no banner (the page
@@ -273,7 +324,6 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                         RadioDetailScreen(
                             onBack = { shell.popAppPage() },
                             onGone = shell::closeRadioDetail,
-                            inPane = false,
                             onChooseRadio = shell::openRadioPicker,
                             onOpenPeer = { shell.openPeer(it, destination = null) },
                             onOpenManage = { shell.openManageDevice(it, destination = null) },
@@ -292,6 +342,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                             onConversation = { shell.openConversationFrom(key, it) },
                             onOpenRoute = { shell.openRoute(key) },
                             onOpenNeighbors = { shell.openNeighbors(key) },
+                            onOpenPfs = { shell.openPfs(key) },
                             onOpenPeer = { shell.openPeer(it, destination = null) },
                             onOpenManage = { shell.openManageDevice(it, destination = null) },
                             onShowOnMap = shell::showOnMap,
@@ -308,6 +359,11 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                             onAskNear = { shell.openDiscover(key) },
                             onEdit = { shell.openManualPath(key.address) },
                         )
+                    }
+                }
+                entry<UmshKey.PfsSession> { key ->
+                    AppPage {
+                        PfsSessionScreen(key.address, onBack = { shell.popAppPage() })
                     }
                 }
                 entry<UmshKey.Neighbors> { key ->
@@ -336,6 +392,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                             onBack = { shell.popAppPage() },
                             onOpenCategory = { shell.openManageCategory(key, it) },
                             onOpenNeighbors = { shell.openNeighbors(key) },
+                            onOpenPeer = { shell.openPeer(it, key.destination) },
                             onEnterDfu = { shell.openManageDfu(key.target) },
                         )
                     }
@@ -348,7 +405,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                         ManageCategoryScreen(key.target, UlcpManageCategory.REPEATER, onBack = { shell.popAppPage() }, meshCore = true)
                     }
                 }
-                entry<UmshKey.RegionSuggestion> { key ->
+                entry<UmshKey.RegionSuggestion>(metadata = dialogSurface()) { key ->
                     // A full-screen dialog above the shell, with the radio control; no banner.
                     AppPage(radioControl) { RegionSuggestion(shell, key) }
                 }
@@ -369,11 +426,24 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                         )
                     }
                 }
+                entry<UmshKey.NodePicker>(metadata = dialogSurface()) { key ->
+                    // A full-screen dialog above the shell, with the radio control; no banner.
+                    AppPage(radioControl) {
+                        NodePickerScreen(
+                            title = stringResource(key.use.title),
+                            request = remember(key) { NodePickerRequest(key.chosen.toSet(), key.excluded.toSet(), key.limit, key.use.startingFilter) },
+                            onClose = { shell.popAppPage() },
+                            onAdd = { shell.deliverNodes(key, it) },
+                            onScan = { shell.openScanner(ScanTarget.NodePickerField, Destination.Peers) },
+                            scanned = shell.scanned(ScanTarget.NodePickerField, Destination.Peers),
+                        )
+                    }
+                }
                 entry<UmshKey.ManageDfu> { key ->
                     // A full-screen dialog above the shell, wherever Manage device is.
                     AppPage { DfuDialog(key.target, onClose = { shell.popAppPage() }) }
                 }
-                entry<UmshKey.ManageWifiNetwork> { key ->
+                entry<UmshKey.ManageWifiNetwork>(metadata = dialogSurface()) { key ->
                     // A full-screen dialog above the shell, wherever the Wi-Fi page is.
                     AppPage {
                         WifiNetworkDialog(key.target, ValueFormats.octets(key.ssid), key.kind, key.offered, onClose = { shell.popAppPage() })
@@ -385,45 +455,52 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                         ManualPathScreen(key.address, onClose = { shell.popAppPage() })
                     }
                 }
-                entry<UmshKey.ChannelJoin> { key ->
+                entry<UmshKey.GroupJoin>(metadata = dialogSurface()) { key ->
                     // A full-screen dialog above the shell: Join and the radio control share its bar; no banner.
                     AppPage(radioControl) {
-                        ChannelJoinScreen(
-                            input = key.input?.let(ChannelKeyText::open),
+                        GroupJoinScreen(
+                            input = key.input?.let(GroupKeyText::open),
                             forChat = key.forChat,
                             onClose = { shell.popAppPage() },
-                            onJoined = { shell.leaveChannelJoin(key, it.conversationAddress) },
-                            onScan = { shell.openScanner(ScanTarget.JoinChannelField, Destination.Settings) },
-                            scanned = shell.scanned(ScanTarget.JoinChannelField, Destination.Settings),
+                            onJoined = { shell.leaveGroupJoin(key, it.conversationAddress) },
+                            onScan = { shell.openScanner(ScanTarget.JoinGroupField, Destination.Settings) },
+                            scanned = shell.scanned(ScanTarget.JoinGroupField, Destination.Settings),
                         )
                     }
                 }
-                entry<UmshKey.ChannelCreate> {
+                entry<UmshKey.GroupCreate>(metadata = dialogSurface()) {
                     AppPage(radioControl) {
-                        ChannelCreateScreen(onClose = { shell.popAppPage() }, onCreated = shell::leaveChannelCreate)
+                        GroupCreateScreen(onClose = { shell.popAppPage() }, onCreated = shell::leaveGroupCreate)
                     }
                 }
                 entry<UmshKey.Scanner> { key ->
                     // Full screen above the shell; a code it takes goes back to where the scan began.
                     AppPage {
-                        ScannerScreen(onClose = { shell.popAppPage() }, onScanned = { shell.deliverScan(key, it) })
+                        ScannerScreen(
+                            onClose = { shell.popAppPage() },
+                            onScanned = { shell.deliverScan(key, it) },
+                            nodesOnly = key.target == ScanTarget.NodePickerField,
+                        )
                     }
                 }
                 entry<UmshKey.DeviceSetup> {
                     // A full-screen flow above the shell, with the radio control; no banner.
                     AppPage(radioControl) {
-                        val waiting = shell.result(SETUP_FORM_ORIGIN) as? PendingResult.Regions
+                        val waiting = shell.result(SETUP_FORM_ORIGIN)
                         DeviceSetupScreen(
                             onClose = { shell.popAppPage() },
                             onOpenManagement = shell::openSetupManagement,
                             onOpenRegions = shell::openSetupRegionSuggestion,
-                            regions = waiting?.outcome,
-                            takeRegions = { shell.takeResult(SETUP_FORM_ORIGIN) },
+                            onOpenNodePicker = { shell.openNodePicker(SETUP_FORM_ORIGIN, NodePickerUse.DeviceAdministrators, it) },
+                            regions = (waiting as? PendingResult.Regions)?.outcome,
+                            administrators = (waiting as? PendingResult.Nodes)?.addresses,
+                            takeResult = { shell.takeResult(SETUP_FORM_ORIGIN) },
                         )
                     }
                 }
-                entry<UmshKey.RadioPicker> {
-                    // Full width above the shell and whatever opened it, as Radio Detail.
+                entry<UmshKey.RadioPicker>(metadata = dialogSurface()) {
+                    // Full width above the shell and whatever opened it, as Radio Detail;
+                    // on a large window, in the dialog surface over it (`large-screen-pages.svg` 3).
                     AppPage {
                         RadioPickerScreen(onBack = { shell.popAppPage() }, onChosen = shell::closeRadioPicker)
                     }
@@ -443,7 +520,7 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
                     AddPeerExit.OwnIdentity -> shell.openOwnIdentity(twoPane)
                 }
             },
-            onChannel = shell::openChannelLink,
+            onGroup = shell::openGroupLink,
         )
         val linkFailure by viewModel.linkFailure.collectAsStateWithLifecycle()
         linkFailure?.let { error ->
@@ -462,13 +539,13 @@ fun UmshShell(shell: ShellState = rememberShellState()) {
  * (product-structure, "Deep links"): a node opens its page above whatever
  * shows, recorded unsaved when this phone has no row for it; this phone's
  * own link opens Your identity; a link that names no node opens the import
- * sheet with what is wrong with it; a channel link opens Join channel over
- * Settings › Channels.
+ * sheet with what is wrong with it; a group link opens Join group over
+ * Settings › Groups.
  */
 private suspend fun openLink(runtime: AppRuntime, shell: ShellState, viewModel: ShellViewModel, link: OpenRequest.Link, twoPane: () -> Boolean) {
     viewModel.closeLinkImport()
     when (val target = LinkRoute.target(link.uri, runtime.identity.value.address)) {
-        is LinkTarget.Channel -> shell.openChannelLink(target.uri)
+        is LinkTarget.Group -> shell.openGroupLink(target.uri)
         is LinkTarget.Unreadable -> viewModel.showLinkImport(target.uri, link.origin)
         LinkTarget.OwnIdentity -> shell.openOwnIdentity(twoPane())
         is LinkTarget.Node -> try {
@@ -509,6 +586,31 @@ private suspend fun openPeerRequest(runtime: AppRuntime, shell: ShellState, addr
     }
 }
 
+/** The rail selection closing the pages above the shell, while it runs. */
+private class ClosingForRail {
+    var job: Job? = null
+}
+
+/**
+ * Closes the pages above the shell from the top, each once its guard lets
+ * it go (a page with edits asks; DFU waiting and Set up writing refuse),
+ * so a rail selection leaves them as Back would. False when one stayed.
+ */
+private suspend fun closeAppPagesThroughGuards(shell: ShellState, guards: LeaveGuards): Boolean {
+    while (shell.appStack.size > 1) {
+        val top = shell.appStack.last()
+        val asked = flow { emit(suspendCancellableCoroutine { waiting -> guards.askTopmost { if (waiting.isActive) waiting.resume(it) } }) }
+        // A page closed some other way while it asks (its radio let go, say) ends the selection.
+        val gone = snapshotFlow { shell.appStack.lastOrNull() }.filter { it != top }.map { false }
+        val leave = merge(asked, gone).first()
+        if (!leave || shell.appStack.lastOrNull() != top) return false
+        shell.popAppPage()
+        // The page beneath is drawn, and its guard set, before it is asked.
+        repeat(2) { withFrameNanos {} }
+    }
+    return true
+}
+
 /**
  * A page above the shell: no banner, the radio control only when given
  * (a full-screen dialog's bar), and notices of its own, since the shell's
@@ -516,7 +618,9 @@ private suspend fun openPeerRequest(runtime: AppRuntime, shell: ShellState, addr
  */
 @Composable
 private fun AppPage(radioControl: (@Composable () -> Unit)? = null, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalTopBarRadioControl provides radioControl, LocalScreenBanner provides null) {
+    // Beside the rail, the rail header's control is the only one (`large-screen-dialogs.svg` 1).
+    val shown = radioControl.takeIf { LocalAppPageForm.current == AppPageForm.Window }
+    CompositionLocalProvider(LocalTopBarRadioControl provides shown, LocalScreenBanner provides null) {
         NoticeHost(content)
     }
 }
@@ -553,7 +657,13 @@ internal fun rememberAppStackDecorators(): List<NavEntryDecorator<NavKey>> = lis
 
 /** The navigation suite around the destinations, with the radio control and the banners. */
 @Composable
-private fun ShellScaffold(shell: ShellState, viewModel: ShellViewModel, snackbars: SnackbarHostState) {
+private fun ShellScaffold(
+    shell: ShellState,
+    viewModel: ShellViewModel,
+    snackbars: SnackbarHostState,
+    contentArea: ContentArea,
+    onSelect: (Destination) -> Unit,
+) {
     val shown by viewModel.radio.collectAsStateWithLifecycle()
     val now by viewModel.now.collectAsStateWithLifecycle()
     val radioBanner by viewModel.radioBanner.collectAsStateWithLifecycle()
@@ -563,7 +673,7 @@ private fun ShellScaffold(shell: ShellState, viewModel: ShellViewModel, snackbar
     val rail = isRailLayout()
     // A thread owns the bottom of a phone's screen: its composer, over the IME.
     // A message's details, opened from it, stay in the thread's flow.
-    val barHidden = !rail && (shell.top is UmshKey.Thread || shell.top is UmshKey.MessageDetails || shell.top is UmshKey.ConversationInfo)
+    val barHidden = !rail && (shell.top is UmshKey.Thread || shell.top is UmshKey.RequestThread || shell.top is UmshKey.MessageDetails || shell.top is UmshKey.ConversationInfo)
     val suiteState = rememberNavigationSuiteScaffoldState()
     LaunchedEffect(barHidden) { if (barHidden) suiteState.hide() else suiteState.show() }
 
@@ -599,7 +709,7 @@ private fun ShellScaffold(shell: ShellState, viewModel: ShellViewModel, snackbar
                 val selected = destination == shell.selected
                 NavigationSuiteItem(
                     selected = selected,
-                    onClick = { shell.select(destination) },
+                    onClick = { onSelect(destination) },
                     icon = {
                         Icon(
                             painterResource(if (selected) destination.selectedIcon else destination.icon),
@@ -629,18 +739,28 @@ private fun ShellScaffold(shell: ShellState, viewModel: ShellViewModel, snackbar
             LocalTopBarRadioControl provides if (rail) null else radioControl,
             LocalScreenBanner provides if (rail) null else banner,
         ) {
-            Box(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize()) {
-                    var below: Modifier = Modifier
-                    if (rail && banner != null) {
-                        // Beside the rail the banner spans the content area, above
-                        // both panes, under the status bar.
-                        Box(Modifier.windowInsetsPadding(WindowInsets.statusBars)) { banner() }
-                        below = Modifier.consumeWindowInsets(WindowInsets.statusBars)
+            // Beside the rail, the pages above the shell draw over this area,
+            // and what they cover is neither read, focused nor sent Back (D23).
+            val covered = rail && shell.appStack.size > 1
+            Covered(
+                covered,
+                Modifier
+                    .fillMaxSize()
+                    .then(if (rail) Modifier.onGloballyPositioned { contentArea.bounds = it.boundsInWindow() } else Modifier),
+            ) {
+                Box(Modifier.fillMaxSize().testTag(Tags.SHELL_CONTENT)) {
+                    Column(Modifier.fillMaxSize()) {
+                        var below: Modifier = Modifier
+                        if (rail && banner != null) {
+                            // Beside the rail the banner spans the content area, above
+                            // both panes, under the status bar.
+                            Box(Modifier.windowInsetsPadding(WindowInsets.statusBars)) { banner() }
+                            below = Modifier.consumeWindowInsets(WindowInsets.statusBars)
+                        }
+                        Box(below.weight(1f)) { Destinations(shell, viewModel) }
                     }
-                    Box(below.weight(1f)) { Destinations(shell) }
+                    SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter))
                 }
-                SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter))
             }
         }
     }
@@ -681,22 +801,30 @@ private fun UnreadBadge(count: Int) {
  */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-private fun Destinations(shell: ShellState) {
+private fun Destinations(shell: ShellState, viewModel: ShellViewModel) {
     val owner = checkNotNull(LocalViewModelStoreOwner.current)
     val twoPane = isTwoPaneLayout()
     // Back pops one page, as the shell's own back does. The library's default
     // pops until the panes change, which beside a list they never do: Back
     // from a message's details, or a page above them, left the app.
+    // A hinge down the window sets the split itself (D25): no handle, and
+    // the panes keep to either side of it. Otherwise the handle's three
+    // stops (D20), kept across recreation by the library.
+    val directive = paneDirective()
+    val hinged = directive.excludedBounds.isNotEmpty()
+    val expansion = rememberPaneExpansionState(anchors = PaneSplit.anchors)
     val strategy = rememberListDetailSceneStrategy<NavKey>(
         backNavigationBehavior = BackNavigationBehavior.PopLatest,
-        directive = calculatePaneScaffoldDirective(windowAdaptiveInfo()),
+        directive = directive,
+        paneExpansionDragHandle = if (twoPane && !hinged) ({ state -> PaneDragHandle(state) }) else null,
+        paneExpansionState = expansion.takeIf { twoPane && !hinged },
     )
     // Each destination's panes carry its own scene key: list-detail pairs a
     // list with the details after it only within one destination, never a
     // Settings list with a Conversations placeholder beneath it.
     val provider = entryProvider<NavKey> {
         entry<UmshKey.ConversationsRoot>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Conversations) { NoConversationSelected() },
+            metadata = listPane(Destination.Conversations) { NoConversationSelected() },
         ) {
             val conversations = shell.stacks.getValue(Destination.Conversations)
             ConversationsScreen(
@@ -709,9 +837,10 @@ private fun Destinations(shell: ShellState) {
                     null
                 },
                 onOpen = { address -> shell.openDetail(Destination.Conversations, UmshKey.Thread(address)) },
+                onOpenRequests = { shell.openDetail(Destination.Conversations, UmshKey.MessageRequests) },
                 onNewMessage = { shell.openAddPeer(Destination.Conversations) },
                 reselects = shell.reselectCount(Destination.Conversations),
-                onJoinChannel = { shell.openChannelJoin(forChat = true) },
+                onJoinGroup = { shell.openGroupJoin(forChat = true) },
                 onScan = { shell.openScanner(ScanTarget.Root, Destination.Conversations) },
                 scanned = shell.scanned(ScanTarget.Root, Destination.Conversations),
                 onScannedExit = { exit ->
@@ -724,7 +853,7 @@ private fun Destinations(shell: ShellState) {
                 },
             )
         }
-        entry<UmshKey.Thread>(metadata = ListDetailSceneStrategy.detailPane(Destination.Conversations)) { key ->
+        entry<UmshKey.Thread>(metadata = detailPane(Destination.Conversations)) { key ->
             val requests = LocalOpenRequests.current
             ThreadScreen(
                 key,
@@ -740,15 +869,31 @@ private fun Destinations(shell: ShellState) {
                 onOpenLink = { requests.offer(OpenRequest.Link(it, LinkOrigin.InApp)) },
             )
         }
-        // Above its thread, in the same pane.
-        entry<UmshKey.ConversationInfo>(metadata = ListDetailSceneStrategy.detailPane(Destination.Conversations)) { key ->
-            ConversationInfoScreen(key.address, onBack = { shell.pop() }, onOpenChannel = shell::openChannelPageFromInfo)
+        entry<UmshKey.MessageRequests>(metadata = detailPane(Destination.Conversations)) {
+            RequestsScreen(
+                onBack = if (twoPane) null else ({ shell.pop() }),
+                onOpenRequest = { shell.push(Destination.Conversations, UmshKey.RequestThread(it)) },
+                onOpenConversation = shell::openConversation,
+            )
         }
-        entry<UmshKey.MessageDetails>(metadata = ListDetailSceneStrategy.detailPane(Destination.Conversations)) { key ->
+        // Above Requests, in the same pane.
+        entry<UmshKey.RequestThread>(metadata = detailPane(Destination.Conversations)) { key ->
+            RequestThreadScreen(
+                key.address,
+                onBack = { shell.pop() },
+                onGone = { shell.closeRequestThread(key) },
+                onOpenConversation = shell::openConversation,
+            )
+        }
+        // Above its thread, in the same pane.
+        entry<UmshKey.ConversationInfo>(metadata = detailPane(Destination.Conversations)) { key ->
+            ConversationInfoScreen(key.address, onBack = { shell.pop() }, onOpenGroup = shell::openGroupPageFromInfo)
+        }
+        entry<UmshKey.MessageDetails>(metadata = detailPane(Destination.Conversations)) { key ->
             MessageDetailsScreen(key, onBack = { shell.pop() }, onOpenPeer = { shell.openPeer(it, Destination.Conversations) })
         }
         entry<UmshKey.PeersRoot>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Peers) { NoPeerSelected() },
+            metadata = listPane(Destination.Peers) { NoPeerSelected() },
         ) {
             PeersScreen(
                 reselects = shell.reselectCount(Destination.Peers),
@@ -771,25 +916,41 @@ private fun Destinations(shell: ShellState) {
         }
         // From the Peers list, the list's detail page; from New message, above the conversation list (D11).
         entry<UmshKey.AddPeer>(
-            metadata = { key: UmshKey.AddPeer -> ListDetailSceneStrategy.detailPane(key.destination) },
+            metadata = { key: UmshKey.AddPeer -> detailPane(key.destination) },
         ) { key ->
             val overDetail = shell.stacks.getValue(key.destination).indexOf(key) > 1
+            val shown by viewModel.radio.collectAsStateWithLifecycle()
             AddPeerScreen(
                 onBack = if (twoPane && !overDetail) null else ({ shell.pop() }),
-                onExit = { exit ->
-                    when (exit) {
-                        is AddPeerExit.Page -> shell.leaveAddPeerForPage(key, exit.address)
-                        is AddPeerExit.Conversation -> shell.leaveAddPeerForConversation(key, exit.address)
-                        AddPeerExit.OwnIdentity -> shell.leaveAddPeerForIdentity(key, twoPane)
-                    }
+                onExit = { exit -> leaveAddPeer(shell, key, exit, twoPane) },
+                onEnterAddress = { prefill -> shell.openEnterAddress(key, prefill) },
+                // A radio held: its page. None set up: Choose a radio (D20). Not yet known: nothing.
+                onConnectRadio = when {
+                    shown.radio != null -> shell::openRadioDetail
+                    shown.known -> shell::openRadioPicker
+                    else -> null
                 },
+                onCovered = { covered -> viewModel.meetPageCovered(key, covered) },
+                onScan = { shell.openScanner(ScanTarget.AddPeer, key.destination) },
+                scanned = shell.scanned(ScanTarget.AddPeer, key.destination),
+            )
+        }
+        // Over the Add peer it came from, in the same pane; its exits are Add peer's, and close both.
+        entry<UmshKey.EnterAddress>(
+            metadata = { key: UmshKey.EnterAddress -> detailPane(key.destination) },
+        ) { key ->
+            val addPeer = UmshKey.AddPeer(key.destination)
+            EnterAddressScreen(
+                prefill = key.prefill?.let(GroupKeyText::open),
+                onBack = { shell.pop() },
+                onExit = { exit -> leaveAddPeer(shell, addPeer, exit, twoPane) },
                 onScan = { shell.openScanner(ScanTarget.AddPeerField, key.destination) },
                 scanned = shell.scanned(ScanTarget.AddPeerField, key.destination),
             )
         }
         // Over the Add peer it came from, in the same pane; Back leaves the attempt for both.
         entry<UmshKey.Exchange>(
-            metadata = { key: UmshKey.Exchange -> ListDetailSceneStrategy.detailPane(key.destination) },
+            metadata = { key: UmshKey.Exchange -> detailPane(key.destination) },
         ) {
             ExchangeScreen(onBack = { shell.pop() })
         }
@@ -807,6 +968,7 @@ private fun Destinations(shell: ShellState) {
                 onConversation = { shell.openConversationFrom(key, it) },
                 onOpenRoute = { shell.openRoute(key) },
                 onOpenNeighbors = { shell.openNeighbors(key) },
+                onOpenPfs = { shell.openPfs(key) },
                 onOpenPeer = { shell.openPeer(it, destination) },
                 onOpenManage = { shell.openManageDevice(it, destination) },
                 onShowOnMap = shell::showOnMap,
@@ -821,6 +983,7 @@ private fun Destinations(shell: ShellState) {
                 onBack = { shell.pop() },
                 onOpenCategory = { shell.openManageCategory(key, it) },
                 onOpenNeighbors = { shell.openNeighbors(key) },
+                onOpenPeer = { shell.openPeer(it, key.destination) },
                 onEnterDfu = { shell.openManageDfu(key.target) },
             )
         }
@@ -851,6 +1014,11 @@ private fun Destinations(shell: ShellState) {
                 onAskNear = { shell.openDiscover(key) },
                 onEdit = { shell.openManualPath(key.address) },
             )
+        }
+        entry<UmshKey.PfsSession>(
+            metadata = { key: UmshKey.PfsSession -> detailPane(key.destination ?: Destination.Peers) },
+        ) { key ->
+            PfsSessionScreen(key.address, onBack = { shell.pop() })
         }
         entry<UmshKey.Neighbors>(
             metadata = { key: UmshKey.Neighbors -> detailPane(key.destination ?: Destination.Peers) },
@@ -890,7 +1058,7 @@ private fun Destinations(shell: ShellState) {
         }
         entry<UmshKey.SettingsRoot>(
             // Settings opens Your identity beside the list rather than an empty pane.
-            metadata = ListDetailSceneStrategy.listPane(Destination.Settings) { YourIdentityScreen(onBack = null) },
+            metadata = listPane(Destination.Settings) { YourIdentityScreen(onBack = null) },
         ) {
             val open = shell.stacks.getValue(Destination.Settings).lastOrNull()
             SettingsScreen(
@@ -902,7 +1070,7 @@ private fun Destinations(shell: ShellState) {
                     open == UmshKey.Storage -> SettingsRow.Storage
                     open == UmshKey.Diagnostics -> SettingsRow.Diagnostics
                     open == UmshKey.About || open == UmshKey.Licenses -> SettingsRow.About
-                    open == UmshKey.Channels || open is UmshKey.ChannelPage -> SettingsRow.Channels
+                    open == UmshKey.Groups || open is UmshKey.GroupPage -> SettingsRow.Groups
                     // Reached from Companion radio's Radio identity row.
                     open is PeerPageKey -> SettingsRow.CompanionRadio
                     else -> SettingsRow.YourIdentity
@@ -916,7 +1084,7 @@ private fun Destinations(shell: ShellState) {
                 onOpenRadio = { shell.openDetail(Destination.Settings, UmshKey.RadioDetail) },
                 onChooseRadio = shell::openRadioPicker,
                 onOpenNotifications = { shell.openDetail(Destination.Settings, UmshKey.Notifications) },
-                onOpenChannels = shell::openChannels,
+                onOpenGroups = shell::openGroups,
                 onOpenRouting = { shell.openDetail(Destination.Settings, UmshKey.Routing) },
                 onOpenStorage = { shell.openDetail(Destination.Settings, UmshKey.Storage) },
                 onOpenDiagnostics = { shell.openDetail(Destination.Settings, UmshKey.Diagnostics) },
@@ -925,53 +1093,52 @@ private fun Destinations(shell: ShellState) {
                 reselects = shell.reselectCount(Destination.Settings),
             )
         }
-        entry<UmshKey.YourIdentity>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.YourIdentity>(metadata = detailPane(Destination.Settings)) {
             YourIdentityScreen(onBack = if (twoPane) null else ({ shell.pop() }))
         }
-        entry<UmshKey.Notifications>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.Notifications>(metadata = detailPane(Destination.Settings)) {
             NotificationsSettingsScreen(onBack = if (twoPane) null else ({ shell.pop() }))
         }
-        entry<UmshKey.Routing>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.Routing>(metadata = detailPane(Destination.Settings)) {
             RoutingScreen(onBack = if (twoPane) null else ({ shell.pop() }))
         }
-        entry<UmshKey.Storage>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.Storage>(metadata = detailPane(Destination.Settings)) {
             StorageScreen(onBack = if (twoPane) null else ({ shell.pop() }))
         }
-        entry<UmshKey.Diagnostics>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.Diagnostics>(metadata = detailPane(Destination.Settings)) {
             DiagnosticsScreen(onBack = if (twoPane) null else ({ shell.pop() }))
         }
-        entry<UmshKey.About>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.About>(metadata = detailPane(Destination.Settings)) {
             AboutScreen(
                 onBack = if (twoPane) null else ({ shell.pop() }),
                 onOpenLicenses = { shell.push(Destination.Settings, UmshKey.Licenses) },
             )
         }
         // Above About, in the same pane, with Back to it.
-        entry<UmshKey.Licenses>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.Licenses>(metadata = detailPane(Destination.Settings)) {
             LicensesScreen(onBack = { shell.pop() })
         }
-        entry<UmshKey.Channels>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
-            ChannelsScreen(
+        entry<UmshKey.Groups>(metadata = detailPane(Destination.Settings)) {
+            GroupsScreen(
                 onBack = if (twoPane) null else ({ shell.pop() }),
-                onOpen = shell::openChannelPage,
-                onJoin = { shell.openChannelJoin() },
-                onCreate = shell::openChannelCreate,
+                onOpen = shell::openGroupPage,
+                onJoin = { shell.openGroupJoin() },
+                onCreate = shell::openGroupCreate,
             )
         }
-        // Above Channels, or above Conversation info, in the same pane, with Back to it.
-        entry<UmshKey.ChannelPage>(
-            metadata = { key: UmshKey.ChannelPage -> ListDetailSceneStrategy.detailPane(key.destination) },
+        // Above Groups, or above Conversation info, in the same pane, with Back to it.
+        entry<UmshKey.GroupPage>(
+            metadata = { key: UmshKey.GroupPage -> detailPane(key.destination) },
         ) { key ->
-            ChannelPageScreen(key.id, onBack = { shell.pop() }, onConversation = { shell.openConversationFrom(key, it) })
+            GroupPageScreen(key.id, onBack = { shell.pop() }, onConversation = { shell.openConversationFrom(key, it) })
         }
-        entry<UmshKey.RadioDetail>(metadata = ListDetailSceneStrategy.detailPane(Destination.Settings)) {
+        entry<UmshKey.RadioDetail>(metadata = detailPane(Destination.Settings)) {
             // As above the shell: the radio control and the banner would only
             // open this page again, over itself.
             CompositionLocalProvider(LocalTopBarRadioControl provides null, LocalScreenBanner provides null) {
                 RadioDetailScreen(
                     onBack = if (twoPane) null else ({ shell.pop() }),
                     onGone = shell::closeRadioDetail,
-                    inPane = true,
                     onChooseRadio = shell::openRadioPicker,
                     onOpenPeer = { shell.openPeer(it, Destination.Settings) },
                     onOpenManage = { shell.openManageDevice(it, Destination.Settings) },
@@ -980,6 +1147,7 @@ private fun Destinations(shell: ShellState) {
         }
     }
     val paneFocusDecorator = remember { paneFocusDecorator<NavKey>() }
+    val paneRoleDecorator = remember { paneRoleDecorator<NavKey>() }
     val paneTitleDecorator = remember { paneTitleDecorator<NavKey>() }
     val decorated = Destination.entries.associateWith { destination ->
         key(destination) {
@@ -989,6 +1157,7 @@ private fun Destinations(shell: ShellState) {
                     rememberSaveableStateHolderNavEntryDecorator<NavKey>(),
                     rememberViewModelStoreNavEntryDecorator<NavKey>(owner),
                     paneFocusDecorator,
+                    paneRoleDecorator,
                     paneTitleDecorator,
                 ),
                 provider,
@@ -1020,6 +1189,7 @@ private fun ShellState.categoryLinks(key: UmshKey.ManageCategory): CategoryLinks
         openPeer = { address -> openPeer(address, key.destination) },
         openMeshCore = { openMeshCore(key) },
         openRegionSuggestion = { request -> openRegionSuggestion(key, request) },
+        openNodePicker = { use, request -> openNodePicker(origin, use, request) },
     )
 }
 
@@ -1041,11 +1211,48 @@ private fun RegionSuggestion(shell: ShellState, key: UmshKey.RegionSuggestion) {
 /**
  * A page's pane on [destination]'s stack: its detail pane beside the
  * list, or, on Map, which has no list-detail, no pane at all, so it is
- * drawn alone, full width (§3.12).
+ * drawn alone, full width (§3.12). A detail pane is marked so the page
+ * knows it sits beside its list ([paneRoleDecorator]).
  */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 private fun detailPane(destination: Destination): Map<String, Any> =
-    if (destination.hasListDetail) ListDetailSceneStrategy.detailPane(destination) else emptyMap()
+    if (destination.hasListDetail) ListDetailSceneStrategy.detailPane(destination) + (DETAIL_PANE_KEY to true) else emptyMap()
+
+/**
+ * A list's pane on [destination]'s stack, with the [placeholder] its detail
+ * pane shows while nothing is open. The library draws the placeholder
+ * itself, never as an entry, so [paneRoleDecorator] never reaches it; it is
+ * only ever drawn beside its list, so it is marked so here.
+ */
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+private fun listPane(destination: Destination, placeholder: @Composable () -> Unit): Map<String, Any> =
+    ListDetailSceneStrategy.listPane(destination) {
+        CompositionLocalProvider(LocalPaneRole provides PaneRole.Beside, placeholder)
+    }
+
+/** Metadata naming an entry drawn in its destination's detail pane. */
+private const val DETAIL_PANE_KEY = "umsh.detailPane"
+
+/**
+ * Tells each page whether it is drawn beside its list (G2): a detail
+ * entry in a two-pane window is; every other entry is alone, so a page
+ * on Map's stack draws no card. Per entry, not per scene, so the list
+ * beside it is never wrapped too.
+ */
+private fun <T : Any> paneRoleDecorator(): NavEntryDecorator<T> =
+    NavEntryDecorator { entry ->
+        val beside = entry.metadata[DETAIL_PANE_KEY] == true && isTwoPaneLayout()
+        CompositionLocalProvider(LocalPaneRole provides if (beside) PaneRole.Beside else PaneRole.Alone) { entry.Content() }
+    }
+
+/** Add peer's way out, from Add peer or from Enter address above it: either closes with it. */
+private fun leaveAddPeer(shell: ShellState, addPeer: UmshKey.AddPeer, exit: AddPeerExit, twoPane: Boolean) {
+    when (exit) {
+        is AddPeerExit.Page -> shell.leaveAddPeerForPage(addPeer, exit.address)
+        is AddPeerExit.Conversation -> shell.leaveAddPeerForConversation(addPeer, exit.address)
+        AddPeerExit.OwnIdentity -> shell.leaveAddPeerForIdentity(addPeer, twoPane)
+    }
+}
 
 /** The code waiting for a scan begun at [target] on [destination]'s stack, for its page to take. */
 private fun ShellState.scanned(target: ScanTarget, destination: Destination): ScannedCode? =

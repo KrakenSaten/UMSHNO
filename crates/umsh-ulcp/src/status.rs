@@ -25,7 +25,7 @@ impl Status {
     pub const ITEM_NOT_FOUND: Self = Self(20);
     pub const CURSOR_INVALID: Self = Self(21);
     pub const NOT_PERMITTED: Self = Self(22);
-    pub const CHANNEL_NOT_FOUND: Self = Self(23);
+    pub const GROUP_NOT_FOUND: Self = Self(23);
     /// No peripheral acknowledged the address (`CMD_I2C_TRANSFER`,
     /// `CMD_I2C_SCAN`). Distinct from `ITEM_NOT_FOUND`, which names a
     /// bus the device does not list.
@@ -49,6 +49,9 @@ impl Status {
     pub const RESET_OTHER: Self = Self(118);
     pub const RESET_UNKNOWN: Self = Self(119);
     pub const RESET_WATCHDOG: Self = Self(120);
+    /// The supply fell below the level the device can run at, and the
+    /// hardware held it in reset until it recovered.
+    pub const RESET_BROWNOUT: Self = Self(121);
 
     /// Whether this code falls in the reset-code range (112-127).
     pub const fn is_reset(self) -> bool {
@@ -74,7 +77,7 @@ impl Status {
             Self::ITEM_NOT_FOUND => "ITEM_NOT_FOUND",
             Self::CURSOR_INVALID => "CURSOR_INVALID",
             Self::NOT_PERMITTED => "NOT_PERMITTED",
-            Self::CHANNEL_NOT_FOUND => "CHANNEL_NOT_FOUND",
+            Self::GROUP_NOT_FOUND => "GROUP_NOT_FOUND",
             Self::NO_DEVICE => "NO_DEVICE",
             Self::NACK => "NACK",
             Self::BUS_ERROR => "BUS_ERROR",
@@ -89,9 +92,24 @@ impl Status {
             Self::RESET_OTHER => "RESET_OTHER",
             Self::RESET_UNKNOWN => "RESET_UNKNOWN",
             Self::RESET_WATCHDOG => "RESET_WATCHDOG",
+            Self::RESET_BROWNOUT => "RESET_BROWNOUT",
             _ => return None,
         })
     }
+}
+
+/// Split a status value (`PUI + STRING(opt.)`, the shape of
+/// `PROP_LAST_STATUS` and `PROP_RESET_REASON`) into its code and its
+/// text, the terminating NUL dropped. The text is empty when the value
+/// carries none; `None` when the code itself does not decode.
+pub fn split_value(value: &[u8]) -> Option<(Status, &[u8])> {
+    let (code, used) = crate::pui::decode(value).ok()?;
+    let text = &value[used..];
+    let text = match text.iter().position(|&byte| byte == 0) {
+        Some(end) => &text[..end],
+        None => text,
+    };
+    Some((Status(code), text))
 }
 
 impl core::fmt::Debug for Status {
@@ -113,8 +131,22 @@ mod tests {
         assert!(!Status::DUTY_LIMIT.is_reset());
         assert!(Status::RESET_POWER_ON.is_reset());
         assert!(Status::RESET_WATCHDOG.is_reset());
+        assert!(Status::RESET_BROWNOUT.is_reset());
         assert!(Status(127).is_reset());
         assert!(!Status(128).is_reset());
+    }
+
+    #[test]
+    fn split_value_separates_code_and_text() {
+        assert_eq!(
+            split_value(&[112]),
+            Some((Status::RESET_POWER_ON, &b""[..]))
+        );
+        assert_eq!(
+            split_value(b"\x79SysBrownOut\0"),
+            Some((Status::RESET_BROWNOUT, &b"SysBrownOut"[..]))
+        );
+        assert_eq!(split_value(&[]), None);
     }
 
     #[test]

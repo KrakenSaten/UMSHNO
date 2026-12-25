@@ -1,6 +1,6 @@
 +++
 title = "The app"
-description = "UMSH for iPhone—how it works, what it does, and how to get into the beta."
+description = "UMSH for iPhone and Android—how it works, what it does, and how to get into the beta."
 weight = 3
 +++
 
@@ -27,14 +27,14 @@ the waiting and listening that a mesh requires.
 ## What it does
 
 **Conversations.** One-to-one messages with people you have exchanged
-identities with, and group conversations on shared channels. A one-to-one
-message is encrypted and authenticated against that person's own key, so a
-message claiming to be from a contact really is from them. A channel message is
-encrypted with the channel key, which means outsiders cannot read it or tamper
-with it, though for now one member could claim to be another; per-sender
-authentication for group chats is planned, and will be something you enable per
-channel. Reactions are supported, and delivery status tells you whether a
-message actually made it across the mesh rather than just leaving your phone.
+identities with, and group chats with everyone who shares a group's key. A
+one-to-one message is encrypted and authenticated against that person's own
+key, so a message claiming to be from a contact really is from them. A group
+chat message is encrypted with the group key, which means outsiders cannot read
+it or tamper with it, though for now one member could claim to be another;
+per-sender authentication for group chats is planned, and will be something you
+enable per group. Reactions are supported, and delivery status tells you whether
+a message actually made it across the mesh rather than just leaving your phone.
 
 **Forward secrecy.** When a contact opens a
 [PFS session](/docs/protocol/security.html#perfect-forward-secrecy-sessions)
@@ -47,7 +47,7 @@ messages to them are encrypted to that key alone. There is no directory and no
 account, so there is nothing to look anyone up in—which is the point.
 
 **Your radio.** The app configures the radio it is paired with: its name, its
-role, its channels, and how often it beacons. Battery, signal, and position
+role, its groups, and how often it beacons. Battery, signal, and position
 are visible when the hardware provides them, and a map shows the nodes you
 have heard from.
 
@@ -66,29 +66,23 @@ and install it on the new radio in order to not start over from scratch.
 
 ## Requirements
 
-You need an iPhone running iOS 18 or later, and a radio to pair with. The app
-does not work on its own—it is a companion to hardware, not a replacement
-for it. See [supported hardware](/hardware/) for what to buy.
+You need a phone and a radio to pair with: an iPhone running iOS 18 or later,
+or an Android phone running Android 12 or later. The app does not work on its
+own—it is a companion to hardware, not a replacement for it. See
+[supported hardware](/hardware/) for what to buy.
 
-The app never needs an internet connection to do its job. Messages go over
-radio, not over the network.
+The app never needs an internet connection to do its job—only the map does.
+Messages go over radio, not over the network.
 
 ## Getting the beta
 
 <div class="notice">
-<p><strong>The public beta is open.</strong>
-<a href="https://testflight.apple.com/join/4xsdZ8pg">Join it on TestFlight</a>.
-The protocol it depends on is still moving, so expect breaking changes and
+<p><strong>The betas are open.</strong>
+For iPhone, <a href="{{ config.extra.ios_beta_url }}">join on TestFlight</a>.
+For Android, <a href="{{ config.extra.android_beta_url }}">join on Google Play</a>.
+The protocol they depend on is still moving, so expect breaking changes and
 expect to reflash your radio when they land.</p>
 <p>Feedback is most welcome, and the
 <a href="https://github.com/darconeous/umsh">project's GitHub page</a> is the
 place for it.</p>
 </div>
-
-## Android
-
-An Android app is planned. Work has not started on it.
-
-The groundwork is in place: the protocol logic lives in a Rust core that the
-iOS app already talks to through a generated interface, and the same core is
-meant to serve an Android app when someone builds one.

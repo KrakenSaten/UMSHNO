@@ -114,6 +114,7 @@ impl State {
         self.lock.at = None;
         self.lock.reset();
         self.uptime = now;
+        self.settle_read();
     }
 
     /// Backspace on the lock screen: the panel is to go dark.
@@ -126,9 +127,17 @@ impl State {
         if self.lock.locked {
             return;
         }
+        // The limits come back, and what they cover closes first, so that
+        // unlocking returns to what is left.
+        self.relock_limits();
         self.lock = Lock {
             locked: true,
-            held: self.screen().focus().current(),
+            // Where focus was asked to go, as closing what the limits
+            // cover may have just asked.
+            held: {
+                let focus = self.screen().focus();
+                focus.pending().or(focus.current())
+            },
             ..Lock::default()
         };
         self.picker = None;

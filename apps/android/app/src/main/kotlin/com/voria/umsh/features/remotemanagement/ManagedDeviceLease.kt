@@ -8,6 +8,8 @@ import com.voria.umsh.core.MobileApplyResult
 import com.voria.umsh.core.MobileCategoryReadingRecord
 import com.voria.umsh.core.MobileDraftKind
 import com.voria.umsh.core.MobileDraftReviewRecord
+import com.voria.umsh.core.MobileCompanionHostRecord
+import com.voria.umsh.core.MobileKeyEntryRecord
 import com.voria.umsh.core.MobileKeyTable
 import com.voria.umsh.core.MobileManagedDevice
 import com.voria.umsh.core.MobileManagedDeviceRecord
@@ -162,6 +164,9 @@ class ManagedDeviceLease internal constructor(
     fun clearBluetoothPairings(): Deferred<MobileManagementOutcome> =
         forward { ending(AdminSessionEnd.Reason.PairingsCleared) { it.clearBluetoothPairings() } }
 
+    /** Set the PIN that lifts the device's Limits on the device itself; empty removes it. Never kept or logged. */
+    fun setLimitsPin(pin: String): Deferred<MobileManagementOutcome> = forward { it.setLimitsPin(pin) }
+
     /** Ask the device what networks it hears; the view's `heardNetworks` fills as it does. */
     fun scanNetworks(): Deferred<MobileManagementOutcome> = forward { it.scanNetworks() }
 
@@ -299,10 +304,17 @@ class ManagedView private constructor(
     val busy: Boolean get() = record.busy
     val enteredDfu: Boolean get() = record.enteredDfu
     val problem: MobileManagementProblem? get() = record.problem ?: refusedCall
+
+    /** The node this device is the companion radio of. Null once the device is leaving UMSH, when what it last said no longer holds. */
+    val companionHost: MobileCompanionHostRecord? get() = record.companionHost.takeUnless { enteredDfu }
     val locating: Boolean get() = record.alert == UlcpAlertState.LOCATE
 
     /** Whether the device says it restarts on command (`CAP_REBOOT`): DFU and a factory reset end in one too. */
     val supportsRestart: Boolean get() = record.card?.supportsReboot == true
+
+    /** What [table] holds; null until the device has said. */
+    fun keys(table: MobileKeyTable): List<MobileKeyEntryRecord>? =
+        (if (table == MobileKeyTable.PEERS) record.peers else record.administrators)?.entries
 
     /** What one category covers on this device; empty when it has none of it. */
     fun properties(category: UlcpManageCategory): List<UInt> =

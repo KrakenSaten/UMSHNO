@@ -1,0 +1,28 @@
+# Add peer's endings: an ask's endings name its device and keep the color,
+# and a device that was busy is no longer listed; an exchange's ending
+# gives way to a new color. A device is asked again only after 5 s.
+backspace
+turn 1
+press
+press
+press               # asks the device focused
+meet declines
+shot ended-declined
+wait 6
+press               # asks it again
+meet busy           # it goes, and focus moves on
+shot ended-busy
+wait 4
+press
+meet times-out
+shot ended-timed-out
+wait 6
+shot after-ask-endings
+press
+meet accepts
+wait 1
+meet leaves
+shot ended-left
+wait 4
+wait 1
+shot after-endings

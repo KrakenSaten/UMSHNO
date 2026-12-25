@@ -4,9 +4,10 @@
 use heapless::String;
 use umsh_embedded_gui::prelude::Align;
 
+use crate::board::KeyboardKind;
 use crate::model::{
-    Fix, KeyboardFirmware, KeyboardSettings, REPEAT_DELAY_CHOICES, REPEAT_INTERVAL_CHOICES, State,
-    volume_level,
+    Fix, GaugeProfile, GaugeSetup, KeyboardFirmware, KeyboardSettings, LimitsLevel,
+    REPEAT_DELAY_CHOICES, REPEAT_INTERVAL_CHOICES, State, volume_level,
 };
 use crate::nav::keys;
 use crate::settings_text::keyboard::{
@@ -16,10 +17,14 @@ use crate::settings_text::links::{GnssTexts, phone};
 use crate::settings_text::{battery, statistics};
 use crate::theme;
 use crate::view::Ui;
-use crate::view::setting::{End, Level, Row, Value, card, choice, choices, page, readout};
+use crate::view::setting::{
+    End, Level, Row, Value, card, card_title, choice, choices, page, readout,
+};
 
-/// Clear pairings' confirmation.
+/// Clear pairings' and Set up gauge's confirmations.
 const CONFIRM_WIDTH: u32 = 220;
+/// The battery's confirmations, which say what they ask under a title.
+const TITLED_WIDTH: u32 = 270;
 
 /// Bluetooth's switch; while it is on, whether a phone is connected, how
 /// many are paired, and pairing; and, while `confirm`, Clear pairings
@@ -137,19 +142,244 @@ pub(super) fn gnss(state: &State, ui: &mut Ui) {
 }
 
 /// The battery's charge, what external power is doing, the cell's voltage,
-/// and what a fuel gauge adds: each row the board reads a value for.
+/// and what a fuel gauge adds: each row the board reads a value for. Over
+/// them, the rows that open pages: Set up gauge while the board offers it,
+/// Charge limit, and Advanced; and, while `confirm`, Set up gauge's
+/// choices over the page.
 #[inline(never)]
-pub(super) fn battery(state: &State, ui: &mut Ui) {
+pub(super) fn battery(state: &State, ui: &mut Ui, confirm: bool) {
     let m = state.metrics();
     let reading = state.battery;
-    let (places, count) = battery::shown(&reading);
+    let setup = state.gauge_setup;
+    let control = state.battery_control;
+    let locked = state.limited(LimitsLevel::Settings);
+    let phase = state.spinner_phase();
+    let (places, count) = battery::shown(&reading, control.mode);
     page(ui, m, "Battery", State::back, |ui| {
+        if setup != GaugeSetup::None {
+            // Under way, it cannot be pressed.
+            let end = match battery::gauge_setup_text(setup) {
+                Some(text) if setup == GaugeSetup::Working => End::Value(Value::Text(text)),
+                Some(text) => End::ValueChevron(Value::Text(text)),
+                None => End::Chevron,
+            };
+            Row::new("Set up gauge", keys::GAUGE_SETUP)
+                .end(end)
+                .show(ui, m)
+                .on_press(State::ask_gauge_setup);
+        }
+        if let Some(text) = battery::charge_limit_text(&control) {
+            // Being written, it cannot be pressed.
+            let end = if control.mode_busy {
+                End::Working {
+                    value: Some(Value::Text(text)),
+                    phase,
+                }
+            } else {
+                End::ValueChevron(Value::Text(text))
+            };
+            Row::new("Charge limit", keys::CHARGE_LIMIT)
+                .end(end)
+                .limited(locked && !control.mode_busy)
+                .show(ui, m)
+                .on_press(State::open_charge_limit);
+        }
+        if control.profile != GaugeProfile::Absent {
+            Row::new("Advanced", keys::BATTERY_ADVANCED)
+                .end(End::Chevron)
+                .limited(locked)
+                .show(ui, m)
+                .on_press(State::open_battery_advanced);
+        }
         for &place in &places[..count] {
             let place = usize::from(place);
             let text = battery::text(&reading, place);
             readout(ui, m, battery::NAMES[place], Value::of(&text));
         }
     });
+    let GaugeSetup::Offered { keeps_learning, .. } = setup else {
+        return;
+    };
+    if confirm {
+        // Cancel is focused, as nav asks.
+        card(
+            ui,
+            m,
+            CONFIRM_WIDTH,
+            Align::Center,
+            State::cancel_gauge_setup,
+            |ui| {
+                choice(
+                    ui,
+                    m,
+                    "Set up for 1500 mAh",
+                    keys::GAUGE_SETUP_CONFIRM,
+                    theme::TEXT,
+                    None,
+                )
+                .on_press(State::set_up_gauge);
+                if keeps_learning {
+                    choice(
+                        ui,
+                        m,
+                        "Also reset capacity",
+                        keys::GAUGE_SETUP_RESET,
+                        theme::RED,
+                        None,
+                    )
+                    .on_press(State::set_up_gauge_anew);
+                }
+                choice(ui, m, "Cancel", keys::GAUGE_SETUP_CANCEL, theme::TEXT, None)
+                    .on_press(State::cancel_gauge_setup);
+            },
+        );
+    }
+}
+
+/// Charge limit's modes, the one in force checked. Pressing one asks for
+/// it.
+#[inline(never)]
+pub(super) fn charge_limit(state: &State, ui: &mut Ui) {
+    let m = state.metrics();
+    let control = state.battery_control;
+    let current = control.mode.filter(|_| !control.mode_failed);
+    page(ui, m, "Charge limit", State::back, |ui| {
+        choices(
+            ui,
+            battery::CHARGE_MODES.len(),
+            |i| keys::charge_mode(battery::CHARGE_MODES[i]),
+            |ui, i, key| {
+                let mode = battery::CHARGE_MODES[i];
+                Row::new(battery::charge_mode_name(mode), key)
+                    .checked(current == Some(mode))
+                    .show(ui, m)
+                    .on_press(move |s| s.choose_charge_mode(mode));
+            },
+        );
+    });
+}
+
+/// The gauge's battery profile, checked while in use, and then Reset
+/// capacity; while `confirm`, Reset capacity asked again over them.
+#[inline(never)]
+pub(super) fn battery_advanced(state: &State, ui: &mut Ui, confirm: bool) {
+    let m = state.metrics();
+    let control = state.battery_control;
+    let in_use = control.profile == GaugeProfile::InUse;
+    let phase = state.spinner_phase();
+    page(ui, m, "Advanced", State::back, |ui| {
+        Row::new(battery::PROFILE_NAME, keys::GAUGE_PROFILE)
+            .checked(in_use)
+            .end(End::Chevron)
+            .show(ui, m)
+            .on_press(State::open_gauge_profile);
+        if in_use {
+            let end = if control.profile_busy {
+                End::Working { value: None, phase }
+            } else if control.reset_failed {
+                End::Value(Value::Text("Failed"))
+            } else {
+                End::Nothing
+            };
+            Row::new("Reset capacity", keys::RESET_CAPACITY)
+                .danger()
+                .end(end)
+                .show(ui, m)
+                .on_press(State::ask_reset_capacity);
+        }
+    });
+    if confirm {
+        // Cancel is focused, as nav asks.
+        card(
+            ui,
+            m,
+            TITLED_WIDTH,
+            Align::Center,
+            State::cancel_reset_capacity,
+            |ui| {
+                card_title(ui, m, "Cycle count resets too");
+                choice(
+                    ui,
+                    m,
+                    "Reset capacity",
+                    keys::RESET_CAPACITY_CONFIRM,
+                    theme::RED,
+                    None,
+                )
+                .on_press(State::reset_capacity);
+                choice(
+                    ui,
+                    m,
+                    "Cancel",
+                    keys::RESET_CAPACITY_CANCEL,
+                    theme::TEXT,
+                    None,
+                )
+                .on_press(State::cancel_reset_capacity);
+            },
+        );
+    }
+}
+
+/// The battery profile: Apply, where the gauge can be read, then what the
+/// profile sets; while `confirm`, applying it over the gauge's custom
+/// settings asked again over them.
+#[inline(never)]
+pub(super) fn gauge_profile(state: &State, ui: &mut Ui, confirm: bool) {
+    let m = state.metrics();
+    let control = state.battery_control;
+    let phase = state.spinner_phase();
+    page(ui, m, battery::PROFILE_NAME, State::back, |ui| {
+        if control.profile != GaugeProfile::Unreadable {
+            let end = if control.profile == GaugeProfile::InUse {
+                End::Value(Value::Text("In use"))
+            } else if control.profile_busy {
+                End::Working { value: None, phase }
+            } else if control.apply_failed {
+                End::Value(Value::Text("Failed"))
+            } else {
+                End::Nothing
+            };
+            Row::new("Apply", keys::PROFILE_APPLY)
+                .end(end)
+                .show(ui, m)
+                .on_press(State::press_profile_apply);
+        }
+        for (name, value) in battery::PROFILE_READOUTS {
+            readout(ui, m, name, Some(Value::Text(value)));
+        }
+    });
+    if confirm {
+        // Cancel is focused, as nav asks.
+        card(
+            ui,
+            m,
+            TITLED_WIDTH,
+            Align::Center,
+            State::cancel_profile_apply,
+            |ui| {
+                card_title(ui, m, "Gauge has custom settings");
+                choice(
+                    ui,
+                    m,
+                    "Apply",
+                    keys::PROFILE_APPLY_CONFIRM,
+                    theme::TEXT,
+                    None,
+                )
+                .on_press(State::confirm_profile_apply);
+                choice(
+                    ui,
+                    m,
+                    "Cancel",
+                    keys::PROFILE_APPLY_CANCEL,
+                    theme::TEXT,
+                    None,
+                )
+                .on_press(State::cancel_profile_apply);
+            },
+        );
+    }
 }
 
 /// How long the device has run, the airtime it has spent, and the traffic
@@ -212,7 +442,15 @@ pub(super) fn keyboard(state: &State, ui: &mut Ui, settings: &KeyboardSettings) 
             .end(End::Switch(settings.period))
             .show(ui, m)
             .on_press(State::toggle_period);
-        if let Some(repeat) = settings.repeat {
+        // A keyboard with a controller of its own repeats only once that
+        // controller has said its firmware does.
+        let repeats = match state.board.controls.keyboard {
+            KeyboardKind::Legends => true,
+            KeyboardKind::Characters => state
+                .keyboard_firmware
+                .is_some_and(KeyboardFirmware::repeats),
+        };
+        if let Some(repeat) = settings.repeat.filter(|_| repeats) {
             let delay = repeat_delay_name(repeat.delay);
             Row::new("Repeat delay", keys::REPEAT_DELAY)
                 .end(End::ValueChevron(Value::Shown(&delay)))

@@ -782,9 +782,9 @@ property's **item form**. When the device reports items (`CMD_PROP_IS`,
 `CMD_PROP_INSERTED`, `CMD_PROP_REMOVED`), it reports them exactly as
 written—except where the item form contains symmetric key material. Such
 a property documents its **reported form** instead: the entry with its
-key material omitted, or a value derived from it (a channel key is
-reported as its derived [channel
-identifier](packet-types.md#channel-identifier-derivation)), so that
+key material omitted, or a value derived from it (a group key is
+reported as its derived [short group
+ID](packet-types.md#group-id-and-group-hint-derivation)), so that
 secrets can never be read back (see [Provisioning
 Security](ulcp-core.md#provisioning-security)).
 
@@ -819,7 +819,8 @@ closed:
   contents.
 * Operations that include durable writes—`CMD_SAVE`, `CMD_CLEAR`,
   installing or generating the device identity, and setting
-  `PROP_BLE_PAIRING_PIN`—**MUST NOT** report success before the durable
+  `PROP_BLE_PAIRING_PIN` or
+  [`PROP_LIMITS_PIN`](ulcp-device.md#prop-limits-pin)—**MUST NOT** report success before the durable
   write has completed.
 * On any failure, the prior live and durable state remains unchanged, and
   the device **MUST NOT** emit `CMD_PROP_IS`, `CMD_PROP_INSERTED`, or
@@ -845,7 +846,11 @@ Id | Mnemonic                | Commands | Description
 1  | `PROP_PROTOCOL_VERSION` | Get      | Protocol version
 2  | `PROP_DEV_VERSION`      | Get      | Device version string
 3  | `PROP_INTERFACE_TYPE`   | Get      | Interface type
+4  | `PROP_DEV_MODEL`        | Get      | Hardware model
 5  | `PROP_CAPS`             | Get      | Capabilities
+6  | `PROP_UPTIME`           | Get      | Seconds since boot
+7  | `PROP_RESET_REASON`     | Get      | Why the device last started
+8  | `PROP_PANIC_MESSAGE`    | Get      | The previous boot's crash record
 
 ### PROP 0: `PROP_LAST_STATUS` {#prop-last-status}
 
@@ -1017,6 +1022,56 @@ A device with no monotonic clock to answer from **SHOULD** omit the
 property rather than report a fabricated value. A host **MUST** treat a
 refused get as "this device does not report its uptime" and continue.
 
+### PROP 7: `PROP_RESET_REASON` {#prop-reset-reason}
+
+* Type: Single-Value, Read-Only
+* Asynchronous Updates: No
+* Required: **OPTIONAL**
+* Scope: Device
+* Value Type: PUI + STRING(opt.)
+* Units: Enumeration
+* Post-Reset Value: Reset Reason Code
+
+The [reset code](#reset-codes) that [`PROP_LAST_STATUS`](#prop-last-status)
+carried when the device started, kept for as long as the device runs.
+`PROP_LAST_STATUS` gives it up to the first operation after a reset; this
+holds it, and reading it changes nothing, so a host can learn why a device
+last restarted whenever it attaches.
+
+The code **MAY** be followed by a string describing the reset in the
+hardware's own terms, such as the reset-cause register of the device's
+processor. Its content is implementation-specific and meant for a person
+diagnosing the device; a host **MUST NOT** parse it.
+
+Only a genuine restart changes the value. `CMD_RST` and `CMD_RESTORE`
+return protocol state to its post-reset values without restarting the
+device and **MUST NOT** change it; neither does a host attaching,
+detaching, or ending a session.
+
+A host **MUST** treat a refused get as "this device does not report its
+reset reason" and continue.
+
+### PROP 8: `PROP_PANIC_MESSAGE` {#prop-panic-message}
+
+* Type: Single-Value, Read-Only
+* Asynchronous Updates: No
+* Required: **OPTIONAL**
+* Scope: Device
+* Value Type: STRING
+* Post-Reset Value: Implementation-Specific
+
+The message the firmware recorded as the previous boot ended in a crash:
+a panic's text and source location, or where a watchdog found the
+firmware stuck. It is empty when the device last started for any other
+reason. Same lifetime as
+[`PROP_RESET_REASON`](#prop-reset-reason): it changes only on a genuine
+restart.
+
+The device **MAY** truncate the message, and a host **MUST NOT** assume
+it is complete. A device that does not record crash messages **SHOULD**
+omit the property rather than report it empty, so that an empty value
+always means there was nothing to record.
+
 ## State Classes {#state-classes}
 
 Every piece of device state belongs to exactly one of three classes. The
@@ -1044,7 +1099,7 @@ host is attached:
 
 * the device identity keypair (independently persisted; never part of
   the saved snapshot—see [Saved State](ulcp-saved-state.md#saved-state))
-* the device identity's channel keys ([`PROP_DEV_CHANNEL_KEYS`](ulcp-device.md#prop-dev-channel-keys)) and peer
+* the device identity's group keys ([`PROP_DEV_GROUP_KEYS`](ulcp-device.md#prop-dev-group-keys)) and peer
   list ([`PROP_DEV_PEERS`](ulcp-device.md#prop-dev-peers))
 * the RF configuration (`PROP_PHY_*`), including `PROP_PHY_ENABLED`, and
   the duty-cycle limit
@@ -1057,6 +1112,7 @@ host is attached:
 * the administrator list ([`PROP_DEV_ADMINS`](app-node-management.md#prop-dev-admins))
   authorizing [node management](app-node-management.md) over the mesh
 * transport configuration such as `PROP_BLE_PAIRING_PIN`
+* the [limits](ulcp-device.md#limits) on the device's own interface
 
 The RF configuration is deliberately device-domain: a site repeater keeps
 its frequency and regulatory limits no matter which phone pairs with it.
@@ -1067,7 +1123,7 @@ An attached host may still reconfigure it at any time.
 State that belongs to the currently configured tethered host identity:
 
 * `PROP_HOST_KEY` itself
-* the host's channel keys and peer keys
+* the host's group keys and peer keys
 * the receive filter table and acknowledgment-delegation policy
 * the inbound queue: its configuration and its contents
 
@@ -1482,6 +1538,9 @@ XOFF](#uart-flow-control). The interface is a binding of its own:
 * **Not an attach.** Its requests reset nothing of the host's session
   and displace no attached host. It does not affect what the device
   advertises over BLE.
+* **Limits.** A device advertising `CAP_LIMITS` may refuse the
+  interface's writes and commands until its PIN is entered (see
+  [Limits](ulcp-device.md#limits)). Reads are never limited.
 * **Publications.** The interface hears everything the device publishes,
   whether or not a host is attached, including what an attached host or
   an administrator changes. What the interface changes reaches an attached
@@ -1494,7 +1553,7 @@ What the interface changes is saved as anything set at the device is (see
 ## Provisioning Security {#provisioning-security}
 
 Provisioning moves real key material onto the device, within the limits of the
-[security boundary](ulcp.md#security-boundary): channel keys and
+[security boundary](ulcp.md#security-boundary): group keys and
 per-peer symmetric keys—and the device identity's own private key—
 but never the host's private key. The rules:
 
@@ -1502,7 +1561,7 @@ but never the host's private key. The rules:
   write-only.** `CMD_PROP_GET` and all device-emitted notifications report
   key-bearing properties without their secrets
   (see [Multi-Value Properties](ulcp-core.md#multi-value-properties)): peer public keys without `K_ENC`/`K_MIC`,
-  derived channel identifiers instead of channel keys,
+  short group IDs instead of group keys,
   and never the device private key. This holds for **both** identities'
   key tables. These read-backs let the host verify *what* is provisioned
   after a reconnect without any secret ever crossing the link a second
@@ -1518,12 +1577,12 @@ but never the host's private key. The rules:
   access to the socket for a [local socket](#local-sockets),
   or an encrypted bonded LESC link as specified in
   [ULCP over BLE](ulcp-ble.md#ble-security).
-* A compromised or stolen device exposes the provisioned channels, the
+* A compromised or stolen device exposes the provisioned groups, the
   provisioned pairwise conversations, and its own device identity, but
   cannot impersonate the host to any new peer, cannot sign as the host,
-  and cannot decrypt traffic for peers or channels that were never
+  and cannot decrypt traffic for peers or groups that were never
   provisioned.
-* Hosts **SHOULD** provision the minimum useful set of peers and channels,
+* Hosts **SHOULD** provision the minimum useful set of peers and groups,
   **SHOULD** remove entries that are no longer needed, and **SHOULD**
   prefer on-device generation of the device identity over installing one.
 * A device advertising `CAP_SAVE` **MUST** store persisted key material in
@@ -1554,7 +1613,7 @@ Id | Name
 20 | `STATUS_ITEM_NOT_FOUND`
 21 | `STATUS_CURSOR_INVALID`
 22 | `STATUS_NOT_PERMITTED`
-23 | `STATUS_CHANNEL_NOT_FOUND`
+23 | `STATUS_GROUP_NOT_FOUND`
 24 | `STATUS_NO_DEVICE`
 25 | `STATUS_NACK`
 26 | `STATUS_BUS_ERROR`
@@ -1633,14 +1692,14 @@ Id | Name
   and `STATUS_INVALID_COMMAND`: the operation would be accepted from a
   binding with the standing to ask.
 
-`STATUS_CHANNEL_NOT_FOUND`
-: The request names a channel by its [channel
-  identifier](packet-types.md#channel-identifier-derivation) and the
-  device holds no channel key that derives it. Distinct from
+`STATUS_GROUP_NOT_FOUND`
+: The request names a group by its [short group
+  ID](packet-types.md#group-id-and-group-hint-derivation) and the
+  device holds no group key that derives it. Distinct from
   `STATUS_ITEM_NOT_FOUND`, which concerns an item of the property being
   written, and from `STATUS_INVALID_ARGUMENT`: the value is well formed,
-  and the channel has only to be provisioned first
-  (`PROP_DEV_CHANNEL_KEYS`).
+  and the group has only to be provisioned first
+  (`PROP_DEV_GROUP_KEYS`).
 
 `STATUS_NO_DEVICE`
 : An [I2C transfer](ulcp-i2c.md#cmd-i2c-transfer) was addressed to a
@@ -1664,8 +1723,11 @@ Id | Name
   destination.
 
 `STATUS_CCA_FAILURE`
-: The packet was not sent due to a CCA failure. This status code is only
-  emitted when sending data to a packet stream with a TID other than zero.
+: The packet was not sent due to a CCA failure, or because the device is
+  leaving the channel to an acknowledgment during an
+  [ACK quiet period](channel-access.md#ack-quiet-period). The host may send
+  it again. This status code is only emitted when sending data to a packet
+  stream with a TID other than zero.
 
 `STATUS_DUTY_LIMIT`
 : The packet cannot be sent because it would exceed the currently set
@@ -1678,6 +1740,8 @@ All status codes which fall into the inclusive range of 112-127 are considered
 provide a way to differentiate different causes of resets. If the first command
 the host sends to the device after a reset is to fetch `PROP_LAST_STATUS`, then
 the reset code **MUST** be returned.
+[`PROP_RESET_REASON`](#prop-reset-reason), where implemented, keeps the code
+after that.
 
 > [!NOTE]
 > On a device holding a [saved snapshot](ulcp-saved-state.md#saved-state),
@@ -1698,6 +1762,7 @@ Id  | Name
 118 | `STATUS_RESET_OTHER`
 119 | `STATUS_RESET_UNKNOWN`
 120 | `STATUS_RESET_WATCHDOG`
+121 | `STATUS_RESET_BROWNOUT`
 
 Of these defined reset codes, only `STATUS_RESET_POWER_ON`,
 `STATUS_RESET_EXTERNAL`, `STATUS_RESET_SOFTWARE`, and
@@ -1747,6 +1812,12 @@ above ends every session; the end of a session implies none of them.
 `STATUS_RESET_WATCHDOG`
 : Watchdog timer expired, forcing a reset.
 
+`STATUS_RESET_BROWNOUT`
+: The supply voltage fell below what the device can run at, and the
+  hardware held it in reset until the supply recovered. A device whose
+  hardware cannot tell a brownout from a power-on reset reports
+  `STATUS_RESET_POWER_ON`.
+
 ## Capabilities {#capabilities}
 
 Capabilities are how a device can advertise support for specific behaviors and
@@ -1791,6 +1862,7 @@ Code | Name                      | Requires                             | Define
 61   | `CAP_TEMPERATURE` | — | [Device Domain](ulcp-device.md#capabilities)
 62   | `CAP_MESHCORE_FORWARDER`  | `CAP_REPEATER`                       | [Device Domain](ulcp-device.md#capabilities)
 63   | `CAP_LAN_BEARER`          | —                                    | [IP Multicast](ulcp-ip-multicast.md#capabilities)
+64   | `CAP_LIMITS`              | —                                    | [Device Domain](ulcp-device.md#capabilities)
 67   | `CAP_NODE_MSG`            | `CAP_DEV_IDENTITY`                   | [Node Messaging](ulcp-node-messaging.md#capabilities)
 515  | `CAP_PHY_LORA`            | —                                    | [Radio Control](ulcp-radio.md#capabilities)
 

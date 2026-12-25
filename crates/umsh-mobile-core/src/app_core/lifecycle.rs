@@ -74,7 +74,7 @@ impl Worker {
         self.bootstrap(&address).await;
 
         // 8. Only now does the radio's traffic reach the session: frames it
-        // held for one are understood, and channels are registered.
+        // held for one are understood, and groups are registered.
         if let Some(driver) = self.driver()
             && driver.core_use_mesh_session(Some(session)).await.is_err()
         {
@@ -87,7 +87,7 @@ impl Worker {
             snapshot.lifecycle = MobileAppLifecycle::Running;
             MobileAppChangesRecord {
                 lifecycle: Some(MobileAppLifecycle::Running),
-                channels_changed: true,
+                groups_changed: true,
                 conversations_changed: true,
                 all_transcripts: true,
                 ..MobileAppChangesRecord::default()
@@ -316,7 +316,7 @@ impl Worker {
     /// the first failure is reported.
     fn remove_identity_data(&self, also_content: bool) -> Result<(), MobileAppError> {
         let vault = self.vault.delete_all().map_err(|error| {
-            log::error!(error:? = error; "the vault would not forget the channel keys");
+            log::error!(error:? = error; "the vault would not forget the group keys");
             MobileAppError::Vault { error }
         });
         let counters = match std::fs::remove_dir_all(&self.config.counter_directory) {
@@ -358,17 +358,19 @@ impl Worker {
         self.radio_policy_changed();
     }
 
-    /// Forget what the old session left: its forward-secret conversations,
-    /// its meet, its policy gates and per-attach flags.
+    /// Forget what the old session left: its forward-secret conversations
+    /// and sessions, its meet, its policy gates and per-attach flags.
     fn reset_session_state(&self) {
         self.shared.publish(|snapshot| {
             snapshot.forward_secret_conversations.clear();
+            snapshot.pfs_sessions.clear();
             MobileAppChangesRecord {
                 forward_secret_conversations: Some(Vec::new()),
+                pfs_sessions: Some(Vec::new()),
                 ..MobileAppChangesRecord::default()
             }
         });
-        self.channels.borrow_mut().clear();
+        self.groups.borrow_mut().clear();
         self.reset_policy();
     }
 }

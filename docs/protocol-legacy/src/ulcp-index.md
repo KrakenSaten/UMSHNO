@@ -51,6 +51,8 @@ Id   | Mnemonic                                                                 
 4    | [`PROP_DEV_MODEL`](ulcp-core.md#prop-dev-model)                                       | Get                        | —
 5    | [`PROP_CAPS`](ulcp-core.md#prop-caps)                                                 | Get                        | —
 6    | [`PROP_UPTIME`](ulcp-core.md#prop-uptime)                                             | Get                        | —
+7    | [`PROP_RESET_REASON`](ulcp-core.md#prop-reset-reason)                                 | Get                        | —
+8    | [`PROP_PANIC_MESSAGE`](ulcp-core.md#prop-panic-message)                               | Get                        | —
 32   | [`PROP_PHY_ENABLED`](ulcp-radio.md#prop-phy-enabled)                                  | Get, Set                   | —
 35   | [`PROP_PHY_FREQ`](ulcp-radio.md#prop-phy-freq)                                        | Get, Set                   | —
 37   | [`PROP_PHY_TX_POWER`](ulcp-radio.md#prop-phy-tx-power)                                | Get, Set                   | —
@@ -67,7 +69,7 @@ Id   | Mnemonic                                                                 
 51   | [`PROP_NODE_MSG_LISTEN`](ulcp-node-messaging.md#prop-node-msg-listen)                 | Get, Set                   | `CAP_NODE_MSG`
 64   | [`PROP_DEV_KEY`](ulcp-device.md#prop-dev-key)                                         | Get                        | `CAP_DEV_IDENTITY`
 65   | [`PROP_DEV_PRIVATE_KEY`](ulcp-device.md#prop-dev-private-key)                         | Set                        | `CAP_DEV_IDENTITY`
-66   | [`PROP_DEV_CHANNEL_KEYS`](ulcp-device.md#prop-dev-channel-keys)                       | Get, Set, Insert, Remove   | `CAP_DEV_IDENTITY`
+66   | [`PROP_DEV_GROUP_KEYS`](ulcp-device.md#prop-dev-group-keys)                           | Get, Set, Insert, Remove   | `CAP_DEV_IDENTITY`
 67   | [`PROP_DEV_PEERS`](ulcp-device.md#prop-dev-peers)                                     | Get, Set, Insert, Remove   | `CAP_DEV_IDENTITY`
 68   | [`PROP_DEV_NAME`](ulcp-device.md#prop-dev-name)                                       | Get, Set                   | `CAP_DEV_NAME`
 69   | [`PROP_BATTERY`](ulcp-device.md#prop-battery)                                         | Get, Is                    | `CAP_BATTERY`
@@ -97,14 +99,14 @@ Id   | Mnemonic                                                                 
 94   | [`PROP_ILLUMINANCE`](ulcp-device.md#prop-illuminance)                                 | Get                        | `CAP_ILLUMINANCE`
 95   | [`PROP_TEMPERATURES`](ulcp-device.md#prop-temperatures) | Get | `CAP_TEMPERATURE`
 96   | [`PROP_HOST_KEY`](ulcp-host.md#prop-host-key)                                         | Get, Set                   | `CAP_HOST_FILTER`
-97   | [`PROP_HOST_CHANNEL_KEYS`](ulcp-host.md#prop-host-channel-keys)                       | Get, Set, Insert, Remove   | `CAP_HOST_KEYS`
+97   | [`PROP_HOST_GROUP_KEYS`](ulcp-host.md#prop-host-group-keys)                           | Get, Set, Insert, Remove   | `CAP_HOST_KEYS`
 98   | [`PROP_HOST_PEER_KEYS`](ulcp-host.md#prop-host-peer-keys)                             | Get, Set, Insert, Remove   | `CAP_HOST_KEYS`
 99   | [`PROP_HOST_RX_FILTERS`](ulcp-host.md#prop-host-rx-filters)                           | Get, Set, Insert, Remove   | `CAP_HOST_FILTER`
 100  | [`PROP_HOST_AUTO_ACK`](ulcp-host.md#prop-host-auto-ack)                               | Get, Set                   | `CAP_HOST_AUTO_ACK`
 101  | [`PROP_HOST_RX_QUEUE_COUNT`](ulcp-host.md#prop-host-rx-queue-count)                   | Get                        | `CAP_HOST_RX_QUEUE`
 102  | [`PROP_HOST_RX_QUEUE_CAPACITY`](ulcp-host.md#prop-host-rx-queue-capacity)             | Get, Set                   | `CAP_HOST_RX_QUEUE`
 103  | [`PROP_HOST_RX_QUEUE_DROPPED`](ulcp-host.md#prop-host-rx-queue-dropped)               | Get                        | `CAP_HOST_RX_QUEUE`
-104  | [`PROP_HOST_MUTED_CHANNELS`](ulcp-host.md#prop-host-muted-channels)                   | Get, Set, Insert, Remove   | `CAP_HOST_RX_QUEUE`
+104  | [`PROP_HOST_MUTED_GROUPS`](ulcp-host.md#prop-host-muted-groups)                       | Get, Set, Insert, Remove   | `CAP_HOST_RX_QUEUE`
 105  | [`PROP_HOST_MUTED_PEERS`](ulcp-host.md#prop-host-muted-peers)                         | Get, Set, Insert, Remove   | `CAP_HOST_RX_QUEUE`
 113  | [`STR_PHY_RAW`](ulcp-transport.md#str-radio-raw)                                      | Send, Recv                 | —
 114  | [`STR_NODE_MSG`](ulcp-node-messaging.md#str-node-msg)                                 | Send, Recv                 | `CAP_NODE_MSG`
@@ -175,6 +177,9 @@ Id   | Mnemonic                                                                 
 4903 | [`PROP_IP_RESOLVERS`](ulcp-ip.md#prop-ip-resolvers)                                   | Get, Is                    | `CAP_IPV4` or `CAP_IPV6`
 4904 | [`PROP_KEYBOARD_REPEAT_DELAY`](ulcp-device.md#prop-keyboard-repeat-delay)             | Get, Set, Is               | —
 4905 | [`PROP_KEYBOARD_REPEAT_INTERVAL`](ulcp-device.md#prop-keyboard-repeat-interval)       | Get, Set, Is               | —
+4906 | [`PROP_REFUSE_STRANGERS`](ulcp-device.md#prop-refuse-strangers)                       | Get, Set, Is               | —
+4907 | [`PROP_LIMITS`](ulcp-device.md#prop-limits)                                           | Get, Set, Is               | `CAP_LIMITS`
+4908 | [`PROP_LIMITS_PIN`](ulcp-device.md#prop-limits-pin)                                   | Set                        | `CAP_LIMITS`
 4912 | [`PROP_WIFI_AP_ENABLED`](ulcp-wifi.md#prop-wifi-ap-enabled)                           | Get, Set, Is               | `CAP_WIFI_AP`
 4913 | [`PROP_WIFI_AP_CONFIG`](ulcp-wifi.md#prop-wifi-ap-config)                             | Get, Set                   | `CAP_WIFI_AP`
 4914 | [`PROP_WIFI_AP_STATE`](ulcp-wifi.md#prop-wifi-ap-state)                               | Get, Is                    | `CAP_WIFI_AP`
@@ -253,6 +258,7 @@ Code | Name                      | Defined in
 61   | `CAP_TEMPERATURE` | [Device Domain](ulcp-device.md#capabilities)
 62   | `CAP_MESHCORE_FORWARDER`  | [Device Domain](ulcp-device.md#capabilities)
 63   | `CAP_LAN_BEARER`          | [IP Multicast](ulcp-ip-multicast.md#capabilities)
+64   | `CAP_LIMITS`              | [Device Domain](ulcp-device.md#capabilities)
 67   | `CAP_NODE_MSG`            | [Node Messaging](ulcp-node-messaging.md#capabilities)
 515  | `CAP_PHY_LORA`            | [Radio Control](ulcp-radio.md#capabilities)
 
@@ -268,7 +274,7 @@ Id | Name                      | Id | Name
 3  | `STATUS_INVALID_ARGUMENT` | 20 | `STATUS_ITEM_NOT_FOUND`
 4  | `STATUS_INVALID_STATE`    | 21 | `STATUS_CURSOR_INVALID`
 5  | `STATUS_INVALID_COMMAND`  | 22 | `STATUS_NOT_PERMITTED`
-7  | `STATUS_INTERNAL_ERROR`   | 23 | `STATUS_CHANNEL_NOT_FOUND`
+7  | `STATUS_INTERNAL_ERROR`   | 23 | `STATUS_GROUP_NOT_FOUND`
 9  | `STATUS_PARSE_ERROR`      | 24 | `STATUS_NO_DEVICE`
 10 | `STATUS_IN_PROGRESS`      | 25 | `STATUS_NACK`
 11 | `STATUS_NOMEM`            | 26 | `STATUS_BUS_ERROR`
@@ -286,7 +292,7 @@ Id  | Name                    | Id  | Name
 113 | `STATUS_RESET_EXTERNAL` | 118 | `STATUS_RESET_OTHER`
 114 | `STATUS_RESET_SOFTWARE` | 119 | `STATUS_RESET_UNKNOWN`
 115 | `STATUS_RESET_RESTORED` | 120 | `STATUS_RESET_WATCHDOG`
-116 | `STATUS_RESET_CRASH`    |     |
+116 | `STATUS_RESET_CRASH`    | 121 | `STATUS_RESET_BROWNOUT`
 
 ## Enumerated Values
 
@@ -295,7 +301,7 @@ The value enumerations carried inside properties and stream metadata.
 Enumeration | Values | Defined in
 ---|---|---
 `PROP_SAVED` | 0 none, 1 current, 2 fallback, 3 unreadable, 4 partial | [`PROP_SAVED`](ulcp-saved-state.md#prop-saved)
-Filter types | 0 `FILTER_DEST_HINT`, 1 `FILTER_CHANNEL_ID`, 2 `FILTER_PKT_TYPE` | [`PROP_HOST_RX_FILTERS`](ulcp-host.md#prop-host-rx-filters)
+Filter types | 0 `FILTER_DEST_HINT`, 1 `FILTER_GROUP_HINT`, 2 `FILTER_PKT_TYPE` | [`PROP_HOST_RX_FILTERS`](ulcp-host.md#prop-host-rx-filters)
 Charge states | 0 discharging, 1 charging, 2 charged, 3 not charging | [`PROP_BATTERY`](ulcp-device.md#prop-battery)
 Alert states | 0 `ALERT_NONE`, 1 `ALERT_LOCATE` | [`PROP_ALERT`](ulcp-device.md#prop-alert)
 Keyboard aids | bit 0 `KEYBOARD_AID_CAPITALIZE`, bit 1 `KEYBOARD_AID_PERIOD` | [`PROP_KEYBOARD_AIDS`](ulcp-device.md#prop-keyboard-aids)
@@ -304,10 +310,10 @@ Fix quality | 0 none, 1 two-dimensional, 2 three-dimensional | [`PROP_GNSS_FIX`]
 Repeater modes | 0 off, 1 on, 2 adaptive | [`PROP_MAC_REPEATER_MODE`](ulcp-device.md#prop-mac-repeater-mode)
 Repeater states | 0 off, 1 forwarding, 2 standby, 3 engaged, 4 withheld | [`PROP_MAC_REPEATER_STATE`](ulcp-device.md#prop-mac-repeater-state)
 MeshCore region policies | 0 open, 1 scoped only, 2 ignore | [`PROP_MESHCORE_REGION_POLICY`](ulcp-device.md#prop-meshcore-region-policy)
-Transmit flags | bit 0 `TX_FLAG_NOCCA`, bit 1 `TX_FLAG_NODUTY` | [`STR_PHY_RAW`](ulcp-transport.md#str-radio-raw)
+Transmit flags | bit 0 `TX_FLAG_NOCCA`, bit 1 `TX_FLAG_NODUTY`, bit 2 `TX_FLAG_NOCCA_UNTIL` | [`STR_PHY_RAW`](ulcp-transport.md#str-radio-raw)
 Receive flags | bit 0 `RX_FLAG_BUFFERED`, bit 1 `RX_FLAG_ACKED`, bit 2 `RX_FLAG_SELF_TX` | [Extended Recv Metadata](ulcp-transport.md#buffered-metadata)
 Session end reasons | 0 frame lost, 1 owed frame discarded | [`CMD_SESSION_DID_END`](ulcp-core.md#cmd-session-did-end)
-Node message kinds | 0 unicast, 1 broadcast, 2 blind unicast, 3 multicast | [`STR_NODE_MSG`](ulcp-node-messaging.md#send-metadata)
+Node message kinds | 0 unicast, 1 broadcast, 2 group unicast, 3 multicast | [`STR_NODE_MSG`](ulcp-node-messaging.md#send-metadata)
 Node message send flags | bit 0 `TX_FLAG_ACK`, bit 1 `TX_FLAG_FULL_SOURCE`, bit 2 `TX_FLAG_SIGNED` | [`STR_NODE_MSG`](ulcp-node-messaging.md#send-metadata)
 Node message send options | 1 `TX_OPT_FLOOD_HOPS`, 2 `TX_OPT_SOURCE_ROUTE`, 3 `TX_OPT_TX_POWER` | [`STR_NODE_MSG`](ulcp-node-messaging.md#send-metadata)
 Node message receive flags | bit 0 `RX_FLAG_SRC_KEY`, bit 1 `RX_FLAG_SENDER_AUTH`, bit 2 `RX_FLAG_ACKED`, bit 3 `RX_FLAG_GAP`, bit 4 `RX_FLAG_REDELIVERED` | [`STR_NODE_MSG`](ulcp-node-messaging.md#recv-metadata)

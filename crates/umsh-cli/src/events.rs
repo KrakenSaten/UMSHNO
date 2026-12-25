@@ -38,6 +38,7 @@ pub enum CliEvent {
     },
     PfsEnded {
         peer: PublicKey,
+        reason: umsh_node::PfsEndReason,
     },
     PfsFailed {
         peer: PublicKey,
@@ -82,8 +83,8 @@ pub enum CliEvent {
     EndPfs {
         peer: PublicKey,
     },
-    ChannelSend {
-        channel_slot: u8,
+    GroupSend {
+        group_slot: u8,
         body: String,
     },
     SendBeacon,

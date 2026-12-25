@@ -18,7 +18,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -48,9 +47,11 @@ import com.voria.umsh.app.runtimeViewModel
 import com.voria.umsh.core.UlcpDfuMode
 import com.voria.umsh.designsystem.AvatarSize
 import com.voria.umsh.designsystem.FullScreenDialogScaffold
+import com.voria.umsh.designsystem.LeaveGuard
 import com.voria.umsh.designsystem.PeerAvatar
 import com.voria.umsh.designsystem.labelRes
 import com.voria.umsh.designsystem.reasonText
+import com.voria.umsh.designsystem.ReflowingRow
 
 /**
  * Enter DFU mode (`manage-device.svg` 9): a full-screen dialog over the
@@ -74,6 +75,8 @@ fun DfuDialog(target: ManageTarget, onClose: () -> Unit) {
     LaunchedEffect(view?.enteredDfu) { if (view?.enteredDfu == true) onClose() }
     // While the device is asked, Back is held, as Close is.
     BackHandler(enabled = waiting) {}
+    // And so is a rail selection beside the dialog (`large-screen-pages.svg` 5).
+    LeaveGuard(waiting) { answer -> answer(false) }
 
     FullScreenDialogScaffold(
         title = stringResource(R.string.manage_dfu_title),
@@ -105,7 +108,7 @@ fun DfuDialog(target: ManageTarget, onClose: () -> Unit) {
                         }
                     }
                 }
-                ListItem(
+                ReflowingRow(
                     headlineContent = { Text(stringResource(R.string.manage_dfu_method)) },
                     trailingContent = {
                         Box {
@@ -114,7 +117,7 @@ fun DfuDialog(target: ManageTarget, onClose: () -> Unit) {
                                 enabled = !waiting,
                                 modifier = Modifier.testTag(Tags.MANAGE_DFU_METHOD),
                             ) {
-                                Text(stringResource(mode.label))
+                                Text(stringResource(mode.label), Modifier.weight(1f, fill = false))
                                 Icon(painterResource(R.drawable.ic_arrow_drop_down), contentDescription = null)
                             }
                             DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {

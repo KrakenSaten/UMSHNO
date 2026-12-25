@@ -15,10 +15,14 @@
 //!   allocation, deduplication, fragmentation, reassembly, and bounded
 //!   repair. It receives commands and emits effects and events; platform
 //!   code owns presentation, storage, and transports.
+//! - [`gaps`]: where a message that came in part is missing some of
+//!   itself.
 //! - [`reaction`]: the emote vocabulary reactions carry, and how a body
 //!   reads as one.
+//! - [`requests`]: sender standing—the engine's share for senders the
+//!   user has not accepted.
 //! - [`chat`] (feature `alloc`): the allocated chat facade around the
-//!   engine—typed conversations, the channel registry, sender resolution,
+//!   engine—typed conversations, the group registry, sender resolution,
 //!   and compose batches whose frames wait on storage.
 //! - [`node_adapter`] (feature `node`): received frames to facade sources,
 //!   the facade's transmissions to `umsh-node` sends, and convenience
@@ -33,8 +37,10 @@ compile_error!("feature `std` requires feature `alloc`");
 pub mod codec;
 pub mod emergency;
 mod error;
+pub mod gaps;
 pub mod model;
 pub mod reaction;
+pub mod requests;
 pub mod validate;
 mod well_known;
 
@@ -55,7 +61,7 @@ pub use model::{
     WireRef,
 };
 
-pub use well_known::{ChannelFrame, Refusal, WellKnownChannels};
+pub use well_known::{GroupFrame, Refusal, WellKnownGroups};
 
 pub use codec::{ParseInfo, encode as encode_text_message, parse as parse_text_message};
 

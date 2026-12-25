@@ -7,10 +7,11 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,7 @@ import com.voria.umsh.app.debug.DeveloperSection
 import com.voria.umsh.designsystem.AvatarSize
 import com.voria.umsh.designsystem.PeerAvatar
 import com.voria.umsh.designsystem.PeerAvatarShape
+import com.voria.umsh.designsystem.RowTrailing
 import com.voria.umsh.designsystem.SectionHeader
 import com.voria.umsh.designsystem.UmshScaffold
 import com.voria.umsh.designsystem.UmshTopAppBar
@@ -52,13 +54,15 @@ import com.voria.umsh.features.radio.RadioDetailModel
 import com.voria.umsh.services.radio.RadioSnapshot
 import com.voria.umsh.services.regions.RegionState
 import com.voria.umsh.services.regions.RegionUnavailable
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.reflowLines
 
 /** The Settings rows that open a page beside the list. */
-enum class SettingsRow { YourIdentity, Channels, CompanionRadio, Routing, Notifications, Storage, Diagnostics, About }
+enum class SettingsRow { YourIdentity, Groups, CompanionRadio, Routing, Notifications, Storage, Diagnostics, About }
 
 /**
  * The Settings root (`settings.svg` 1–2, D4, D13): Identity › Your identity
- * and Channels, Radios › Companion radio and Set up a device, Mesh ›
+ * and Groups, Radios › Companion radio and Set up a device, Mesh ›
  * Routing and the Region database (information only), This app ›
  * Notifications, Storage, Diagnostics and About UMSH, and in debug builds
  * the Developer section. [selected] is the row whose page is beside the
@@ -73,7 +77,7 @@ fun SettingsScreen(
     onChooseRadio: () -> Unit,
     onOpenNotifications: () -> Unit,
     reselects: Int,
-    onOpenChannels: () -> Unit = {},
+    onOpenGroups: () -> Unit = {},
     onOpenRouting: () -> Unit = {},
     onOpenStorage: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
@@ -87,6 +91,7 @@ fun SettingsScreen(
     val radio by runtime.radio.collectAsStateWithLifecycle()
     val radioKnown by runtime.radioKnown.collectAsStateWithLifecycle()
     val appState by runtime.appState.collectAsStateWithLifecycle()
+    val policy by runtime.policy.collectAsStateWithLifecycle(initialValue = null)
     // Read again each time the overview is shown: what is stored changes elsewhere.
     var resumes by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumes++ }
@@ -101,7 +106,7 @@ fun SettingsScreen(
             item { SectionHeader(stringResource(R.string.settings_section_identity)) }
             item {
                 val name = identity.advertisedName
-                ListItem(
+                ReflowingRow(
                     headlineContent = { Text(name.ifEmpty { stringResource(R.string.your_identity) }) },
                     supportingContent = if (name.isNotEmpty()) {
                         { Text(stringResource(R.string.your_identity)) }
@@ -126,25 +131,25 @@ fun SettingsScreen(
                 )
             }
             item {
-                // Joined on this phone; the radio's own channels are managed apart.
-                val joined = appState?.channels?.count { it.joinedPhone }
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.channels_title)) },
+                // Joined on this phone; the radio's own groups are managed apart.
+                val joined = appState?.groups?.count { it.joinedPhone }
+                ReflowingRow(
+                    headlineContent = { Text(stringResource(R.string.groups_title)) },
                     leadingContent = { Icon(painterResource(R.drawable.ic_tag), contentDescription = null) },
                     trailingContent = joined?.let { count ->
-                        { Text(pluralStringResource(R.plurals.settings_channels_joined, count, NumberFormat.getIntegerInstance(LocalConfiguration.current.locales[0]).format(count.toLong()))) }
+                        { Text(pluralStringResource(R.plurals.settings_groups_joined, count, NumberFormat.getIntegerInstance(LocalConfiguration.current.locales[0]).format(count.toLong()))) }
                     },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     modifier = Modifier
                         .selectionBackground(
-                            selected == SettingsRow.Channels,
+                            selected == SettingsRow.Groups,
                             Color.Transparent,
                             MaterialTheme.colorScheme.secondaryContainer,
                             MaterialTheme.shapes.large,
                         )
-                        .clickable(role = Role.Button, onClick = onOpenChannels)
+                        .clickable(role = Role.Button, onClick = onOpenGroups)
                         .semantics(mergeDescendants = true) {}
-                        .testTag(Tags.SETTINGS_CHANNELS),
+                        .testTag(Tags.SETTINGS_GROUPS),
                 )
             }
             item { SectionHeader(stringResource(R.string.settings_section_radios)) }
@@ -164,6 +169,21 @@ fun SettingsScreen(
                 PageRow(R.string.routing_title, R.drawable.ic_route, selected == SettingsRow.Routing, Tags.SETTINGS_ROUTING, onOpenRouting)
             }
             item { RegionDatabaseRow() }
+            item { SectionHeader(stringResource(R.string.settings_section_privacy)) }
+            item {
+                val allows = policy?.refuseStrangers?.not() ?: true
+                ReflowingRow(
+                    headlineContent = { Text(stringResource(R.string.allow_message_requests)) },
+                    trailing = RowTrailing.Control,
+                    trailingContent = { Switch(checked = allows, onCheckedChange = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier
+                        .toggleable(value = allows, role = Role.Switch) { allow ->
+                            runtime.setPolicy { allowMessageRequests = allow }
+                        }
+                        .testTag(Tags.SETTINGS_MESSAGE_REQUESTS),
+                )
+            }
             item { SectionHeader(stringResource(R.string.settings_section_this_app)) }
             item {
                 PageRow(
@@ -211,7 +231,7 @@ private fun PageRow(
     onClick: () -> Unit,
     value: String? = null,
 ) {
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(stringResource(title)) },
         leadingContent = { Icon(painterResource(icon), contentDescription = null) },
         trailingContent = value?.let { { Text(it) } },
@@ -255,7 +275,7 @@ private fun RegionDatabaseRow() {
             },
         )
     }
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(stringResource(R.string.region_database_title)) },
         supportingContent = detail?.let { { Text(it) } },
         leadingContent = { Icon(painterResource(R.drawable.ic_globe), contentDescription = null) },
@@ -277,9 +297,9 @@ private fun CompanionRadioRow(radio: RadioSnapshot?, known: Boolean, selected: B
         known -> stringResource(R.string.banner_no_radio_title)
         else -> null
     }
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(stringResource(R.string.radio_detail_title)) },
-        supportingContent = detail?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+        supportingContent = detail?.let { { Text(it, maxLines = reflowLines(1), overflow = TextOverflow.Ellipsis) } },
         leadingContent = {
             Icon(
                 painterResource(if (radio == null && known) R.drawable.ic_sensors_off else R.drawable.ic_sensors),

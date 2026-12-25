@@ -21,10 +21,10 @@ pub enum Field {
     FloodHops,
     Dst,
     Src,
-    Channel,
+    Group,
     SecInfo,
     Options,
-    /// Ciphertext covering the addresses of a blind unicast or an encrypted
+    /// Ciphertext covering the addresses of a group unicast or an encrypted
     /// multicast, which cannot be attributed to `Dst`/`Src` without the key.
     EncAddr,
     Body,
@@ -50,7 +50,7 @@ impl Field {
             Self::FloodHops => "93",
             Self::Dst => "91",
             Self::Src => "92",
-            Self::Channel => "95",
+            Self::Group => "95",
             Self::SecInfo => "33",
             Self::Options => "96",
             Self::EncAddr => "94",
@@ -68,7 +68,7 @@ impl Field {
             Self::FloodHops => "hops",
             Self::Dst => "dst",
             Self::Src => "src",
-            Self::Channel => "channel",
+            Self::Group => "group",
             Self::SecInfo => "secinfo",
             Self::Options => "options",
             Self::EncAddr => "enc-addr",
@@ -86,7 +86,7 @@ const LEGEND: [Field; 13] = [
     Field::FloodHops,
     Field::Dst,
     Field::Src,
-    Field::Channel,
+    Field::Group,
     Field::SecInfo,
     Field::Options,
     Field::EncAddr,
@@ -171,7 +171,7 @@ fn field_map(header: &PacketHeader, len: usize) -> Vec<Option<Field>> {
             paint(&mut map, sec_start..options.start, Field::SecInfo);
         }
         PacketType::Multicast => {
-            paint(&mut map, cursor..cursor + 2, Field::Channel);
+            paint(&mut map, cursor..cursor + 2, Field::Group);
             paint(&mut map, cursor + 2..options.start, Field::SecInfo);
             match header.source {
                 SourceAddrRef::Encrypted { offset, len } => {
@@ -180,8 +180,8 @@ fn field_map(header: &PacketHeader, len: usize) -> Vec<Option<Field>> {
                 _ => paint(&mut map, options.end..header.body_range.start, Field::Src),
             }
         }
-        PacketType::BlindUnicast | PacketType::BlindUnicastAckReq => {
-            paint(&mut map, cursor..cursor + 2, Field::Channel);
+        PacketType::GroupUnicast | PacketType::GroupUnicastAckReq => {
+            paint(&mut map, cursor..cursor + 2, Field::Group);
             paint(&mut map, cursor + 2..options.start, Field::SecInfo);
             if matches!(header.source, SourceAddrRef::Encrypted { .. }) {
                 paint(
@@ -300,14 +300,14 @@ fn summary_line(packet: &[u8], header: &PacketHeader, color: bool) -> String {
         type_text
     });
 
-    // A destination hint names a node; a multicast or an encrypted blind
-    // unicast is addressed by channel instead, so the channel stands in as
+    // A destination hint names a node; a multicast or an encrypted group
+    // unicast is addressed by group hint instead, so that stands in as
     // the destination and only appears separately when both are present.
-    let dst = match (header.dst, header.channel) {
+    let dst = match (header.dst, header.group) {
         (Some(hint), _) => Some(tint(&hint.to_string(), Field::Dst, color)),
-        (None, Some(channel)) => Some(tint(
-            &format!("ch:{:02x}{:02x}", channel.0[0], channel.0[1]),
-            Field::Channel,
+        (None, Some(group)) => Some(tint(
+            &format!("grp:{:02x}{:02x}", group.0[0], group.0[1]),
+            Field::Group,
             color,
         )),
         (None, None) if packet_type == PacketType::Broadcast => Some("*".to_owned()),
@@ -321,11 +321,11 @@ fn summary_line(packet: &[u8], header: &PacketHeader, color: bool) -> String {
         (None, None) => {}
     }
     if header.dst.is_some()
-        && let Some(channel) = header.channel
+        && let Some(group) = header.group
     {
         chips.push(tint(
-            &format!("ch:{:02x}{:02x}", channel.0[0], channel.0[1]),
-            Field::Channel,
+            &format!("grp:{:02x}{:02x}", group.0[0], group.0[1]),
+            Field::Group,
             color,
         ));
     }
@@ -484,17 +484,33 @@ fn option_chip(number: u16, value: &[u8]) -> String {
         ),
         OptionNumber::Trace => format!("trace=[{}]", trace_text(value)),
         OptionNumber::SourceRoute => format!("route=[{}]", route_text(value)),
-        OptionNumber::RegionCode if value.len() == 2 => {
-            format!("region={}", RegionCode::from_bytes([value[0], value[1]]))
-        }
+        OptionNumber::Region if value.len() == 1 => format!("region=intent:0x{:02X}", value[0]),
+        OptionNumber::Region if !value.is_empty() && value.len().is_multiple_of(2) => format!(
+            "region={}",
+            value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|code| RegionCode::from_bytes(*code).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         // A zero-length threshold selects the receiver's default, which the
         // frame itself does not name.
         OptionNumber::MinRssi if value.is_empty() => "min-rssi=default".to_owned(),
         OptionNumber::MinRssi if value.len() == 1 => format!("min-rssi={}", -i16::from(value[0])),
         OptionNumber::MinSnr if value.is_empty() => "min-snr=default".to_owned(),
         OptionNumber::MinSnr if value.len() == 1 => format!("min-snr={}", value[0] as i8),
-        OptionNumber::RouteRetry if value.is_empty() => "retry".to_owned(),
-        OptionNumber::RouteRetry => format!("retry={}", hex_text(value)),
+        // The count as a receiver reads it, with the raw value beside it when
+        // a sender would not have written it that way.
+        OptionNumber::RouteRetry => {
+            let count = umsh::core::route_retry_count(value);
+            if value == umsh::core::route_retry_value(count) {
+                format!("retry={count}")
+            } else {
+                format!("retry={count}({})", hex_text(value))
+            }
+        }
         OptionNumber::OperatorCallsign => format!("op={}", callsign_text(value)),
         OptionNumber::StationCallsign => format!("via={}", callsign_text(value)),
         OptionNumber::Fence => "fence".to_owned(),
@@ -763,10 +779,18 @@ mod tests {
     #[test]
     fn option_chips_decode_each_known_option() {
         assert_eq!(option_chip(11, &[0x78, 0x53]), "region=SJC");
+        assert_eq!(option_chip(11, &[0x78, 0x53, 0x52, 0x42]), "region=SJC,MFR");
+        assert_eq!(option_chip(11, &[0x0A]), "region=intent:0x0A");
         assert_eq!(option_chip(5, &[130]), "min-rssi=-130");
         assert_eq!(option_chip(5, &[]), "min-rssi=default");
         assert_eq!(option_chip(9, &[0xfd]), "min-snr=-3");
-        assert_eq!(option_chip(6, &[]), "retry");
+        assert_eq!(option_chip(6, &[]), "retry=1");
+        assert_eq!(option_chip(6, &[0x02]), "retry=2");
+        assert_eq!(option_chip(6, &[0x03]), "retry=3");
+        // Values no sender writes, read as a receiver reads them.
+        assert_eq!(option_chip(6, &[0x07]), "retry=3(07)");
+        assert_eq!(option_chip(6, &[0x00]), "retry=1(00)");
+        assert_eq!(option_chip(6, &[0x02, 0x02]), "retry=1(0202)");
         assert_eq!(
             option_chip(
                 4,

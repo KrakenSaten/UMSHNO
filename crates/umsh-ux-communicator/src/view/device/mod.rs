@@ -8,12 +8,14 @@ use crate::view::Ui;
 use crate::wifi_settings::WifiPage;
 
 mod about;
-mod add_channel;
+mod add_group;
 mod board;
-mod channels;
 mod clock;
 mod display;
+mod groups;
 mod identity;
+#[cfg(feature = "limits")]
+mod limits;
 mod radio;
 mod setup;
 mod wifi;
@@ -26,8 +28,8 @@ pub(crate) fn page_id(page: &DevicePage) -> u32 {
         DevicePage::Radio { .. } => 0,
         DevicePage::Identity { .. } => 1,
         DevicePage::Share { .. } => 2,
-        DevicePage::Channels => 3,
-        DevicePage::AddChannel { .. } => 4,
+        DevicePage::Groups => 3,
+        DevicePage::AddGroup { .. } => 4,
         DevicePage::Lora { .. } => 5,
         DevicePage::Profiles => 6,
         DevicePage::Frequency { .. } => 7,
@@ -48,7 +50,7 @@ pub(crate) fn page_id(page: &DevicePage) -> u32 {
         },
         DevicePage::Bluetooth { .. } => 14,
         DevicePage::Gnss => 15,
-        DevicePage::Battery => 16,
+        DevicePage::Battery { .. } => 16,
         DevicePage::Sounds { .. } => 17,
         DevicePage::Display { .. } => 18,
         DevicePage::AutoLock => 19,
@@ -58,6 +60,15 @@ pub(crate) fn page_id(page: &DevicePage) -> u32 {
         DevicePage::Credits => 23,
         DevicePage::RepeatDelay => 29,
         DevicePage::RepeatRate => 30,
+        DevicePage::Limits => 31,
+        DevicePage::Pin { .. } => 32,
+        DevicePage::NewPin { first: None, .. } => 33,
+        DevicePage::NewPin { first: Some(_), .. } => 34,
+        DevicePage::Admins { .. } => 35,
+        DevicePage::AddAdmin => 36,
+        DevicePage::ChargeLimit => 37,
+        DevicePage::BatteryAdvanced { .. } => 38,
+        DevicePage::GaugeProfile { .. } => 39,
     }
 }
 
@@ -72,18 +83,21 @@ pub(crate) fn body(state: &State, ui: &mut Ui, page: &DevicePage) {
         DevicePage::Profiles => radio::profiles(state, ui, "Profile"),
         DevicePage::Frequency { text } => radio::frequency(state, ui, text),
         DevicePage::TransmitPower { text } => radio::transmit_power(state, ui, text),
-        DevicePage::AddChannel { text } => add_channel::add_channel(state, ui, text),
+        DevicePage::AddGroup { text } => add_group::add_group(state, ui, text),
         DevicePage::Keyboard { settings } => board::keyboard(state, ui, settings),
         DevicePage::RepeatDelay => board::repeat_delay(state, ui),
         DevicePage::RepeatRate => board::repeat_rate(state, ui),
-        DevicePage::Channels => channels::view(state, ui),
+        DevicePage::Groups => groups::view(state, ui),
         DevicePage::Display { .. } => display::display(state, ui),
         DevicePage::AutoLock => display::auto_lock(state, ui),
         DevicePage::Sounds { .. } => board::sounds(state, ui),
         DevicePage::Trackball => board::trackball(state, ui),
         DevicePage::Bluetooth { confirm } => board::bluetooth(state, ui, *confirm),
         DevicePage::Gnss => board::gnss(state, ui),
-        DevicePage::Battery => board::battery(state, ui),
+        DevicePage::Battery { confirm } => board::battery(state, ui, *confirm),
+        DevicePage::ChargeLimit => board::charge_limit(state, ui),
+        DevicePage::BatteryAdvanced { confirm } => board::battery_advanced(state, ui, *confirm),
+        DevicePage::GaugeProfile { confirm } => board::gauge_profile(state, ui, *confirm),
         DevicePage::Statistics => board::statistics(state, ui),
         DevicePage::About => about::about(state, ui),
         DevicePage::Credits => about::credits(state, ui),
@@ -103,6 +117,25 @@ pub(crate) fn body(state: &State, ui: &mut Ui, page: &DevicePage) {
             } => wifi::password(state, ui, ssid, *change, text),
             WifiPage::Other { .. } => wifi::other(state, ui, page),
         },
+        #[cfg(feature = "limits")]
+        DevicePage::Limits => limits::limits(state, ui),
+        #[cfg(feature = "limits")]
+        DevicePage::Pin { pin, then, note } => limits::pin(state, ui, pin, *then, *note),
+        #[cfg(feature = "limits")]
+        DevicePage::NewPin {
+            pin, first, note, ..
+        } => limits::new_pin(state, ui, pin, first.is_some(), *note),
+        #[cfg(feature = "limits")]
+        DevicePage::Admins { confirm } => limits::admins(state, ui, *confirm),
+        #[cfg(feature = "limits")]
+        DevicePage::AddAdmin => limits::add_admin(state, ui),
+        // A build without limits has nothing that opens them.
+        #[cfg(not(feature = "limits"))]
+        DevicePage::Limits
+        | DevicePage::Pin { .. }
+        | DevicePage::NewPin { .. }
+        | DevicePage::Admins { .. }
+        | DevicePage::AddAdmin => {}
     }
 }
 

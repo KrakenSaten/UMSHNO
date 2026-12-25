@@ -4,6 +4,23 @@ This document summarizes what can be inferred about the Seeed Studio SenseCAP T1
 
 The conclusions here are based primarily on firmware board-definition files and power-management code. They should be treated as a **firmware-level reconstruction**, not as a verified schematic.
 
+## Which edition to buy
+
+Get the “for Meshtastic” or “for MeshCore” edition. Avoid the “for LoRaWAN”
+edition if at all possible. UMSH runs on it, but it ships a different
+bootloader (`INFO_UF2.TXT` reads `Model: Seeed
+T1000-E for LoRaWAN`), and it gets in the way:
+
+- It runs on every reset, waits about a second, then reads the button. A
+  press still held at that point enters update mode instead of starting the
+  firmware, so holding the button a moment too long when waking the device
+  drops it into update mode.
+- It has no serial DFU and ignores the software DFU request, so the web
+  flasher can't update it. Only the UF2 drive works.
+- It can't be replaced from the device. While an application runs, it
+  write-protects its own region and the MBR parameter page, which rules out
+  an application-driven bootloader update.
+
 ## High-level hardware blocks
 
 The T1000-E appears to be built around:
@@ -150,7 +167,8 @@ charging “breathing” LED indication from it.
   reset value: **input buffer disconnected**. The GPIO `IN` register reads 0
   while the buffer is disconnected, so the button **cannot be sampled during
   early boot** to detect the wake cause. With P0.06 as the only SENSE-armed
-  pin, `RESETREAS.OFF` alone is the proof of a button wake.
+  pin, `RESETREAS.OFF` is the proof of a button wake—unless the bootloader
+  erased it (next section).
 - Arming SENSE for DETECT wake only works on a **connected** input buffer with
   the proper pull. Write the complete `PIN_CNF` (input connect, pull-down,
   SENSE-high for P0.06) at System OFF entry. Read-modify-writing only the
@@ -158,6 +176,36 @@ charging “breathing” LED indication from it.
   boot, where the pin is still disconnected and floating.
 - The button is active-high: a high level at System OFF entry fires DETECT
   immediately (instant re-wake). Wait for release before entering System OFF.
+
+### Two bootloaders
+
+T1000-E units ship with one of two bootloaders at 0xF4000. Both accept the same
+UF2 application image, but they hand off to it differently.
+
+- **Adafruit-based** (the Meshtastic and MeshCore units; `INFO_UF2.TXT` reads
+  `UF2 Bootloader 0.9.x`). Passes `RESETREAS.OFF` through, takes the 1200-baud touch
+  (`GPREGRET` 0x57), and offers serial DFU alongside the UF2 drive.
+- **Seeed "for LoRaWAN"** (`Model: Seeed T1000-E for LoRaWAN`,
+  `UF2 Bootloader 1.00`). Nordic's nRF5 SDK secure bootloader with a UF2
+  front end. On every reset it lights the LED, waits about a second, then
+  reads the button and P0.05. Button and P0.05 both high opens the UF2
+  drive; the button alone enters the SDK's DFU mode, which resets after
+  120 s of inactivity. It never reads `GPREGRET`, so the 1200-baud touch
+  only reboots, and it has no serial DFU.
+
+The second one clears `RESETREAS.OFF`, and only that bit, before starting the
+application. A button wake therefore arrives with `RESETREAS` empty, and so
+does a cable insertion. The firmware counts an empty `RESETREAS` as a button
+wake when `GPREGRET2` still holds a valid preferences byte and USB power is
+absent. Power-on and brownout resets, the only other resets that leave
+`RESETREAS` empty, clear `GPREGRET2` too. With USB power present the wake goes
+to charging sleep, where a press wakes the device. The bootloader
+otherwise leaves `GPREGRET2` alone; it only rewrites values matching the SDK's
+skip-CRC pattern (`v & 0xF9 == 0xA9`), which the preferences encoding never
+produces.
+
+Any hold still down when the second bootloader samples the button belongs to
+it, so a hold through power-on never reaches the application on these units.
 
 ### LED PWM polarity
 
@@ -577,28 +625,27 @@ transceiver's frequency reference—it is **not** there to support LR1110 GNSS/W
 scanning (which would otherwise be the usual motivation for fitting a TCXO over a
 plain crystal on an LR11xx design).
 
-### LR1110 internal regulator: LDO only (no DCDC)
+### LR1110 internal regulator: DC-DC or LDO
 
-The T1000-E module does **not** populate the external switching inductor
-required for the LR1110's internal DCDC regulator (the chip's BST pin appears
-unrouted on this board). The LR1110 must therefore be configured in **LDO
-mode**—calling `SetRegMode(DCDC)` produces a malfunctioning regulator that
-draws noisy switching current on the shared 3V3 rail and disrupts everything
-sharing it.
+The LR1110 can supply itself from its LDO or from its DC-DC converter, which needs
+an external inductor. It starts up on the LDO, and `SetRegMode` (`0x0110`) selects
+between them. No schematic or teardown confirms the inductor on the T1000-E, but
+published results indicate that it is fitted:
 
-Symptoms of incorrectly enabling DCDC (observed during Phase 2.5 bringup):
+- MeshCore selects DC-DC on every LR1110 board, the T1000-E included (PR #3427).
+  Battery current on a T1000-E repeater was 12.67 mA on the LDO and 8.38 mA on
+  DC-DC. A second tester reported a saving of 4–5 mA on T1000-E units used as
+  repeaters, BLE companions, and sensors, stable over two weeks.
+- Meshtastic selects DC-DC on every LR11x0 board.
 
-- USB-CDC enumeration **flaps rapidly** between "available" and "unavailable"
-  on the host while the nRF52840 itself stays running (heartbeat blinks,
-  buttons respond). USB has no other obvious failure mode that produces this
-  pattern.
-- The fault appears immediately after `LoRa::new` runs the
-  `SetRegMode(DCDC)` command—bisected by toggling the configuration flag
-  with all other init steps held constant.
+UMSH firmware selects DC-DC (`use_dcdc: true` in `lora-phy` terms).
 
-Reference: MeshCore (RadioLib) calls `setRegulatorLDO()` unconditionally on
-this board—it never enables DCDC. Match this in any LR1110-using firmware
-for the T1000-E. In `lora-phy` terms: `Config::use_dcdc = false`.
+If USB-CDC enumeration flaps rapidly while the nRF52840 keeps running (heartbeat
+blinks, buttons respond), try the LDO. An early UMSH bringup build did this as soon as
+it sent `SetRegMode(DCDC)`, and the cause was never found.
+
+References: https://github.com/meshcore-dev/MeshCore/pull/3427 and
+`src/mesh/LR11x0Interface.cpp` in https://github.com/meshtastic/firmware.
 
 ## LR1110 firmware driver quirks
 

@@ -35,7 +35,7 @@ import com.voria.umsh.app.AppRuntime
 import com.voria.umsh.app.ReplyOutcome
 import com.voria.umsh.app.RuntimeNotifications
 import com.voria.umsh.core.MobileNotificationEventRecord
-import com.voria.umsh.models.ChannelConversationSummary
+import com.voria.umsh.models.GroupConversationSummary
 import com.voria.umsh.models.DisplayNames
 import com.voria.umsh.services.mobilecore.AppLog
 import kotlin.coroutines.cancellation.CancellationException
@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -83,6 +84,8 @@ class MessageNotifier(
     private val openConversation: (String) -> Intent,
     /** What a Next time heard notice's tap opens: the app at that node (its conversation or its page). */
     private val openPeer: (String) -> Intent,
+    /** What the message requests notice's tap opens: the app at Requests. */
+    private val openRequests: () -> Intent,
 ) : RuntimeNotifications {
     /** The lock screen is up, as the post sees it; instrumented tests answer for it. */
     @VisibleForTesting
@@ -181,6 +184,11 @@ class MessageNotifier(
             combine(runtime.visibleConversation, resumed) { visible, inFront -> visible.takeIf { inFront } }
                 .filterNotNull()
                 .collect(::withdraw)
+        }
+        // No requests left, accepted or deleted here or anywhere: their notice goes.
+        scope.launch(Dispatchers.Default) {
+            runtime.appState.filterNotNull().map { it.requests.isEmpty() }.distinctUntilChanged()
+                .collect { none -> if (none) withdraw(NotificationText.REQUESTS_TAG) }
         }
         // A conversation removed, here or anywhere: its notifications and shortcut go.
         scope.launch(Dispatchers.Default) {
@@ -282,8 +290,8 @@ class MessageNotifier(
     private suspend fun specFor(runtime: AppRuntime, address: String): ConversationSpec? {
         val state = runtime.appState.value ?: return null
         val conversation = state.conversations.firstOrNull { it.address == address } ?: return null
-        val channelId = (conversation as? ChannelConversationSummary)?.channel?.id
-        return NotificationText.spec(address, channelId, NotificationDirectory.of(state), names(), null)
+        val groupRecordId = (conversation as? GroupConversationSummary)?.group?.id
+        return NotificationText.spec(address, groupRecordId, NotificationDirectory.of(state), names(), null)
     }
 
     private fun queueLine(plan: NotificationPlan.Line) {
@@ -301,6 +309,21 @@ class MessageNotifier(
             while (lines.size > MAX_LINES) lines.removeFirst()
             conversations[stored.address] = Shown(stored, lines, kept?.postedAt)
             enqueue(Key(stored.address, MESSAGE_ID), stored.channel, alert = true) { alertOnce -> conversation(stored.address, alertOnce) }
+        }
+    }
+
+    /**
+     * The app's language changed: each conversation notification still
+     * shown is posted again, without alerting, so its actions and "You"
+     * follow. Notices keep the words they were posted with.
+     */
+    fun relabel() {
+        flushing.launch {
+            synchronized(lock) {
+                val shown = conversations.keys + active().filter { it.id == MESSAGE_ID }.mapNotNull { it.tag }
+                shown.forEach { queueRepost(it, mine = null) }
+            }
+            flush()
         }
     }
 
@@ -377,7 +400,7 @@ class MessageNotifier(
 
     private fun queueNotice(plan: NotificationPlan.Notice) {
         val title = resolve(plan.title)
-        val text = resolve(plan.text)
+        val text = plan.text?.let(::resolve)
         val avatar = AvatarBitmaps.of(plan.avatar)
         // In place of the conversation's last notice of the kind, alerting again.
         synchronized(lock) {
@@ -385,15 +408,16 @@ class MessageNotifier(
                 NotificationCompat.Builder(context, plan.channel)
                     .setSmallIcon(if (plan.channel == NotificationChannels.PROBLEMS) R.drawable.ic_error else R.drawable.ic_forum)
                     .setContentTitle(title)
-                    .setContentText(text)
-                    .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                    .apply { if (text != null) setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text)) }
                     .setLargeIcon(avatar)
                     .setCategory(
                         if (plan.channel == NotificationChannels.PROBLEMS) NotificationCompat.CATEGORY_ERROR else NotificationCompat.CATEGORY_STATUS,
                     )
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     .setPublicVersion(publicVersion(plan.channel))
-                    .setContentIntent(if (plan.kind == NoticeKind.Heard) peerIntent(plan.address) else openIntent(plan.address))
+                    .setContentIntent(noticeIntent(plan.kind.id, plan.address))
+                    // Below the conversations, whatever the channel was changed to.
+                    .setPriority(if (plan.kind == NoticeKind.Requests) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(alertOnce)
                     .build()
@@ -466,7 +490,7 @@ class MessageNotifier(
             .setContentText(context.getString(R.string.notification_public_text))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setContentIntent(if (key.id == NoticeKind.Heard.id) peerIntent(key.tag) else openIntent(key.tag))
+            .setContentIntent(noticeIntent(key.id, key.tag))
             .setAutoCancel(true)
             .setOnlyAlertOnce(alertOnce)
             .addExtras(Bundle().apply { putParcelable(EXTRA_REAL, real) })
@@ -561,6 +585,21 @@ class MessageNotifier(
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /** What a tap on notification [id] under [tag] opens. */
+    private fun noticeIntent(id: Int, tag: String): PendingIntent = when (id) {
+        NoticeKind.Heard.id -> peerIntent(tag)
+        NoticeKind.Requests.id -> requestsIntent()
+        else -> openIntent(tag)
+    }
+
+    /** Opens the activity at Requests: one, told apart from a conversation's by the data. */
+    private fun requestsIntent(): PendingIntent = PendingIntent.getActivity(
+        context,
+        0,
+        openRequests().setData(Uri.Builder().scheme(SCHEME).authority(REQUESTS).build()),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
     /** Opens the activity at a node a notice is about: one per node, told apart from its conversation's by the data. */
     private fun peerIntent(address: String): PendingIntent = PendingIntent.getActivity(
         context,
@@ -580,9 +619,9 @@ class MessageNotifier(
     private fun names() = DisplayNames(
         unnamedNode = context.getString(R.string.unnamed_node),
         companionRadio = context.getString(R.string.companion_radio),
-        privateChannel = context.getString(R.string.channel_private),
-        publicChannel = context.getString(R.string.channel_public),
-        emergencyChannel = context.getString(R.string.channel_emergency),
+        privateGroup = context.getString(R.string.group_private),
+        publicGroup = context.getString(R.string.group_public),
+        emergencyGroup = context.getString(R.string.group_emergency),
     )
 
     /** [text] in the reader's language. Names and messages inside a sentence keep their own direction. */
@@ -666,6 +705,7 @@ class MessageNotifier(
         private const val SCHEME = "umsh-notification"
         private const val OPEN = "open"
         private const val PEER = "peer"
+        private const val REQUESTS = "requests"
         const val EXTRA_REAL = "umsh.real"
         private const val EXTRA_CHANNEL = "umsh.channel"
         private const val EXTRA_TITLE = "umsh.title"

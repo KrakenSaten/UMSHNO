@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,19 +21,22 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import com.voria.umsh.designsystem.LocalAppPageForm
+import com.voria.umsh.designsystem.AppPageForm
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -45,6 +49,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voria.umsh.R
@@ -54,6 +59,8 @@ import com.voria.umsh.designsystem.BoardPhoto
 import com.voria.umsh.designsystem.boardName
 import com.voria.umsh.services.permissions.rememberBluetoothEnabler
 import com.voria.umsh.services.permissions.rememberNearbyDevicesAsker
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.RowTrailing
 
 /**
  * Connect a radio (`onboarding.svg` boards 4–8), built against
@@ -73,6 +80,7 @@ fun ConnectRadioScreen(
         title = stringResource(R.string.connect_radio_title),
         onConnected = onConnected,
         modifier = Modifier.testTag(Tags.CONNECT_RADIO),
+        maxContentWidth = 560.dp,
         bottomBar = {
             Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                 TextButton(onClick = onSetUpLater, modifier = Modifier.testTag(Tags.SET_UP_LATER)) {
@@ -113,15 +121,24 @@ fun RadioScanPage(
     onBack: (() -> Unit)? = null,
     pinned: PinnedRadio? = null,
     bottomBar: @Composable () -> Unit = {},
+    /** The widest the page's content grows, centered: 600 dp, as every page beside the rail. */
+    maxContentWidth: Dp = 600.dp,
 ) {
     val state by source.state.collectAsStateWithLifecycle()
     RadioSearchEffects(source)
     LaunchedEffect(state) { if (state == RadioScanState.Connected) onConnected() }
+    // In the dialog surface (`large-screen-pages.svg` 3), the page takes the surface's color.
+    val container = if (LocalAppPageForm.current == AppPageForm.Surface) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.background
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(title) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = container),
                 navigationIcon = {
                     if (onBack != null) {
                         IconButton(onClick = onBack, modifier = Modifier.testTag(Tags.TOP_BAR_BACK)) {
@@ -132,23 +149,27 @@ fun RadioScanPage(
             )
         },
         bottomBar = bottomBar,
+        containerColor = container,
         modifier = modifier,
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
-            when (val shown = state) {
-                is RadioScanState.Looking -> RadioList(shown, pinned, onConnect = source::connect)
-                RadioScanState.NearbyDenied -> Blocked(
-                    stringResource(R.string.banner_nearby_denied_title),
-                    stringResource(R.string.action_allow),
-                    source::allow,
-                )
-                RadioScanState.BluetoothOff -> Blocked(
-                    stringResource(R.string.banner_bluetooth_off_title),
-                    stringResource(R.string.action_turn_on),
-                    source::turnOn,
-                )
-                RadioScanState.BluetoothUnavailable -> Blocked(stringResource(R.string.bluetooth_unavailable), null) {}
-                RadioScanState.Connected -> Unit
+        // A centered column on a wide window (G6): Connect a radio matches Welcome's 560 dp.
+        Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            Box(Modifier.widthIn(max = maxContentWidth).fillMaxSize()) {
+                when (val shown = state) {
+                    is RadioScanState.Looking -> RadioList(shown, pinned, onConnect = source::connect)
+                    RadioScanState.NearbyDenied -> Blocked(
+                        stringResource(R.string.banner_nearby_denied_title),
+                        stringResource(R.string.action_allow),
+                        source::allow,
+                    )
+                    RadioScanState.BluetoothOff -> Blocked(
+                        stringResource(R.string.banner_bluetooth_off_title),
+                        stringResource(R.string.action_turn_on),
+                        source::turnOn,
+                    )
+                    RadioScanState.BluetoothUnavailable -> Blocked(stringResource(R.string.bluetooth_unavailable), null) {}
+                    RadioScanState.Connected -> Unit
+                }
             }
         }
     }
@@ -213,16 +234,17 @@ private fun RadioList(state: RadioScanState.Looking, held: PinnedRadio?, onConne
         }
         if (pinned != null) {
             item(key = PINNED_KEY) {
-                ListItem(
+                ReflowingRow(
                     headlineContent = { Text(pinned.name) },
                     supportingContent = { Text(pinned.state) },
                     leadingContent = { BoardPhoto(pinned.modelId, Modifier.size(width = 56.dp, height = 48.dp)) },
+                    trailing = RowTrailing.Beside,
                     trailingContent = if (pinned.current) {
                         { Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
                     } else {
                         null
                     },
-                    colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background),
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     modifier = Modifier
                         .alpha(if (connectingRadio != null) DIMMED_ALPHA else 1f)
                         .semantics(mergeDescendants = true) { if (pinned.current) selected = true }
@@ -235,7 +257,7 @@ private fun RadioList(state: RadioScanState.Looking, held: PinnedRadio?, onConne
             val dimmed = connectingRadio != null && !connecting
             val connectingText = stringResource(R.string.connect_radio_row_connecting)
             val model = boardName(radio.modelId)
-            ListItem(
+            ReflowingRow(
                 // Until the scan response names it, a radio goes by its
                 // model, which is then not said twice.
                 headlineContent = { Text(radio.name ?: model ?: stringResource(R.string.unknown_model)) },
@@ -245,12 +267,13 @@ private fun RadioList(state: RadioScanState.Looking, held: PinnedRadio?, onConne
                     null
                 },
                 leadingContent = { BoardPhoto(radio.modelId, Modifier.size(width = 56.dp, height = 48.dp)) },
+                trailing = RowTrailing.Beside,
                 trailingContent = if (connecting) {
                     { CircularProgressIndicator(Modifier.size(24.dp).testTag(Tags.CONNECT_RADIO_PROGRESS), strokeWidth = 3.dp) }
                 } else {
                     null
                 },
-                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background),
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier
                     .alpha(if (dimmed) DIMMED_ALPHA else 1f)
                     .clickable(enabled = connectingRadio == null) { onConnect(radio) }

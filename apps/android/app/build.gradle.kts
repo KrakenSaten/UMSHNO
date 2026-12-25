@@ -8,6 +8,18 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+/**
+ * The version code: the commit count of HEAD, as `ios-archive` numbers its
+ * builds, so the two apps share a number per commit and every build names the
+ * commit it came from. `-Pumsh.versionCode` overrides it, for a release cut
+ * from a branch whose count Play has already accepted.
+ */
+val buildNumber: Int = providers.gradleProperty("umsh.versionCode").orNull?.toInt()
+    ?: providers.exec {
+        commandLine("git", "rev-list", "--count", "HEAD")
+        workingDir = rootDir
+    }.standardOutput.asText.get().trim().toInt()
+
 android {
     namespace = "com.voria.umsh"
     compileSdk = libs.versions.compileSdk.get().toInt()
@@ -17,7 +29,7 @@ android {
         applicationId = "com.voria.umsh"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
+        versionCode = buildNumber
         versionName = "0.1"
         // Installs `TestUmshApplication`, so instrumented tests never touch
         // the app's own files or identity.
@@ -46,6 +58,13 @@ android {
                 buildConfigField("boolean", "SMOKE_BLANK_MAP", "true")
             }
         }
+    }
+
+    // The version code follows the commit count, so installing from an older
+    // checkout is a downgrade. Android allows one, keeping the app's data,
+    // only for a debuggable build.
+    installation {
+        installOptions += "-d"
     }
 
     buildFeatures {
@@ -342,6 +361,13 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.browser)
     implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.emojipicker) {
+        // Only for its `ListenableFuture` recents provider, which the app
+        // does not use; Guava's own copy of the interface would clash with
+        // the `listenablefuture` CameraX brings.
+        exclude(group = "com.google.guava")
+        exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-guava")
+    }
     implementation(libs.zxing.core)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)

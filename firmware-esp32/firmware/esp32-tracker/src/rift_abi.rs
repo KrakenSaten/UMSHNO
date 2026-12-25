@@ -582,7 +582,7 @@ pub extern "C" fn r2u_announce(scope: i32) -> i32 {
         kind: AnnouncementKind::Advertisement,
         flood_hops,
         full_source: true,
-        channel_key: None,
+        group_key: None,
     };
     if device_node::request_local_announce(request) {
         rift_ui::announce_queued();
@@ -740,7 +740,7 @@ pub extern "C" fn r2u_sound(which: i32) {
     }
     let cue = match which {
         0 => Cue::Direct,
-        1 => Cue::Channel,
+        1 => Cue::Group,
         _ => Cue::InChat,
     };
     crate::communicator::chime(cue, node.sound_volume());
