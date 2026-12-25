@@ -421,6 +421,8 @@ fn resync_seeds(seeds: &Seeds) {
         push_record(&mut script, mac::OP_CONFIG, &[0]);
         mac_rx(&mut script, 0, &build(1, false));
         mac_rx(&mut script, 0, &build(FAR, true));
+        // The Verify Frame waits out the quiet period this frame starts.
+        push_record(&mut script, mac::OP_ADVANCE, &[0, 0x80]);
         push_record(&mut script, mac::OP_ANSWER, &answer(FAR + 1));
         seeds.write("umsh_mac", &format!("resync-held-{name}"), &script);
 
