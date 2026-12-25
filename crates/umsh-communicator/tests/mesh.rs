@@ -1984,7 +1984,7 @@ async fn known_nodes_and_held_groups_are_plain_facts() {
             for group in &held {
                 assert!(chats.contains(&group.chat));
             }
-            let public = umsh::node::Group::named("public").unwrap();
+            let public = umsh::node::Group::public("public").unwrap();
             assert!(held.iter().filter(|group| group.public).count() <= 1);
             if let Some(group) = held.iter().find(|group| group.public) {
                 assert_eq!(&group.group_hint, &public.group_hint().0);

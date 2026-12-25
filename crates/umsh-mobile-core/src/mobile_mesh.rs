@@ -12018,6 +12018,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
