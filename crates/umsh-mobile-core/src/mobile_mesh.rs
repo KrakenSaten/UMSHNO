@@ -1978,16 +1978,13 @@ impl MobileMeshSession {
         frame_id: u64,
         outcome: TransmitOutcome,
     ) -> Result<(), MobileMeshError> {
-        if outcome == TransmitOutcome::Failed {
-            // A rejected frame fails the whole outbound batch. Poison before
-            // releasing this frame's wait so the MAC drain cannot dispatch
-            // the frames queued behind it (see fail_outbound_transmissions).
-            if self.commands.is_closed() || !self.transmit_completions.poison_if_pending(frame_id) {
-                return Err(MobileMeshError::SessionUnavailable);
-            }
+        // A failure needs the worker to cancel the batch it poisons (see
+        // fail_outbound_transmissions).
+        if outcome == TransmitOutcome::Failed && self.commands.is_closed() {
+            return Err(MobileMeshError::SessionUnavailable);
         }
         self.transmit_completions
-            .complete(frame_id, outcome)
+            .report(frame_id, outcome)
             .then_some(())
             .ok_or(MobileMeshError::SessionUnavailable)
     }
@@ -9573,7 +9570,10 @@ mod tests {
             .unwrap();
         let generation = completions.generation();
 
-        assert!(!completions.report(stuck, TransmitOutcome::Failed), "it finds no ticket");
+        assert!(
+            !completions.report(stuck, TransmitOutcome::Failed),
+            "it finds no ticket"
+        );
         assert!(!completions.is_poisoned());
         assert_eq!(completions.generation(), generation);
         assert!(in_flight_wait.try_recv().is_err(), "still in flight");
@@ -9599,7 +9599,10 @@ mod tests {
         assert!(completions.is_poisoned());
         assert_eq!(completions.generation(), generation + 1);
         assert_eq!(wait.try_recv(), Ok(TransmitOutcome::Failed));
-        assert!(!completions.report(id, TransmitOutcome::Failed), "reported once");
+        assert!(
+            !completions.report(id, TransmitOutcome::Failed),
+            "reported once"
+        );
     }
 
     /// The virtual-time seam: with the worker runtime's clock paused, the
