@@ -39,7 +39,7 @@ fn every_status_has_one_refusal_reason() {
         (Status::ITEM_NOT_FOUND, Reason::Other),
         (Status::CURSOR_INVALID, Reason::Other),
         (Status::NOT_PERMITTED, Reason::NotPermitted),
-        (Status::CHANNEL_NOT_FOUND, Reason::Other),
+        (Status::GROUP_NOT_FOUND, Reason::Other),
         (Status::NO_DEVICE, Reason::Other),
         (Status::NACK, Reason::Other),
         (Status::BUS_ERROR, Reason::Other),
@@ -54,6 +54,7 @@ fn every_status_has_one_refusal_reason() {
         (Status::RESET_OTHER, Reason::Other),
         (Status::RESET_UNKNOWN, Reason::Other),
         (Status::RESET_WATCHDOG, Reason::Other),
+        (Status::RESET_BROWNOUT, Reason::Other),
     ];
     for (status, reason) in expected {
         assert_eq!(
@@ -134,7 +135,7 @@ fn mesh_errors_read_as_problems() {
         (MobileAppError::Busy, Stop::Problem(Problem::Busy)),
         (MobileAppError::Stopped, Stop::Problem(Problem::Stopped)),
         (
-            MobileAppError::ChannelTableFull,
+            MobileAppError::GroupTableFull,
             Stop::Problem(Problem::Other),
         ),
     ];
@@ -250,6 +251,8 @@ fn every_managed_property_has_a_decoder_row() {
         gnss_ident_update,
         gnss_ident_precision,
         uptime,
+        reset_reason,
+        panic_message,
         advert_interval,
         beacon_interval,
         startup_beacon,
@@ -302,6 +305,9 @@ fn every_managed_property_has_a_decoder_row() {
         dev_peers,
         dev_admins,
         test_message_alerts,
+        limits,
+        // Write-only: never read, so never decoded.
+        limits_pin: _,
     } = ulcp_managed_property_ids();
     let every = [
         caps,
@@ -358,6 +364,8 @@ fn every_managed_property_has_a_decoder_row() {
         gnss_ident_update,
         gnss_ident_precision,
         uptime,
+        reset_reason,
+        panic_message,
         advert_interval,
         beacon_interval,
         startup_beacon,
@@ -410,6 +418,7 @@ fn every_managed_property_has_a_decoder_row() {
         dev_peers,
         dev_admins,
         test_message_alerts,
+        limits,
     ];
     for property in every {
         assert!(decoder_row(property).is_some(), "no row for {property}");
@@ -781,9 +790,59 @@ fn a_join_refusal_is_particular_only_at_the_store() {
 }
 
 #[test]
+fn a_limits_pin_takes_on_a_status_alone() {
+    use crate::app_core::manage::engine::{NotTaken, limits_pin_set, limits_pin_writes};
+    use crate::mobile_mesh::MobileMeshManagementAnswerRecord;
+    let writes = limits_pin_writes("1234".to_owned());
+    assert_eq!(
+        writes
+            .iter()
+            .map(|write| (write.property_id, write.value.clone()))
+            .collect::<Vec<_>>(),
+        [(prop::LIMITS_PIN, b"1234".to_vec())]
+    );
+    assert_eq!(limits_pin_writes(String::new())[0].value, Vec::<u8>::new());
+    let answer = |status: Option<Status>| MobileMeshManagementAnswerRecord {
+        property_id: prop::LIMITS_PIN,
+        value: None,
+        status_code: status.map(|status| status.0),
+        refusal: crate::ulcp::refusal(status.map(|status| status.0)),
+    };
+    // Write-only: a status in place of a value is the PIN taken.
+    assert_eq!(limits_pin_set(&[answer(Some(Status::OK))]), Ok(()));
+    assert_eq!(
+        limits_pin_set(&[answer(Some(Status::INVALID_ARGUMENT))]),
+        Err(NotTaken::Refused(Some(Status::INVALID_ARGUMENT.0)))
+    );
+    assert_eq!(
+        limits_pin_set(&[answer(Some(Status::NOT_PERMITTED))]),
+        Err(NotTaken::Refused(Some(Status::NOT_PERMITTED.0)))
+    );
+    assert_eq!(limits_pin_set(&[answer(None)]), Err(NotTaken::Unanswered));
+    assert_eq!(limits_pin_set(&[]), Err(NotTaken::Unanswered));
+}
+
+#[test]
+fn a_limits_pin_is_four_to_eight_digits_or_none() {
+    use crate::app_core::manage::limits_pin_acceptable;
+    for pin in ["", "1234", "00000000", "987654"] {
+        assert!(limits_pin_acceptable(pin.to_owned()), "{pin:?}");
+    }
+    for pin in ["123", "123456789", "12a4", " 1234", "１２３４", "12.34"] {
+        assert!(!limits_pin_acceptable(pin.to_owned()), "{pin:?}");
+    }
+}
+
+#[test]
+fn the_limits_pin_is_never_kept() {
+    assert!(!persistent(prop::LIMITS_PIN));
+    assert!(persistent(prop::LIMITS));
+}
+
+#[test]
 fn a_bond_clearing_takes_on_the_device_echo() {
     use crate::app_core::manage::engine::{
-        BondsNotCleared, bonds_cleared, bonds_problem, clear_bonds_writes,
+        NotTaken, bonds_cleared, clear_bonds_writes, not_taken_problem,
     };
     use crate::mobile_mesh::MobileMeshManagementAnswerRecord;
     let writes = clear_bonds_writes();
@@ -801,25 +860,22 @@ fn a_bond_clearing_takes_on_the_device_echo() {
     assert_eq!(bonds_cleared(&[answer(Some(vec![0]), None)]), Ok(()));
     assert_eq!(
         bonds_cleared(&[answer(None, Some(Status::PROP_NOT_FOUND.0))]),
-        Err(BondsNotCleared::Refused(Some(Status::PROP_NOT_FOUND.0)))
+        Err(NotTaken::Refused(Some(Status::PROP_NOT_FOUND.0)))
     );
     assert_eq!(
         bonds_cleared(&[answer(None, None)]),
-        Err(BondsNotCleared::Refused(None))
+        Err(NotTaken::Refused(None))
     );
-    assert_eq!(bonds_cleared(&[]), Err(BondsNotCleared::Unanswered));
+    assert_eq!(bonds_cleared(&[]), Err(NotTaken::Unanswered));
+    assert_eq!(not_taken_problem(NotTaken::Unanswered), Problem::Unreadable);
     assert_eq!(
-        bonds_problem(BondsNotCleared::Unanswered),
-        Problem::Unreadable
-    );
-    assert_eq!(
-        bonds_problem(BondsNotCleared::Refused(Some(Status::PROP_NOT_FOUND.0))),
+        not_taken_problem(NotTaken::Refused(Some(Status::PROP_NOT_FOUND.0))),
         Problem::Refused {
             refusal: classify(Some(Status::PROP_NOT_FOUND.0))
         }
     );
     assert_eq!(
-        bonds_problem(BondsNotCleared::Refused(None)),
+        not_taken_problem(NotTaken::Refused(None)),
         Problem::Refused {
             refusal: classify(None)
         }

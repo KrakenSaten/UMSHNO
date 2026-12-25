@@ -40,6 +40,7 @@
 //! assert_eq!(header.body_range.len(), 5);
 //! ```
 
+mod ack_quiet;
 pub mod base58;
 mod builder;
 mod error;
@@ -48,25 +49,29 @@ pub mod options;
 mod packet;
 #[cfg(feature = "region-codec")]
 mod region;
+mod region_option;
+pub mod route_report;
 mod route_slack;
 
+pub use ack_quiet::{ack_mic_option, ack_quiet_mic, acknowledged_mic, source_route_consumed};
 pub use builder::{
-    BlindUnicastBuilder, BroadcastBuilder, MacAckBuilder, MulticastBuilder, PacketBuilder,
+    BroadcastBuilder, GroupUnicastBuilder, MacAckBuilder, MulticastBuilder, PacketBuilder,
     UnicastBuilder, state,
 };
 pub use error::{
     AddressParseError, BuildError, EncodeError, HintInputError, ParseError, SignatureInputError,
 };
 pub use packet::{
-    BlindAddr, ChannelCommitment, ChannelId, ChannelKey, ChannelTag, FRAME_SIGNATURE_OPTION_LEN,
-    Fcf, FloodHops, FrameSignatureRef, MAX_FRAME_LEN, MicSize, NodeHint, OptionNumber,
-    PacketHeader, PacketType, ParsedOptions, PayloadType, PublicKey, RepeaterHint,
-    RepeaterHintCandidates, SIGNATURE_INPUT_MAX, SIGNATURE_LABEL, SIGNATURE_LEN, Scf, SecInfo,
-    SourceAddr, SourceAddrRef, UMSH_VERSION, UnsealedPacket, feed_aad, is_callsign, iter_options,
-    signature_input,
+    AddressBlock, FRAME_SIGNATURE_OPTION_LEN, Fcf, FloodHops, FrameSignatureRef, GroupHint,
+    GroupId, GroupKey, MAX_FRAME_LEN, MicSize, NodeHint, OptionNumber, PacketHeader, PacketType,
+    ParsedOptions, PayloadType, PublicKey, ROUTE_RETRY_CAP, RepeaterHint, RepeaterHintCandidates,
+    SIGNATURE_INPUT_MAX, SIGNATURE_LABEL, SIGNATURE_LEN, Scf, SecInfo, ShortGroupId, SourceAddr,
+    SourceAddrRef, UMSH_VERSION, UnsealedPacket, feed_aad, is_callsign, iter_options,
+    route_retry_count, route_retry_value, signature_input,
 };
 #[cfg(feature = "region-codec")]
 pub use region::{REGION_NAME_MAX_LEN, RegionCode, RegionCodeError};
+pub use region_option::{MAX_REGIONS, RegionList, RegionListFull, RegionOption};
 pub use route_slack::{
     ESTABLISHED_ROUTE_EXTRA_FLOOD_HOPS, RouteEvidence, STRONG_DIRECT_RSSI_DBM,
     WEAK_LAST_HOP_RSSI_DBM, established_route_slack,
@@ -191,13 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn blind_unicast_builder_and_parser_match() {
+    fn group_unicast_builder_and_parser_match() {
         let mut buf = [0u8; 128];
         let src = PublicKey([0xA1; 32]);
         let dst = NodeHint([0xC3, 0xD4, 0x25]);
-        let channel = crate::ChannelId([0x7E, 0x5F]);
+        let group = crate::GroupHint([0x7E, 0x5F]);
         let packet = PacketBuilder::new(&mut buf)
-            .blind_unicast(channel, dst)
+            .group_unicast(group, dst)
             .source_full(&src)
             .frame_counter(5)
             .payload(b"hello")
@@ -205,20 +210,20 @@ mod tests {
             .unwrap();
 
         let header = PacketHeader::parse(packet.as_bytes()).unwrap();
-        assert_eq!(header.packet_type(), PacketType::BlindUnicast);
-        assert_eq!(header.channel, Some(channel));
-        assert_eq!(packet.blind_addr().unwrap().len(), 35);
+        assert_eq!(header.packet_type(), PacketType::GroupUnicast);
+        assert_eq!(header.group, Some(group));
+        assert_eq!(packet.address_block().unwrap().len(), 35);
         assert_eq!(header.body_range.len(), 5);
     }
 
     #[test]
-    fn unencrypted_blind_unicast_builder_and_parser_match() {
+    fn unencrypted_group_unicast_builder_and_parser_match() {
         let mut buf = [0u8; 128];
         let src = PublicKey([0xA1; 32]);
         let dst = NodeHint([0xC3, 0xD4, 0x25]);
-        let channel = crate::ChannelId([0x7E, 0x5F]);
+        let group = crate::GroupHint([0x7E, 0x5F]);
         let packet = PacketBuilder::new(&mut buf)
-            .blind_unicast(channel, dst)
+            .group_unicast(group, dst)
             .source_full(&src)
             .frame_counter(5)
             .unencrypted()
@@ -227,8 +232,8 @@ mod tests {
             .unwrap();
 
         let header = PacketHeader::parse(packet.as_bytes()).unwrap();
-        assert_eq!(header.packet_type(), PacketType::BlindUnicast);
-        assert_eq!(header.channel, Some(channel));
+        assert_eq!(header.packet_type(), PacketType::GroupUnicast);
+        assert_eq!(header.group, Some(group));
         assert_eq!(header.dst, Some(dst));
         assert_eq!(
             header.source,
@@ -251,14 +256,43 @@ mod tests {
             .frame_counter(10)
             .encrypted()
             .trace()
-            .region_code([0x78, 0x53])
+            .regions(&crate::RegionList::one([0x78, 0x53]))
             .payload(b"hey")
             .build()
             .unwrap();
 
         // New layout: FCF DST(3) SRC(3) SECINFO(5) OPTIONS...
-        // Options start at byte 12: trace(0x70) + region_code(0x42,0x78,0x53) + 0xFF
+        // Options start at byte 12: trace(0x70) + region(0x42,0x78,0x53) + 0xFF
         assert_eq!(&packet.as_bytes()[12..17], &[0x70, 0x42, 0x78, 0x53, 0xFF]);
+    }
+
+    #[test]
+    fn a_region_list_is_one_option() {
+        // UEP-0023 § A Region List: `SJC` and `MFR` as one option 11.
+        let mut buf = [0u8; 64];
+        let regions = crate::RegionList::from_slice(&[[0x78, 0x53], [0x52, 0x42]]).unwrap();
+        let packet = PacketBuilder::new(&mut buf)
+            .unicast(NodeHint([0xC3, 0xD4, 0x25]))
+            .source_hint(NodeHint([0xA1, 0xB2, 0x03]))
+            .frame_counter(10)
+            .regions(&regions)
+            .payload(b"hey")
+            .build()
+            .unwrap();
+        assert_eq!(
+            &packet.as_bytes()[12..18],
+            &[0xB4, 0x78, 0x53, 0x52, 0x42, 0xFF]
+        );
+        // No regions, no option.
+        let packet = PacketBuilder::new(&mut buf)
+            .unicast(NodeHint([0xC3, 0xD4, 0x25]))
+            .source_hint(NodeHint([0xA1, 0xB2, 0x03]))
+            .frame_counter(10)
+            .regions(&crate::RegionList::new())
+            .payload(b"hey")
+            .build()
+            .unwrap();
+        assert_eq!(packet.as_bytes()[12], 0xFF);
     }
 
     #[test]
@@ -266,7 +300,7 @@ mod tests {
         // New layout for unicast with hint source, encrypted, MIC8, no fhops:
         // FCF | DST(3) | SRC(3) | SECINFO(5) | OPTIONS(5) | 0xFF | payload(3) | MIC(8)
         // Total = 1 + 3 + 3 + 5 + 4 + 1 + 3 + 8 = 28 bytes
-        // Options: trace (7, len 0) + region code (11, len 2)—both dynamic, excluded from AAD
+        // Options: trace (7, len 0) + region (11, len 2)—both dynamic, excluded from AAD
         let mut bytes = [0u8; 64];
         bytes[0] = Fcf::new(PacketType::Unicast, false, false).0;
         bytes[1..4].copy_from_slice(&[0xC3, 0xD4, 0x25]); // DST
@@ -274,7 +308,7 @@ mod tests {
         bytes[7] = Scf::new(true, MicSize::Mic8, false).0; // SCF
         bytes[8..12].copy_from_slice(&42u32.to_be_bytes()); // frame counter
         bytes[12] = 0x70; // trace: delta=7, len=0
-        bytes[13] = 0x42; // region code: delta=4, len=2
+        bytes[13] = 0x42; // region: delta=4, len=2
         bytes[14] = 0x78;
         bytes[15] = 0x53;
         bytes[16] = 0xFF; // end marker
@@ -343,8 +377,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_blind_unicast_tracks_secinfo_range() {
-        // New layout: FCF | CHANNEL(2) | SECINFO(5) | 0xFF | ENC_DST_SRC(6) | payload(5) | MIC(4)
+    fn parse_group_unicast_tracks_secinfo_range() {
+        // New layout: FCF | GROUP(2) | SECINFO(5) | 0xFF | ENC_DST_SRC(6) | payload(5) | MIC(4)
         // 0xFF is required because body follows options
         let bytes = [
             0xF0, 0x7E, 0x5F, 0x80, 0x00, 0x00, 0x00, 0x05, 0xFF, 0xC3, 0xD4, 0x25, 0xA1, 0xB2,
@@ -374,14 +408,14 @@ mod tests {
         let src = PublicKey([0xA1; 32]);
         let hint = NodeHint([0xA1, 0xB2, 0x03]);
         let dst = NodeHint([0xC3, 0xD4, 0x25]);
-        let channel = crate::ChannelId([0x7E, 0x5F]);
+        let group = crate::GroupHint([0x7E, 0x5F]);
         let mut frames = Vec::new();
 
         let mut buf = [0u8; 255];
         let frame = PacketBuilder::new(&mut buf)
             .broadcast()
             .source_hint(hint)
-            .region_code([0x12, 0x34])
+            .regions(&crate::RegionList::one([0x12, 0x34]))
             .payload(b"hello")
             .build()
             .unwrap();
@@ -392,7 +426,7 @@ mod tests {
             .unicast(dst)
             .source_hint(hint)
             .frame_counter(9)
-            .region_code([0x12, 0x34])
+            .regions(&crate::RegionList::one([0x12, 0x34]))
             .encrypted()
             .mic_size(MicSize::Mic8)
             .payload(b"hello")
@@ -403,7 +437,7 @@ mod tests {
         for encrypted in [false, true] {
             for full in [false, true] {
                 let mut buf = [0u8; 255];
-                let builder = PacketBuilder::new(&mut buf).multicast(channel);
+                let builder = PacketBuilder::new(&mut buf).multicast(group);
                 let builder = if full {
                     builder.source_full(&src)
                 } else {
@@ -417,7 +451,7 @@ mod tests {
                 frames.push(frame.as_bytes().to_vec());
 
                 let mut buf = [0u8; 255];
-                let builder = PacketBuilder::new(&mut buf).blind_unicast(channel, dst);
+                let builder = PacketBuilder::new(&mut buf).group_unicast(group, dst);
                 let builder = if full {
                     builder.source_full(&src)
                 } else {
@@ -435,7 +469,7 @@ mod tests {
         let mut buf = [0u8; 255];
         let frame = PacketBuilder::new(&mut buf)
             .mac_ack([1, 2, 3, 4, 5, 6, 7, 8])
-            .region_code([0x12, 0x34])
+            .regions(&crate::RegionList::one([0x12, 0x34]))
             .build()
             .unwrap();
         frames.push(frame.to_vec());
@@ -465,7 +499,7 @@ mod tests {
 
     #[test]
     fn source_after_options_must_end_before_the_mic() {
-        // FCF | CHANNEL | SECINFO (unencrypted, 4-byte MIC) | MIC: no options
+        // FCF | GROUP | SECINFO (unencrypted, 4-byte MIC) | MIC: no options
         // and no end-of-options marker. A parser that bounded SRC by the
         // buffer instead of the MIC read the hint out of the MIC and reported
         // an inverted body range.
@@ -478,7 +512,7 @@ mod tests {
                 Err(crate::ParseError::Truncated)
             );
         }
-        let fcf = Fcf::new(PacketType::BlindUnicast, false, false).0;
+        let fcf = Fcf::new(PacketType::GroupUnicast, false, false).0;
         for encrypted in [false, true] {
             let scf = Scf::new(encrypted, MicSize::Mic4, false).0;
             let frame = [
@@ -524,10 +558,13 @@ mod tests {
         }
     }
 
-    fn aad_of(frame: &[u8], blind: Option<&crate::BlindAddr>) -> Vec<u8> {
+    fn aad_of(frame: &[u8], address_block: Option<&crate::AddressBlock>) -> Vec<u8> {
         let header = PacketHeader::parse(frame).unwrap();
         let mut aad = Vec::new();
-        feed_aad(&header, frame, blind, |chunk| aad.extend_from_slice(chunk)).unwrap();
+        feed_aad(&header, frame, address_block, |chunk| {
+            aad.extend_from_slice(chunk)
+        })
+        .unwrap();
         aad
     }
 
@@ -557,7 +594,7 @@ mod tests {
         let enc_scf = Scf::new(true, MicSize::Mic4, false).0;
         let mut buf = [0u8; 64];
         let a = PacketBuilder::new(&mut buf)
-            .multicast(crate::ChannelId([0x00, 0x14]))
+            .multicast(crate::GroupHint([0x00, 0x14]))
             .source_hint(NodeHint([0x00, 0x01, 0x5A]))
             .frame_counter(u32::from_be_bytes([0x33, enc_scf, 0x00, 0x00]))
             .salt(0x0007)
@@ -569,7 +606,7 @@ mod tests {
             .to_vec();
         let mut buf = [0u8; 64];
         let b = PacketBuilder::new(&mut buf)
-            .multicast(crate::ChannelId([fcf_free_scf, 0x33]))
+            .multicast(crate::GroupHint([fcf_free_scf, 0x33]))
             .source_hint(NodeHint([0x00, 0x01, 0x5A]))
             .frame_counter(0x0000_0007)
             .option(OptionNumber::Unknown(20), &[0x5A])
@@ -589,10 +626,10 @@ mod tests {
         let build = |encrypted: bool| {
             let mut buf = [0u8; 128];
             let builder = PacketBuilder::new(&mut buf)
-                .multicast(crate::ChannelId([0x7E, 0x5F]))
+                .multicast(crate::GroupHint([0x7E, 0x5F]))
                 .source_full(&src)
                 .frame_counter(9)
-                .region_code([0x12, 0x34])
+                .regions(&crate::RegionList::one([0x12, 0x34]))
                 .mic_size(MicSize::Mic8);
             let builder = if encrypted {
                 builder.encrypted()
@@ -622,17 +659,17 @@ mod tests {
     }
 
     #[test]
-    fn blind_unicast_aad_covers_plaintext_addresses_for_either_e() {
+    fn group_unicast_aad_covers_plaintext_addresses_for_either_e() {
         let src = PublicKey([0xA1; 32]);
         let dst = NodeHint([0xC3, 0xD4, 0x25]);
         let mut addr = [0u8; 35];
         addr[..3].copy_from_slice(&dst.0);
         addr[3..].copy_from_slice(&src.0);
-        let addr = crate::BlindAddr::from_plaintext(&addr).unwrap();
+        let addr = crate::AddressBlock::from_plaintext(&addr).unwrap();
         let build = |encrypted: bool| {
             let mut buf = [0u8; 128];
             let builder = PacketBuilder::new(&mut buf)
-                .blind_unicast(crate::ChannelId([0x7E, 0x5F]), dst)
+                .group_unicast(crate::GroupHint([0x7E, 0x5F]), dst)
                 .source_full(&src)
                 .frame_counter(5);
             let builder = if encrypted {
@@ -660,6 +697,9 @@ mod tests {
             feed_aad(&header, &plain, None, |_| {}),
             Err(crate::ParseError::MissingAddressBlock)
         );
-        assert_eq!(&plain[header.blind_addr_range().unwrap()], addr.as_bytes());
+        assert_eq!(
+            &plain[header.address_block_range().unwrap()],
+            addr.as_bytes()
+        );
     }
 }

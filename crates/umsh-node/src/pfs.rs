@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "software-crypto")]
 use core::cell::RefCell;
 
-use umsh_core::ChannelKey;
+use umsh_core::GroupKey;
 #[cfg(feature = "software-crypto")]
 use umsh_core::PayloadType;
 #[cfg(feature = "software-crypto")]
@@ -20,11 +20,24 @@ use crate::{
     MacCommand, SendToken,
     mac::MacBackend,
     mac_command,
-    node::{LocalNodeState, NodeError},
+    node::{LocalNodeState, NodeError, PfsEndReason, PfsPhase, PfsView, RetiredPfsView},
 };
 
+/// How many sessions with forward secrecy a node holds at once unless
+/// told otherwise ([`LocalNode::set_max_pfs_sessions`]). Each takes an
+/// identity slot in the MAC, beside the node's own.
+///
+/// [`LocalNode::set_max_pfs_sessions`]: crate::LocalNode::set_max_pfs_sessions
 #[cfg(feature = "software-crypto")]
-const DEFAULT_MAX_PFS_SESSIONS: usize = 4;
+pub const DEFAULT_MAX_PFS_SESSIONS: usize = 4;
+
+/// How many retired sessions are kept, apart from live ones. A retired
+/// session holds no keys, only the addresses its peer still sends under,
+/// and giving one up early leaves that peer sending into silence until it
+/// would have ended, so there is room for many more than there are live
+/// sessions.
+#[cfg(feature = "software-crypto")]
+const MAX_RETIRED_PFS_SESSIONS: usize = umsh_mac::DEFAULT_RETIRED;
 
 /// The MIC size of every frame sent under a PFS session, whatever the
 /// sender's options ask for.
@@ -77,7 +90,7 @@ pub(crate) const MAX_PFS_SESSION_MINUTES: u16 = 24 * 60;
 /// The lifetime a session with forward secrecy is asked for with, in
 /// minutes, when nothing narrower applies.
 #[cfg(feature = "software-crypto")]
-pub const DEFAULT_PFS_SESSION_MINUTES: u16 = 8 * 60;
+pub const DEFAULT_PFS_SESSION_MINUTES: u16 = 4 * 60;
 
 /// The lifetime this node holds a session to, given the duration a request
 /// or response named.
@@ -315,6 +328,20 @@ impl PfsSessionRecord {
     }
 }
 
+/// What [`PfsSessionManager::retire`] did.
+#[cfg(feature = "software-crypto")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retirement {
+    /// Retired, giving up the retired session under `evicted`, if any: its
+    /// address and its peer.
+    Retired {
+        evicted: Option<(PublicKey, PublicKey)>,
+    },
+    /// Not retired: a session with its peer is already known, or every
+    /// retired session kept ends later.
+    Refused,
+}
+
 /// How far ending a retired session with its peer has got.
 #[cfg(feature = "software-crypto")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,7 +357,9 @@ enum Closing {
 }
 
 /// A session this node can no longer use, kept until it would have ended so
-/// that the peer's traffic under it is recognized; see [`PfsSessionRecord`].
+/// that the peer's traffic under it is recognized: one lost to a reboot (see
+/// [`PfsSessionRecord`]), or one this node ended whose peer has not yet
+/// acknowledged the End.
 #[cfg(feature = "software-crypto")]
 #[derive(Debug)]
 pub(crate) struct RetiredPfsSession {
@@ -353,7 +382,8 @@ pub(crate) struct RetiredPfsSession {
 /// finds at its next step whether it was ended or replaced in the meantime.
 pub(crate) struct PfsSessionManager {
     sessions: Vec<PfsSession>,
-    /// Sessions lost to a reboot, held to the same capacity as live ones.
+    /// Sessions lost to a reboot or ended here and not yet acknowledged,
+    /// up to [`MAX_RETIRED_PFS_SESSIONS`].
     retired: Vec<RetiredPfsSession>,
     max_sessions: usize,
     /// Requests and responses refused because the ephemeral key they named
@@ -373,6 +403,9 @@ pub(crate) struct PfsSessionManager {
     stale_ends: u32,
     /// Sessions ended because sends under them went undelivered.
     undelivered_sessions: u32,
+    /// Retired sessions given up for want of room: each leaves its peer
+    /// sending under it, unanswered, until it would have ended.
+    evicted_retired: u32,
     /// The peers whose requests this node answered within
     /// [`PFS_REQUEST_INTERVAL_MS`], and when, oldest first.
     recent_requests: Vec<(PublicKey, u64)>,
@@ -403,6 +436,7 @@ impl PfsSessionManager {
             unwanted_responses: 0,
             stale_ends: 0,
             undelivered_sessions: 0,
+            evicted_retired: 0,
             recent_requests: Vec::new(),
             records_changed: false,
         }
@@ -451,29 +485,61 @@ impl PfsSessionManager {
         }
     }
 
-    /// Retire `record`, ending at `expires_ms`, unless a session with its
-    /// peer is already known or the table is full.
-    fn retire(&mut self, record: &PfsSessionRecord, expires_ms: u64) -> bool {
+    /// Retire the session with `peer` under `local_ephemeral` and
+    /// `peer_ephemeral`, ending at `expires_ms`, unless a session with
+    /// `peer` is already known.
+    ///
+    /// A full table gives up the retired session that ends soonest, this
+    /// one included: its peer stops sending under it soonest anyway.
+    /// Returns what was evicted for it, whose address the MAC should stop
+    /// watching.
+    fn retire(
+        &mut self,
+        peer: PublicKey,
+        local_ephemeral: PublicKey,
+        peer_ephemeral: PublicKey,
+        expires_ms: u64,
+    ) -> Retirement {
         let known = self
             .sessions
             .iter()
-            .any(|session| session.peer_long_term == record.peer)
+            .any(|session| session.peer_long_term == peer)
             || self
                 .retired
                 .iter()
-                .any(|retired| retired.peer_long_term == record.peer);
-        if known || self.retired.len() >= self.max_sessions {
-            return false;
+                .any(|retired| retired.peer_long_term == peer);
+        if known {
+            return Retirement::Refused;
+        }
+        let mut evicted = None;
+        if self.retired.len() >= MAX_RETIRED_PFS_SESSIONS {
+            let soonest = self
+                .retired
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, retired)| retired.expires_ms)
+                .map(|(index, retired)| (index, retired.expires_ms));
+            match soonest {
+                Some((index, soonest_ms)) if soonest_ms < expires_ms => {
+                    let gone = self.retired.swap_remove(index);
+                    evicted = Some((gone.local_ephemeral, gone.peer_long_term));
+                    self.evicted_retired = self.evicted_retired.saturating_add(1);
+                }
+                _ => {
+                    self.evicted_retired = self.evicted_retired.saturating_add(1);
+                    return Retirement::Refused;
+                }
+            }
         }
         self.retired.push(RetiredPfsSession {
-            peer_long_term: record.peer,
-            local_ephemeral: record.local_ephemeral,
-            peer_ephemeral: record.peer_ephemeral,
+            peer_long_term: peer,
+            local_ephemeral,
+            peer_ephemeral,
             expires_ms,
             closing: Closing::Idle,
         });
         self.records_changed = true;
-        true
+        Retirement::Retired { evicted }
     }
 
     /// Remove the retired session with `peer`, returning its local address.
@@ -504,16 +570,28 @@ impl PfsSessionManager {
 
     /// Begin closing the retired session under `address`, returning its
     /// peer, unless a close is already under way or done.
+    ///
+    /// Nor while this node's own request to that peer waits: an End sent
+    /// now would end the session that request opens, once answered.
     fn begin_close(&mut self, address: &PublicKey) -> Option<PublicKey> {
-        let retired = self
+        let index = self
             .retired
-            .iter_mut()
-            .find(|retired| retired.local_ephemeral == *address)?;
-        if retired.closing != Closing::Idle {
+            .iter()
+            .position(|retired| retired.local_ephemeral == *address)?;
+        let peer = self.retired[index].peer_long_term;
+        if self.retired[index].closing != Closing::Idle || self.is_pending(&peer) {
             return None;
         }
-        retired.closing = Closing::Sending;
-        Some(retired.peer_long_term)
+        self.retired[index].closing = Closing::Sending;
+        Some(peer)
+    }
+
+    /// The local address of the retired session with `peer`, if any.
+    fn retired_address(&self, peer: &PublicKey) -> Option<PublicKey> {
+        self.retired
+            .iter()
+            .find(|retired| retired.peer_long_term == *peer)
+            .map(|retired| retired.local_ephemeral)
     }
 
     /// Record what became of queueing the close for `address`: `Some`
@@ -554,6 +632,11 @@ impl PfsSessionManager {
             Closing::Idle
         };
         true
+    }
+
+    /// Hold at most `sessions` at once.
+    pub(crate) fn set_max_sessions(&mut self, sessions: usize) {
+        self.max_sessions = sessions;
     }
 
     /// Borrow the tracked sessions.
@@ -613,6 +696,11 @@ impl PfsSessionManager {
     /// undelivered.
     pub(crate) fn undelivered_sessions(&self) -> u32 {
         self.undelivered_sessions
+    }
+
+    /// How many retired sessions were given up for want of room.
+    pub(crate) fn evicted_retired(&self) -> u32 {
+        self.evicted_retired
     }
 
     /// Whether a request from `peer` naming `peer_ephemeral` crosses this
@@ -870,6 +958,47 @@ impl PfsSessionManager {
             .max_by_key(|session| session.state.has_keys())
     }
 
+    /// Where things stand with `peer` at `now_ms`.
+    pub(crate) fn view(&self, peer: &PublicKey, now_ms: u64) -> PfsView {
+        let phase = match self.status_of(peer) {
+            None => PfsPhase::None,
+            Some(session) => match (session.state, session.answered_minutes) {
+                (PfsState::Requested, None) => PfsPhase::Requested,
+                (PfsState::Requested | PfsState::Answered, Some(_)) => PfsPhase::Answered,
+                // A session is answered only with the lifetime it accepted.
+                (PfsState::Answered, None) => PfsPhase::Answered,
+                (PfsState::Active, answered) => PfsPhase::Active {
+                    remaining_ms: session.expires_ms.saturating_sub(now_ms),
+                    requested_here: answered.is_none(),
+                },
+            },
+        };
+        let retired = self
+            .retired
+            .iter()
+            .find(|retired| retired.peer_long_term == *peer)
+            .map(|retired| RetiredPfsView {
+                remaining_ms: retired.expires_ms.saturating_sub(now_ms),
+            });
+        PfsView { phase, retired }
+    }
+
+    /// [`Self::view`] for each peer with a session or a retired one.
+    pub(crate) fn views(&self, now_ms: u64) -> Vec<(PublicKey, PfsView)> {
+        let mut peers: Vec<PublicKey> = self
+            .sessions
+            .iter()
+            .map(|session| session.peer_long_term)
+            .chain(self.retired.iter().map(|retired| retired.peer_long_term))
+            .collect();
+        peers.sort_unstable_by_key(|peer| peer.0);
+        peers.dedup();
+        peers
+            .into_iter()
+            .map(|peer| (peer, self.view(&peer, now_ms)))
+            .collect()
+    }
+
     /// Remove a session held with `peer`, whether established or waiting.
     fn take_peer(&mut self, peer: &PublicKey) -> Option<PfsSession> {
         let index = self
@@ -1048,68 +1177,52 @@ pub(crate) async fn accept_request<M: MacBackend>(
         .borrow()
         .pfs
         .answer_to(&peer_long_term, &peer_ephemeral, now_ms);
-    if let Some((local_public, duration_minutes)) = answer {
-        // The response was lost, or the peer asked again before it arrived.
-        let sent = send_pfs_command(
+    let fresh = answer.is_none();
+    let (local_public, duration_minutes) = if let Some(existing) = answer {
+        existing
+    } else {
+        if !state
+            .borrow_mut()
+            .pfs
+            .admit_request(&peer_long_term, now_ms)
+        {
+            return Ok(false);
+        }
+        if !admit_peer_ephemeral(state, mac, parent, &peer_long_term, &peer_ephemeral).await {
+            return Ok(false);
+        }
+        // The accepted lifetime is what the response carries, so both sides hold
+        // the session to the same one.
+        let duration_minutes = session_minutes(duration_minutes);
+        begin_session(
+            state,
+            mac,
+            &peer_long_term,
+            duration_minutes,
+            true,
+            carriage.counter,
+        )
+        .await?;
+        let Some(local_public) = establish(
+            state,
             mac,
             parent,
             &peer_long_term,
-            carriage.channel,
-            &MacCommand::PfsSessionResponse {
-                ephemeral_key: local_public,
-                duration_minutes,
-            },
-            options,
+            peer_ephemeral,
+            duration_minutes,
+            carriage.counter,
         )
-        .await?;
-        if let Some(receipt) = sent {
-            state
-                .borrow_mut()
-                .pfs
-                .note_response(&local_public, SendToken::new(parent, receipt));
-        }
-        return Ok(false);
-    }
-    if !state
-        .borrow_mut()
-        .pfs
-        .admit_request(&peer_long_term, now_ms)
-    {
-        return Ok(false);
-    }
-    if !admit_peer_ephemeral(state, mac, parent, &peer_long_term, &peer_ephemeral).await {
-        return Ok(false);
-    }
-    // The accepted lifetime is what the response carries, so both sides hold
-    // the session to the same one.
-    let duration_minutes = session_minutes(duration_minutes);
-    begin_session(
-        state,
-        mac,
-        &peer_long_term,
-        duration_minutes,
-        true,
-        carriage.counter,
-    )
-    .await?;
-    let Some(local_public) = establish(
-        state,
-        mac,
-        parent,
-        &peer_long_term,
-        peer_ephemeral,
-        duration_minutes,
-        carriage.counter,
-    )
-    .await?
-    else {
-        return Ok(false);
+        .await?
+        else {
+            return Ok(false);
+        };
+        (local_public, duration_minutes)
     };
     let sent = send_pfs_command(
         mac,
         parent,
         &peer_long_term,
-        carriage.channel,
+        carriage.group,
         &MacCommand::PfsSessionResponse {
             ephemeral_key: local_public,
             duration_minutes,
@@ -1120,7 +1233,9 @@ pub(crate) async fn accept_request<M: MacBackend>(
     let sent = match sent {
         Ok(sent) => sent,
         Err(error) => {
-            abandon(state, mac, &local_public).await;
+            if fresh {
+                abandon(state, mac, &local_public).await;
+            }
             return Err(error);
         }
     };
@@ -1130,8 +1245,10 @@ pub(crate) async fn accept_request<M: MacBackend>(
             .pfs
             .note_response(&local_public, SendToken::new(parent, receipt));
     }
-    state.pfs.note_answered(&peer_long_term, now_ms);
-    Ok(true)
+    if fresh {
+        state.pfs.note_answered(&peer_long_term, now_ms);
+    }
+    Ok(fresh)
 }
 
 /// Accept an inbound PFS response for an existing request, and report whether
@@ -1168,7 +1285,7 @@ pub(crate) async fn accept_response<M: MacBackend>(
                 mac,
                 parent,
                 &peer_long_term,
-                carriage.channel,
+                carriage.group,
                 &MacCommand::EndPfsSession,
                 options,
             )
@@ -1193,7 +1310,7 @@ pub(crate) async fn accept_response<M: MacBackend>(
 }
 
 /// Take an inbound End from `from`, and return the peer whose session it
-/// ended, if any. Which held session that is, if any, is
+/// ended, if any, and why. Which held session that is, if any, is
 /// [`PfsSessionManager::end_target`]'s to judge. A session this node lost
 /// to a reboot, and keeps only as a retired record, ends too: the peer's
 /// End is what says it is over.
@@ -1203,7 +1320,7 @@ pub(crate) async fn accept_end<M: MacBackend>(
     mac: &M,
     from: &PublicKey,
     carriage: Carriage,
-) -> Option<PublicKey> {
+) -> Option<(PublicKey, PfsEndReason)> {
     let session = {
         let mut state = state.borrow_mut();
         state
@@ -1214,15 +1331,19 @@ pub(crate) async fn accept_end<M: MacBackend>(
     if let Some(session) = session {
         let peer = session.peer_long_term;
         release(state, mac, session).await;
-        return Some(peer);
+        return Some((peer, PfsEndReason::EndedByPeer));
     }
     let address = state.borrow_mut().pfs.take_retired_peer(from)?;
-    let _ = mac.forget_retired_address(&address).await;
-    Some(*from)
+    forget_retired_session(mac, &address, from).await;
+    Some((*from, PfsEndReason::Retired))
 }
 
 /// End the session held with `peer`, and any request waiting to replace
 /// it, and optionally notify the peer.
+///
+/// A notified peer holds its half until the End reaches it, so the session
+/// is retired, and closed as a retired one is: kept until the End is
+/// acknowledged, and sent again when the peer's traffic under it arrives.
 #[cfg(feature = "software-crypto")]
 pub(crate) async fn end_session<M: MacBackend>(
     state: &RefCell<LocalNodeState>,
@@ -1232,25 +1353,43 @@ pub(crate) async fn end_session<M: MacBackend>(
     notify_peer: bool,
     options: &SendOptions,
 ) -> Result<bool, NodeError<M>> {
-    let mut held = false;
-    loop {
-        let session = state.borrow_mut().pfs.take_peer(peer);
-        let Some(session) = session else { break };
-        held = true;
-        release(state, mac, session).await;
+    let mut taken = Vec::new();
+    while let Some(session) = state.borrow_mut().pfs.take_peer(peer) {
+        taken.push(session);
+    }
+    let held = !taken.is_empty();
+    // The active session is the one the peer's traffic goes under.
+    taken.sort_by_key(|session| session.state != PfsState::Active);
+    let mut retired = None;
+    for session in taken {
+        if notify_peer && retired.is_none() {
+            retired = release_and_retire(state, mac, parent, session).await;
+        } else {
+            release(state, mac, session).await;
+        }
     }
     if held {
         state.borrow_mut().pfs.reopen_requests(peer);
+        // A request ended while an earlier session waits retired: the End
+        // closes that one.
+        if notify_peer && retired.is_none() {
+            retired = state.borrow().pfs.retired_address(peer);
+        }
     } else {
-        // A session lost to a reboot ends the same way, and the peer's
-        // End is what tells a node its retired session is over.
-        let retired = state.borrow_mut().pfs.take_retired_peer(peer);
+        // A session lost to a reboot is closed as its traffic closes it:
+        // kept until the peer acknowledges the End.
+        let retired = state.borrow().pfs.retired_address(peer);
         let Some(address) = retired else {
             return Err(NodeError::PfsSessionMissing);
         };
-        let _ = mac.forget_retired_address(&address).await;
+        if notify_peer {
+            close_retired(state, mac, parent, &address, options).await;
+        }
+        return Ok(true);
     }
-    if notify_peer {
+    if let Some(address) = retired {
+        close_retired(state, mac, parent, &address, options).await;
+    } else if notify_peer {
         send_pfs_command(mac, parent, peer, None, &MacCommand::EndPfsSession, options).await?;
     }
     Ok(true)
@@ -1268,19 +1407,25 @@ pub(crate) async fn end_undelivered<M: MacBackend>(
 ) -> Option<PublicKey> {
     let session = state.borrow_mut().pfs.take_undelivered(local_ephemeral)?;
     let peer = session.peer_long_term;
-    release(state, mac, session).await;
+    let retired = release_and_retire(state, mac, parent, session).await;
     state.borrow_mut().pfs.reopen_requests(&peer);
-    // Best effort: a peer that still holds its half hears it under the
-    // long-term keys, if the trouble was the session's alone.
-    let _ = send_pfs_command(
-        mac,
-        parent,
-        &peer,
-        None,
-        &MacCommand::EndPfsSession,
-        options,
-    )
-    .await;
+    // A peer that still holds its half hears the End under the long-term
+    // keys, if the trouble was the session's alone; if it does not, its
+    // next frame under the session asks again.
+    match retired {
+        Some(address) => close_retired(state, mac, parent, &address, options).await,
+        None => {
+            let _ = send_pfs_command(
+                mac,
+                parent,
+                &peer,
+                None,
+                &MacCommand::EndPfsSession,
+                options,
+            )
+            .await;
+        }
+    }
     Some(peer)
 }
 
@@ -1301,6 +1446,90 @@ pub(crate) async fn expire_sessions<M: MacBackend>(
     }
 }
 
+/// Retire the session with `peer` under `local_ephemeral` and
+/// `peer_ephemeral`, until `expires_ms`, and have the MAC recognize its
+/// traffic. Reports whether it was retired: not when a session with `peer`
+/// is already known, every retired session kept ends later, or the MAC has
+/// no room for it.
+#[cfg(feature = "software-crypto")]
+async fn retire<M: MacBackend>(
+    state: &RefCell<LocalNodeState>,
+    mac: &M,
+    parent: LocalIdentityId,
+    peer: PublicKey,
+    local_ephemeral: PublicKey,
+    peer_ephemeral: PublicKey,
+    expires_ms: u64,
+) -> bool {
+    let retirement =
+        state
+            .borrow_mut()
+            .pfs
+            .retire(peer, local_ephemeral, peer_ephemeral, expires_ms);
+    let Retirement::Retired { evicted } = retirement else {
+        return false;
+    };
+    if let Some((address, evicted_peer)) = evicted {
+        forget_retired_session(mac, &address, &evicted_peer).await;
+    }
+    // Held for the retired session's life, as for an active one's: the
+    // peer still holding its half ends it by hint, and the End this node
+    // sends goes to it.
+    if mac.hold_peer(peer, PeerHolder::Session).await.is_err() {
+        let _ = state.borrow_mut().pfs.take_retired_peer(&peer);
+        return false;
+    }
+    if !mac
+        .watch_retired_address(parent, local_ephemeral, peer_ephemeral)
+        .await
+    {
+        let _ = state.borrow_mut().pfs.take_retired_peer(&peer);
+        let _ = mac.release_peer(&peer, PeerHolder::Session).await;
+        return false;
+    }
+    true
+}
+
+/// Stop answering to the address of a retired session with `peer` that
+/// left the table, and give back its hold on the peer's key.
+#[cfg(feature = "software-crypto")]
+async fn forget_retired_session<M: MacBackend>(mac: &M, address: &PublicKey, peer: &PublicKey) {
+    let _ = mac.forget_retired_address(address).await;
+    let _ = mac.release_peer(peer, PeerHolder::Session).await;
+}
+
+/// Release `session`, which this node is ending, and retire it if it held
+/// keys: its peer holds its half until the End reaches it, and goes on
+/// sending under it. Returns the retired session's local address, to close
+/// it from.
+#[cfg(feature = "software-crypto")]
+async fn release_and_retire<M: MacBackend>(
+    state: &RefCell<LocalNodeState>,
+    mac: &M,
+    parent: LocalIdentityId,
+    session: PfsSession,
+) -> Option<PublicKey> {
+    let keyed = session.state.has_keys().then_some((
+        session.peer_long_term,
+        session.local_ephemeral,
+        session.peer_ephemeral,
+        session.expires_ms,
+    ));
+    release(state, mac, session).await;
+    let (peer, local_ephemeral, peer_ephemeral, expires_ms) = keyed?;
+    retire(
+        state,
+        mac,
+        parent,
+        peer,
+        local_ephemeral,
+        peer_ephemeral,
+        expires_ms,
+    )
+    .await
+    .then_some(local_ephemeral)
+}
+
 /// Retire the sessions `records` describe: this node lost their keys, but
 /// recognizes the traffic their peers go on sending under them. A record
 /// with nothing left of its session, or with a peer a session is already
@@ -1319,17 +1548,16 @@ pub(crate) async fn restore_records<M: MacBackend>(
         if remaining_ms == 0 {
             continue;
         }
-        let retired = state
-            .borrow_mut()
-            .pfs
-            .retire(record, now_ms.saturating_add(remaining_ms));
-        if retired
-            && !mac
-                .watch_retired_address(parent, record.local_ephemeral, record.peer_ephemeral)
-                .await
-        {
-            let _ = state.borrow_mut().pfs.take_retired_peer(&record.peer);
-        }
+        retire(
+            state,
+            mac,
+            parent,
+            record.peer,
+            record.local_ephemeral,
+            record.peer_ephemeral,
+            now_ms.saturating_add(remaining_ms),
+        )
+        .await;
     }
     // Whatever was dropped is gone from the records too.
     let next = {
@@ -1356,11 +1584,10 @@ pub(crate) async fn close_retired<M: MacBackend>(
     let Some(peer) = state.borrow_mut().pfs.begin_close(address) else {
         return;
     };
-    // The peer may be nobody this run has spoken to yet.
-    if mac.add_peer(peer).await.is_err() {
-        state.borrow_mut().pfs.close_queued(address, false, None);
-        return;
-    }
+    // Only the acknowledgment says the peer dropped its half.
+    // The retired session holds the peer's key, so it can be sent to
+    // without making it a contact.
+    let options = &options.clone().with_ack_requested(true);
     let (sent, token) = match send_pfs_command(
         mac,
         parent,
@@ -1391,7 +1618,7 @@ pub(crate) async fn settle_retired<M: MacBackend>(
         let Some((address, peer, acknowledged)) = finished else {
             return closed;
         };
-        let _ = mac.forget_retired_address(&address).await;
+        forget_retired_session(mac, &address, &peer).await;
         if acknowledged {
             closed.push(peer);
         }
@@ -1435,12 +1662,22 @@ async fn begin_session<M: MacBackend>(
     })?;
     // A request nobody answers has to be noticed on a quiet radio.
     mac.wake_by(request_deadline_ms).await;
-    // A new session with the peer replaces a retired one too.
-    let retired = state.borrow_mut().pfs.take_retired_peer(peer);
-    if let Some(address) = retired {
-        let _ = mac.forget_retired_address(&address).await;
+    // The peer asking for a new session shows it dropped the retired one.
+    // This node's own request replaces it only once established.
+    if answering {
+        forget_retired(state, mac, peer).await;
     }
     Ok(local_public)
+}
+
+/// Drop the retired session with `peer`, if any, and stop answering to its
+/// address.
+#[cfg(feature = "software-crypto")]
+async fn forget_retired<M: MacBackend>(state: &RefCell<LocalNodeState>, mac: &M, peer: &PublicKey) {
+    let retired = state.borrow_mut().pfs.take_retired_peer(peer);
+    if let Some(address) = retired {
+        forget_retired_session(mac, &address, peer).await;
+    }
 }
 
 /// Activate the session waiting with `peer`, and return its local key, or
@@ -1474,6 +1711,7 @@ async fn establish<M: MacBackend>(
         state,
         mac,
         parent,
+        *peer,
         local_ephemeral,
         peer_ephemeral,
         duration_minutes,
@@ -1491,10 +1729,12 @@ async fn establish<M: MacBackend>(
         .pfs
         .activate(peer_ephemeral, &active, handshake_counter)
     {
+        // A new session with the peer replaces a retired one.
+        forget_retired(state, mac, peer).await;
         return Ok(Some(local_public));
     }
     let _ = mac.remove_ephemeral(active.local_ephemeral_id).await;
-    let _ = mac.release_peer(&peer_ephemeral, PeerHolder::Session).await;
+    release_session_peers(mac, peer, &peer_ephemeral).await;
     Ok(None)
 }
 
@@ -1547,16 +1787,44 @@ async fn abandon<M: MacBackend>(
 }
 
 /// Give back what a session removed from the table holds in the MAC: its
-/// local identity and its hold on the peer slot under the peer's ephemeral
-/// key. A contact the application added under that key since keeps the slot.
+/// local identity and its holds on the peer's slots (see
+/// [`hold_session_peers`]). A contact the application added under either
+/// key keeps its slot.
 #[cfg(feature = "software-crypto")]
 async fn release<M: MacBackend>(state: &RefCell<LocalNodeState>, mac: &M, session: PfsSession) {
     if session.state.has_keys() {
         LocalNodeState::remove_session_identity(state, mac, session.local_ephemeral_id).await;
-        let _ = mac
-            .release_peer(&session.peer_ephemeral, PeerHolder::Session)
-            .await;
+        release_session_peers(mac, &session.peer_long_term, &session.peer_ephemeral).await;
     }
+}
+
+/// Hold the peer's slots for a session's life: under its ephemeral key,
+/// which the session's traffic comes from, and under its long-term key,
+/// which the handshake and the End come from by hint. Forgetting the
+/// contact meanwhile leaves the End resolvable.
+#[cfg(feature = "software-crypto")]
+async fn hold_session_peers<M: MacBackend>(
+    mac: &M,
+    peer: PublicKey,
+    peer_ephemeral: PublicKey,
+) -> Result<(), NodeError<M>> {
+    mac.hold_peer(peer, PeerHolder::Session).await?;
+    if let Err(error) = mac.hold_peer(peer_ephemeral, PeerHolder::Session).await {
+        let _ = mac.release_peer(&peer, PeerHolder::Session).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Give back the holds [`hold_session_peers`] took.
+#[cfg(feature = "software-crypto")]
+async fn release_session_peers<M: MacBackend>(
+    mac: &M,
+    peer: &PublicKey,
+    peer_ephemeral: &PublicKey,
+) {
+    let _ = mac.release_peer(peer_ephemeral, PeerHolder::Session).await;
+    let _ = mac.release_peer(peer, PeerHolder::Session).await;
 }
 
 #[cfg(feature = "software-crypto")]
@@ -1571,14 +1839,19 @@ async fn activate_identity<M: MacBackend>(
     state: &RefCell<LocalNodeState>,
     mac: &M,
     parent: LocalIdentityId,
+    peer: PublicKey,
     local_ephemeral: SoftwareIdentity,
     peer_ephemeral: PublicKey,
     duration_minutes: u16,
 ) -> Result<ActivatedPfsIdentity, NodeError<M>> {
-    let _peer_id = mac.hold_peer(peer_ephemeral, PeerHolder::Session).await?;
+    hold_session_peers(mac, peer, peer_ephemeral).await?;
     let local_public = *local_ephemeral.public_key();
+    let session_peer = umsh_mac::PfsSessionPeer {
+        long_term: peer,
+        ephemeral: peer_ephemeral,
+    };
     let registered = mac
-        .register_ephemeral(parent, local_ephemeral.clone())
+        .register_ephemeral(parent, local_ephemeral.clone(), session_peer)
         .await;
     // A closed contact exchange still awaiting its last acknowledgments
     // never keeps a session from being established.
@@ -1586,14 +1859,15 @@ async fn activate_identity<M: MacBackend>(
         Err(crate::mac::MacBackendError::Capacity(_))
             if LocalNodeState::give_way_from_retiring_meets(state, mac).await =>
         {
-            mac.register_ephemeral(parent, local_ephemeral).await
+            mac.register_ephemeral(parent, local_ephemeral, session_peer)
+                .await
         }
         registered => registered,
     };
     let local_ephemeral_id = match registered {
         Ok(id) => id,
         Err(error) => {
-            let _ = mac.release_peer(&peer_ephemeral, PeerHolder::Session).await;
+            release_session_peers(mac, &peer, &peer_ephemeral).await;
             return Err(error.into());
         }
     };
@@ -1606,31 +1880,39 @@ async fn activate_identity<M: MacBackend>(
 }
 
 #[cfg(feature = "software-crypto")]
-/// Send one PFS control command.
+/// Send one PFS control command, naming this node by hint whatever
+/// `options` say. A session is opened only between contacts, and a node
+/// holds the long-term key of a peer it holds a session with until the
+/// session ends, so the peer can resolve the hint; one that could not
+/// would refuse the request anyway. A full key would only put the
+/// long-term key on the air in the clear.
 ///
-/// `channel` carries the response-carriage rule: it is `Some` when this
-/// command answers a request that arrived as a blind unicast, and the answer
-/// stays on that channel rather than naming both parties in the clear.
+/// `group` carries the response-carriage rule: it is `Some` when this
+/// command answers a request that arrived as a group unicast, and the answer
+/// stays on that group rather than naming both parties in the clear.
 async fn send_pfs_command<M: MacBackend>(
     mac: &M,
     from: LocalIdentityId,
     peer: &PublicKey,
-    channel: Option<ChannelKey>,
+    group: Option<GroupKey>,
     command: &MacCommand<'_>,
     options: &SendOptions,
 ) -> Result<Option<SendReceipt>, NodeError<M>> {
-    let mut body = [0u8; 80];
-    let len = mac_command::encode(command, &mut body)?;
-    let mut payload = Vec::with_capacity(len + 1);
-    payload.push(PayloadType::MacCommand as u8);
-    payload.extend_from_slice(&body[..len]);
-    match channel {
-        Some(channel) => mac
-            .send_blind_unicast(from, peer, &channel, &payload, options)
+    let options = &SendOptions {
+        full_source: false,
+        ..options.clone()
+    };
+    let mut frame = [0u8; 1 + 1 + 32 + 2];
+    frame[0] = PayloadType::MacCommand as u8;
+    let len = mac_command::encode(command, &mut frame[1..])?;
+    let payload = &frame[..1 + len];
+    match group {
+        Some(group) => mac
+            .send_group_unicast(from, peer, &group, payload, options)
             .await
             .map_err(Into::into),
         None => mac
-            .send_unicast(from, peer, &payload, options)
+            .send_unicast(from, peer, payload, options)
             .await
             .map_err(Into::into),
     }

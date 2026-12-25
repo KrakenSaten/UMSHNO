@@ -43,13 +43,15 @@ pub static CLOCK: Clocks = Clocks;
 /// The device the window stands for: a communicator whose radio is an IP
 /// multicast group, named `name` until it is given a name of its own.
 ///
-/// The group is its PHY, so the PHY starts on. Its node can repeat, but a
-/// node whose only medium is the group should not, so forwarding starts
-/// off as it does on every board.
+/// The multicast group is its PHY, so the PHY starts on. Its node can
+/// repeat, but a node whose only medium is that group should not, so
+/// forwarding starts off as it does on every board.
 pub fn config(name: &'static str) -> SessionConfig {
     SessionConfig {
         dev_version: concat!("host-communicator/", env!("CARGO_PKG_VERSION")),
         dev_model: None,
+        reset_detail: None,
+        panic_message: None,
         default_device_name: name,
         mtu: 255,
         tx_preamble_symbols: 32,

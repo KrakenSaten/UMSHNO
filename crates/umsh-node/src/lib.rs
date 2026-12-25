@@ -9,7 +9,7 @@
 //! `umsh-node` sits between the radio-facing MAC coordinator in `umsh-mac` and the
 //! application. Where `umsh-mac` thinks in raw frames, keys, replay windows, and transmit
 //! queues, `umsh-node` provides composable abstractions for sending and receiving messages,
-//! tracking in-flight sends, and managing channel membership.
+//! tracking in-flight sends, and managing group membership.
 //!
 //! The receive boundary is intentionally low-level: raw subscriptions get a
 //! [`ReceivedPacketRef`] that stays close to the accepted on-wire packet. Payload-specific
@@ -24,7 +24,7 @@
 //! ```text
 //! ┌──────────────────────────────────────────────────────────────┐
 //! │  Application                                                 │
-//! │  Host · LocalNode · PeerConnection · BoundChannel            │
+//! │  Host · LocalNode · PeerConnection · BoundGroup              │
 //! ┌──────────────────────┴───────────────────────────────────────┐
 //! │  Host                                                        │
 //! │    ├── drives the shared MAC/runtime event loop              │
@@ -49,8 +49,8 @@
 //!   inbound traffic to the right [`LocalNode`].
 //! - [`LocalNode`]—per-identity application handle. Implements [`Transport`] (unicast /
 //!   broadcast), owns PFS state, and exposes raw packet plus control-side subscriptions.
-//! - [`BoundChannel`]—a channel bound to a `LocalNode`. Implements [`Transport`]
-//!   (blind unicast / multicast). Available with the `software-crypto` feature.
+//! - [`BoundGroup`]—a group bound to a `LocalNode`. Implements [`Transport`]
+//!   (group unicast / multicast). Available with the `software-crypto` feature.
 //! - [`PeerConnection`]—relationship with one remote peer, generic over transport context,
 //!   with peer-scoped callback subscriptions.
 //! - [`Transport`]—shared send interface (`send` / `send_all`).
@@ -146,9 +146,9 @@ extern crate alloc;
 mod app_error;
 mod app_payload;
 mod app_util;
-#[cfg(feature = "software-crypto")]
-mod channel;
 mod dispatch;
+#[cfg(feature = "software-crypto")]
+mod group;
 mod host;
 mod identity;
 pub mod identity_responder;
@@ -162,6 +162,7 @@ mod peer;
 pub mod peer_repeaters;
 #[cfg(feature = "software-crypto")]
 mod pfs;
+pub mod ping_path;
 mod receive;
 mod ticket;
 mod transport;
@@ -171,29 +172,34 @@ pub use app_payload::{
     expect_payload_type, parse_mac_command_payload, parse_node_identity_payload, split_payload_type,
 };
 #[cfg(feature = "software-crypto")]
-pub use channel::Channel;
+pub use group::Group;
 pub use host::{Host, HostError, IdentityUpdate, identity_heard_directly, identity_is_trustworthy};
 pub use identity::{IdentitySignature, NodeCapabilities, NodeIdentityPayload, NodeRole, forwards};
 pub use identity_responder::{
     IdentityRequestContext, NodeIdentityProfile, RespondDecision, default_respond_policy,
     never_respond_policy,
 };
-pub use mac::{MacBackend, MacBackendError};
+pub use mac::{MacBackend, MacBackendError, MacSendError};
 pub use mac_command::OwnedMacCommand;
 pub use mac_command::{CommandId, MacCommand};
 #[cfg(feature = "software-crypto")]
-pub use node::BoundChannel;
+pub use node::BoundGroup;
+pub use node::{
+    DISCOVERY_COOLDOWN_MS, ForwardLeg, IdentityFilter, LocalNode, NodeError, PfsEndReason,
+    PfsFailure, PongMetadata, Subscription,
+};
 #[cfg(feature = "software-crypto")]
-pub use node::PfsStatus;
-pub use node::{IdentityFilter, LocalNode, NodeError, PfsFailure, PongMetadata, Subscription};
+pub use node::{PfsPhase, PfsStatus, PfsView, RetiredPfsView};
 pub use peer::{PING_MIC_SIZE, PeerConnection};
 pub use peer_repeaters::{
     MAX_PEER_REPEATERS, MergedPeerRepeater, PeerRepeaterRecord, PeerRepeaterTable,
 };
 #[cfg(feature = "software-crypto")]
-pub use pfs::{DEFAULT_PFS_SESSION_MINUTES, PFS_MIC_SIZE, PfsSessionRecord};
+pub use pfs::{
+    DEFAULT_MAX_PFS_SESSIONS, DEFAULT_PFS_SESSION_MINUTES, PFS_MIC_SIZE, PfsSessionRecord,
+};
 pub use receive::{
-    ChannelInfoRef, PacketFamily, ReceivedPacketRef, RepeaterHints, RxAcceptance, RxMetadata,
+    GroupInfoRef, PacketFamily, ReceivedPacketRef, RepeaterHints, RxAcceptance, RxMetadata,
     SignatureStatus, Snr,
 };
 pub use ticket::{MAX_TALLIED_REPEATERS, RepeatTally, SendProgressTicket, SendToken};
@@ -231,7 +237,7 @@ mod tests {
     #[cfg(feature = "software-crypto")]
     use crate::{MacBackend, MacBackendError, OwnedMacCommand, PfsSessionRecord, SendToken};
     #[cfg(feature = "software-crypto")]
-    use umsh_core::ChannelKey;
+    use umsh_core::GroupKey;
     #[cfg(feature = "software-crypto")]
     use umsh_text::OwnedTextMessage;
     #[cfg(feature = "software-crypto")]
@@ -278,17 +284,17 @@ mod tests {
 
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn leaving_a_channel_unregisters_its_key_from_the_mac() {
+    fn leaving_a_group_unregisters_its_key_from_the_mac() {
         let mac = FakeMac::new(Vec::new());
         let node = test_node(mac.clone());
-        let channel = crate::Channel::private(umsh_core::ChannelKey([0x11; 32]), "trail");
+        let group = crate::Group::private(umsh_core::GroupKey([0x11; 32]), "trail");
 
-        block_on_ready(node.join(&channel)).unwrap();
-        assert!(mac.holds_channel(channel.key()));
+        block_on_ready(node.join(&group)).unwrap();
+        assert!(mac.holds_group(group.key()));
 
-        block_on_ready(node.leave(&channel)).unwrap();
-        assert!(!mac.holds_channel(channel.key()));
-        assert!(node.bound_channel(&channel).is_none());
+        block_on_ready(node.leave(&group)).unwrap();
+        assert!(!mac.holds_group(group.key()));
+        assert!(node.bound_group(&group).is_none());
     }
 
     #[cfg(feature = "software-crypto")]
@@ -296,32 +302,32 @@ mod tests {
     fn rejoining_after_leave_re_registers_the_key_with_the_mac() {
         let mac = FakeMac::new(Vec::new());
         let node = test_node(mac.clone());
-        let channel = crate::Channel::private(umsh_core::ChannelKey([0x22; 32]), "camp");
+        let group = crate::Group::private(umsh_core::GroupKey([0x22; 32]), "camp");
 
-        let first = block_on_ready(node.join(&channel)).unwrap();
-        block_on_ready(node.leave(&channel)).unwrap();
-        let second = block_on_ready(node.join(&channel)).unwrap();
+        let first = block_on_ready(node.join(&group)).unwrap();
+        block_on_ready(node.leave(&group)).unwrap();
+        let second = block_on_ready(node.join(&group)).unwrap();
 
         // The key is back in the MAC, the fresh handle is live, and the stale
         // one from before the leave is not.
-        assert!(mac.holds_channel(channel.key()));
+        assert!(mac.holds_group(group.key()));
         assert!(second.is_active());
         assert!(!first.is_active());
     }
 
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn leaving_a_channel_that_was_never_joined_is_a_no_op() {
+    fn leaving_a_group_that_was_never_joined_is_a_no_op() {
         let mac = FakeMac::new(Vec::new());
         let node = test_node(mac.clone());
-        let joined = crate::Channel::private(umsh_core::ChannelKey([0x33; 32]), "joined");
-        let stranger = crate::Channel::private(umsh_core::ChannelKey([0x44; 32]), "stranger");
+        let joined = crate::Group::private(umsh_core::GroupKey([0x33; 32]), "joined");
+        let stranger = crate::Group::private(umsh_core::GroupKey([0x44; 32]), "stranger");
 
         block_on_ready(node.join(&joined)).unwrap();
         block_on_ready(node.leave(&stranger)).unwrap();
 
-        assert!(mac.holds_channel(joined.key()));
-        assert!(node.bound_channel(&joined).is_some());
+        assert!(mac.holds_group(joined.key()));
+        assert!(node.bound_group(&joined).is_some());
     }
 
     #[cfg(feature = "software-crypto")]
@@ -550,14 +556,14 @@ mod tests {
             .with_mic_size(MicSize::Mic4)
             .with_trace()
             .with_flood_hops(3)
-            .with_region_code([0x78, 0x53]);
+            .with_regions(umsh_core::RegionList::one([0x78, 0x53]));
         block_on_ready(peer_connection.ping(6, &options)).unwrap();
 
         let sent = mac.take_unicasts().pop().expect("ping send");
         assert_eq!(sent.options.mic_size, MicSize::Mic4);
         assert!(sent.options.trace);
         assert_eq!(sent.options.flood_hops, Some(3));
-        assert_eq!(sent.options.region_code, Some([0x78, 0x53]));
+        assert_eq!(sent.options.regions.as_slice(), [[0x78, 0x53]]);
         assert!(sent.options.ack_requested, "the ack is the answer");
         assert!(sent.options.reachability_test);
         let mut no_op = vec![umsh_core::PayloadType::MacCommand as u8, 9];
@@ -634,6 +640,15 @@ mod tests {
         )
     }
 
+    /// How a directly heard acknowledgment of a first send came back.
+    #[cfg(feature = "software-crypto")]
+    fn direct_answer() -> crate::node::PingAnswer<'static> {
+        crate::node::PingAnswer {
+            hop_count: Some(1),
+            ..Default::default()
+        }
+    }
+
     /// The acknowledgment of the send `receipt` names, heard directly at
     /// `received_at_ms`.
     #[cfg(feature = "software-crypto")]
@@ -641,24 +656,26 @@ mod tests {
         MacEventRef::AckReceived {
             peer,
             receipt: SendReceipt(receipt),
-            via_route_retry: false,
+            route_retry: 0,
+            flooded: false,
             rx: heard_at(received_at_ms),
             hop_count: Some(1),
             trace: None,
+            report: None,
         }
     }
 
-    /// A peer reached through a channel pings over that channel. The ping is
-    /// measuring the path the channel's traffic takes, so it has to be carried
+    /// A peer reached through a group pings over that group. The ping is
+    /// measuring the path the group's traffic takes, so it has to be carried
     /// the same way—and its acknowledgment answers it just as a unicast
     /// ping's would.
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn ping_over_a_bound_channel_sends_a_blind_unicast() {
+    fn ping_over_a_bound_group_sends_a_group_unicast() {
         let mac = FakeMac::new(vec![[0x3c; 32]]);
         let node = test_node(mac.clone());
-        let channel = crate::Channel::private(umsh_core::ChannelKey([0x66; 32]), "trail");
-        let bound = block_on_ready(node.join(&channel)).unwrap();
+        let group = crate::Group::private(umsh_core::GroupKey([0x66; 32]), "trail");
+        let bound = block_on_ready(node.join(&group)).unwrap();
 
         let peer = PublicKey([0x55; 32]);
         let pongs = Rc::new(RefCell::new(Vec::new()));
@@ -672,9 +689,9 @@ mod tests {
 
         let sent = mac.take_unicasts().pop().expect("ping send");
         assert_eq!(
-            sent.channel,
-            Some(*channel.key()),
-            "a channel-bound ping goes out blind on that channel"
+            sent.group,
+            Some(*group.key()),
+            "a group-bound ping goes out as a group unicast on that group"
         );
         assert!(sent.options.ack_requested, "the ack is the answer");
 
@@ -682,9 +699,7 @@ mod tests {
             ticket.token().unwrap(),
             1_250,
             &heard_at(1_250),
-            Some(1),
-            None,
-            false,
+            direct_answer(),
         );
         assert!(answered);
         assert_eq!(pongs.borrow().as_slice(), &[250]);
@@ -722,11 +737,11 @@ mod tests {
         );
 
         assert!(
-            !node.resolve_ping(old, 1_250, &heard_at(1_250), Some(1), None, false),
+            !node.resolve_ping(old, 1_250, &heard_at(1_250), direct_answer()),
             "the canceled ping's answer is ignored"
         );
         assert!(pongs.borrow().is_empty());
-        assert!(node.resolve_ping(new, 1_250, &heard_at(1_250), Some(1), None, false));
+        assert!(node.resolve_ping(new, 1_250, &heard_at(1_250), direct_answer()));
         assert_eq!(pongs.borrow().len(), 1, "the new ping is answered");
         assert!(!node.fail_ping(old) && !node.fail_ping(new));
         assert_eq!(*timeouts.borrow(), 0, "neither ping is left to time out");
@@ -761,9 +776,11 @@ mod tests {
                 ticket.token().unwrap(),
                 1_250,
                 &heard_at(1_250),
-                Some(3),
-                Some(TraceRef::parse(trace).expect("a well-formed trace")),
-                false,
+                crate::node::PingAnswer {
+                    hop_count: Some(3),
+                    trace: Some(TraceRef::parse(trace).expect("a well-formed trace")),
+                    ..Default::default()
+                },
             );
 
             let pong = seen.borrow_mut().take().expect("pong");
@@ -829,10 +846,12 @@ mod tests {
             MacEventRef::AckReceived {
                 peer,
                 receipt: SendReceipt(5),
-                via_route_retry: true,
+                route_retry: 1,
+                flooded: true,
                 rx: heard_at(1_250),
                 hop_count: Some(3),
                 trace: umsh_core::options::TraceRef::parse(trace),
+                report: None,
             },
         );
         block_on_ready(host.step()).unwrap();
@@ -853,7 +872,90 @@ mod tests {
         assert_eq!(pong.rssi_dbm, Some(-90));
         assert_eq!(pong.snr_centibels, Some(40));
         assert!(pong.via_route_retry);
+        assert!(pong.flooded);
+        #[cfg(feature = "route-report-requester")]
+        assert_eq!(
+            pong.forward, None,
+            "a bare acknowledgment reports no way out"
+        );
         assert_eq!(acks.borrow().len(), 1, "a ping's ack is its pong");
+    }
+
+    /// A ping asking for a Route Report sends the request, with a trace for
+    /// the report to echo. A report fills in the way out; a bare
+    /// acknowledgment answers the ping all the same.
+    #[cfg(all(feature = "software-crypto", feature = "route-report-requester"))]
+    #[test]
+    fn a_ping_with_a_report_reads_the_way_out() {
+        // The UEP-0016 vector: the copy B accepted, heard from R3 at
+        // -97 dBm.
+        const REPORT: &[u8] = &[
+            0x0F, 0x61, 0x19, 0x03, 0x03, 0x7C, 0xF8, 0x0C, 0x65, 0xEF, 0x20, 0x12, 0x00, 0x00,
+            0xC0, 0x50, 0x5A, 0x1E, 0x42, 0x78, 0x53,
+        ];
+        for reported in [true, false] {
+            let mac = FakeMac::new(vec![[7u8; 32]]);
+            mac.hand_out_receipts(&[5]);
+            let mut host = crate::Host::new(mac.clone());
+            let node = host.add_node(LocalIdentityId(1));
+            let peer = PublicKey([0x55; 32]);
+            let peer_connection = block_on_ready(node.peer(peer)).unwrap();
+            block_on_ready(peer_connection.ping_with_report(3, &SendOptions::default())).unwrap();
+            let sent = mac.take_unicasts().pop().expect("the request");
+            assert_eq!(sent.payload, [0x02, 0x0E, 0xA5, 0xA5, 0xA5]);
+            assert!(sent.options.ack_requested && sent.options.trace);
+
+            let pongs = Rc::new(RefCell::new(Vec::new()));
+            let log = pongs.clone();
+            let _subscription =
+                node.on_pong_with_metadata(move |_, pong| log.borrow_mut().push(pong.clone()));
+            mac.script(
+                LocalIdentityId(1),
+                MacEventRef::AckReceived {
+                    peer,
+                    receipt: SendReceipt(5),
+                    route_retry: 0,
+                    flooded: false,
+                    rx: heard_at(1_250),
+                    hop_count: Some(4),
+                    trace: None,
+                    report: reported
+                        .then(|| umsh_core::route_report::RouteReport::parse(REPORT).unwrap()),
+                },
+            );
+            block_on_ready(host.step()).unwrap();
+            let pongs = pongs.borrow();
+            assert_eq!(pongs.len(), 1, "reported={reported}");
+            if !reported {
+                assert_eq!(pongs[0].forward, None);
+                continue;
+            }
+            let forward = pongs[0].forward.clone().expect("the way out");
+            assert_eq!(forward.hop_count, Some(4));
+            assert_eq!(
+                forward.route_hints,
+                [
+                    umsh_core::RepeaterHint([0xC0, 0x50]),
+                    umsh_core::RepeaterHint([0x20, 0x12]),
+                    umsh_core::RepeaterHint([0xF8, 0x0C]),
+                ]
+            );
+            // A→R1, R1→R2 (unmeasured), R2→R3; then R3→B.
+            let readings: Vec<_> = forward
+                .trace_signal
+                .iter()
+                .map(|signal| (signal.rssi_dbm(), signal.snr_centibels()))
+                .collect();
+            assert_eq!(
+                readings,
+                [(Some(-90), Some(75)), (None, None), (Some(-101), Some(-43))]
+            );
+            assert_eq!(
+                (forward.rssi_dbm, forward.snr_centibels),
+                (Some(-97), Some(63))
+            );
+            assert!(forward.accepted && !forward.trace_truncated);
+        }
     }
 
     /// An Echo Response answers no ping: it is an ordinary MAC command to
@@ -881,6 +983,45 @@ mod tests {
         assert_eq!(
             commands.borrow().as_slice(),
             &[OwnedMacCommand::EchoResponse { data: vec![7, 7] }]
+        );
+    }
+
+    /// The MAC answers a Route Report Request and reads a Route Report
+    /// itself: the node sends nothing for either, and passes them to its
+    /// command handlers as it does any command.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn the_node_answers_no_route_report_command() {
+        let (mac, mut host, node, peer) = pinging_host();
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let log = commands.clone();
+        let _command_subscription =
+            node.on_mac_command(move |_, command| log.borrow_mut().push(command.clone()));
+        let request: &'static [u8] = &[umsh_core::PayloadType::MacCommand as u8, 0x0E];
+        let report: &'static [u8] = &[
+            umsh_core::PayloadType::MacCommand as u8,
+            0x0F,
+            0x4B,
+            0x28,
+            0x00,
+            0x02,
+        ];
+        for payload in [request, report] {
+            mac.script(
+                LocalIdentityId(1),
+                MacEventRef::Received(test_unicast_packet(peer, payload)),
+            );
+            block_on_ready(host.step()).unwrap();
+        }
+        assert!(mac.take_unicasts().is_empty());
+        assert_eq!(
+            commands.borrow().as_slice(),
+            &[
+                OwnedMacCommand::RouteReportRequest,
+                OwnedMacCommand::RouteReport {
+                    body: report[2..].to_vec()
+                },
+            ]
         );
     }
 
@@ -919,6 +1060,47 @@ mod tests {
             block_on_ready(host.step()).unwrap();
             assert_eq!(timeouts.borrow().len(), 1, "it timed out once");
         }
+    }
+
+    /// A ping names this node in full until the peer has acknowledged us,
+    /// since a peer without our key cannot resolve the hint and drops the
+    /// ping unanswered. An unanswered ping puts that in doubt again until
+    /// a ping is answered.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_ping_names_us_in_full_until_the_peer_is_known_to_hold_our_key() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        mac.hand_out_receipts(&[5, 6, 7, 8]);
+        let mut host = crate::Host::new(mac.clone());
+        let node = host.add_node(LocalIdentityId(1));
+        let peer = PublicKey([0x55; 32]);
+        let connection = block_on_ready(node.peer(peer)).unwrap();
+        let ping_full_source = || {
+            block_on_ready(connection.ping(0, &SendOptions::default())).unwrap();
+            mac.take_unicasts()
+                .pop()
+                .expect("ping send")
+                .options
+                .full_source
+        };
+
+        assert!(ping_full_source(), "never acknowledged");
+        mac.state.borrow_mut().acknowledged.push(peer);
+        assert!(!ping_full_source(), "acknowledged: the hint resolves");
+
+        mac.script(
+            LocalIdentityId(1),
+            MacEventRef::AckTimeout {
+                peer,
+                receipt: SendReceipt(6),
+            },
+        );
+        block_on_ready(host.step()).unwrap();
+        assert!(ping_full_source(), "unanswered: the peer may have lost us");
+
+        mac.script(LocalIdentityId(1), ack_of(peer, 7, 1_500));
+        block_on_ready(host.step()).unwrap();
+        assert!(!ping_full_source(), "answered again");
     }
 
     /// A ping's round trip runs from when it last began to air to when its
@@ -986,10 +1168,12 @@ mod tests {
             MacEventRef::AckReceived {
                 peer,
                 receipt: SendReceipt(5),
-                via_route_retry: true,
+                route_retry: 1,
+                flooded: true,
                 rx: heard_at(128_000),
                 hop_count: Some(4),
                 trace: None,
+                report: None,
             },
         );
         block_on_ready(host.step()).unwrap();
@@ -1056,7 +1240,7 @@ mod tests {
         assert_eq!(crate::PFS_MIC_SIZE.byte_len(), 4);
         assert!(
             sent.options.ack_requested,
-            "only the MIC size is overridden"
+            "only the MIC size and the source form are overridden"
         );
 
         // Sent outside the session, the same options keep their MIC.
@@ -1071,14 +1255,62 @@ mod tests {
             &MacEventRef::AckReceived {
                 peer: pairwise_from_pfs,
                 receipt: SendReceipt(42),
-                via_route_retry: false,
+                route_retry: 0,
+                flooded: false,
                 rx: Default::default(),
                 hop_count: None,
                 trace: None,
+                report: None,
             },
         );
         assert!(ticket.was_acked());
         assert!(ticket.is_finished());
+    }
+
+    /// A send under a session names its source by hint, whatever the
+    /// caller's options say: both ends already hold the session's keys. So
+    /// do the handshake and its End, which only contacts exchange; a send
+    /// outside a session keeps the full source asked for.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_session_send_names_its_source_by_hint() {
+        let mac = FakeMac::new(vec![[7u8; 32], [9u8; 32]]);
+        let node = test_node(mac.clone());
+        let peer = PublicKey([0x55; 32]);
+        let peer_connection = block_on_ready(node.peer(peer)).unwrap();
+        let options = SendOptions::default()
+            .with_ack_requested(true)
+            .with_full_source();
+
+        block_on_ready(node.request_pfs(&peer, 60, &options)).unwrap();
+        let request = mac.take_unicasts().pop().expect("request send");
+        assert!(!request.options.full_source);
+        block_on_ready(node.handle_pfs_command(
+            &peer,
+            frame(),
+            &OwnedMacCommand::PfsSessionResponse {
+                ephemeral_key: PublicKey([0x44; 32]),
+                duration_minutes: 60,
+            },
+            &options,
+        ))
+        .unwrap();
+
+        let payload = encode_text_payload("hello over pfs");
+        block_on_ready(peer_connection.send(&payload, &options)).unwrap();
+        let sent = mac.take_unicasts().pop().expect("session send");
+        assert_eq!(sent.to, PublicKey([0x44; 32]));
+        assert!(!sent.options.full_source);
+
+        // Outside the session, the full source asked for stands.
+        block_on_ready(node.send_with_secrecy(&peer, &payload, &options, false)).unwrap();
+        let long_term = mac.take_unicasts().pop().expect("long-term send");
+        assert!(long_term.options.full_source);
+
+        block_on_ready(node.end_pfs(&peer, &options)).unwrap();
+        let end = mac.take_unicasts().pop().expect("end send");
+        assert_eq!(end.from, LocalIdentityId(1));
+        assert!(!end.options.full_source);
     }
 
     /// A send in flight under a session that ends fails then and there: the
@@ -1145,10 +1377,12 @@ mod tests {
         let ack = |receipt| MacEventRef::AckReceived {
             peer: PublicKey([0x44; 32]),
             receipt: SendReceipt(receipt),
-            via_route_retry: false,
+            route_retry: 0,
+            flooded: false,
             rx: Default::default(),
             hop_count: None,
             trace: None,
+            report: None,
         };
         dispatcher.dispatch_ticket_state(LocalIdentityId(10), &ack(1));
 
@@ -1515,7 +1749,7 @@ mod tests {
         let mac = FakeMac::new(vec![[7u8; 32], [8u8; 32]]);
         let node = test_node(mac.clone());
         let peer = PublicKey([0x55; 32]);
-        let channel = ChannelKey([0x33; 32]);
+        let group = GroupKey([0x33; 32]);
         let options = SendOptions::default();
         let request = |duration_minutes| OwnedMacCommand::PfsSessionRequest {
             ephemeral_key: PublicKey([0x44; 32]),
@@ -1527,18 +1761,14 @@ mod tests {
         let first = node.pfs_local_keys();
         let answered = mac.take_unicasts();
         // Inside the rate limit's window, and asking for another lifetime.
-        let repeat = block_on_ready(node.handle_pfs_command(
-            &peer,
-            on_channel(channel),
-            &request(90),
-            &options,
-        ));
+        let repeat =
+            block_on_ready(node.handle_pfs_command(&peer, on_group(group), &request(90), &options));
 
         assert!(repeat.unwrap().is_none());
         let again = mac.take_unicasts();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].payload, answered[0].payload);
-        assert_eq!(again[0].channel, Some(channel));
+        assert_eq!(again[0].group, Some(group));
         assert_eq!(node.pfs_local_keys(), first);
         assert_eq!(node.state().borrow().pfs.sessions().len(), 1);
         assert!(mac.state.borrow().removed_ephemerals.is_empty());
@@ -1697,6 +1927,33 @@ mod tests {
         assert_eq!(mac.state.borrow().removed_ephemerals.len(), 20);
     }
 
+    /// A session holds its peer's long-term key while it lasts, so a peer
+    /// forgotten as a contact meanwhile can still end it by hint; the key
+    /// goes with the session.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_session_holds_its_peers_key_past_a_forgotten_contact() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let node = test_node(mac.clone());
+        let options = SendOptions::default();
+        let peer = PublicKey([0x55; 32]);
+        let registered = |mac: &FakeMac| mac.state.borrow().peers.iter().any(|(k, _)| *k == peer);
+        block_on_ready(node.peer(peer)).unwrap();
+        let request = OwnedMacCommand::PfsSessionRequest {
+            ephemeral_key: PublicKey([0x44; 32]),
+            duration_minutes: 60,
+        };
+        let opened = block_on_ready(node.handle_pfs_command(&peer, frame(), &request, &options));
+        assert!(opened.unwrap().is_some());
+
+        block_on_ready(node.remove_peer(&peer));
+        assert!(registered(&mac));
+        let end = OwnedMacCommand::EndPfsSession;
+        block_on_ready(node.handle_pfs_command(&peer, frame(), &end, &options)).unwrap();
+        assert!(node.state().borrow().pfs.sessions().is_empty());
+        assert!(!registered(&mac));
+    }
+
     /// A contact the application adds under a session's peer ephemeral key
     /// while the session lasts is still a contact once the session ends.
     #[cfg(feature = "software-crypto")]
@@ -1752,13 +2009,35 @@ mod tests {
 
         block_on_ready(node.open_meet()).unwrap();
         for to in [&before, &during, &stranger] {
-            block_on_ready(node.send_meet(Some(to), b"meet")).unwrap();
+            block_on_ready(node.send_meet(Some(to), b"meet", false)).unwrap();
         }
         block_on_ready(node.peer(during)).unwrap();
         block_on_ready(node.close_meet());
 
         let peers: Vec<PublicKey> = mac.state.borrow().peers.iter().map(|(k, _)| *k).collect();
         assert_eq!(peers, vec![before, during]);
+    }
+
+    /// A session's last frame to a key it never reached, such as an End
+    /// refusing a Request, registers that key without holding a slot for
+    /// the session; one it already reached keeps its hold.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_last_meet_frame_holds_no_slot() {
+        let mac = FakeMac::new(vec![[7u8; 32], [8u8; 32]]);
+        let node = test_node(mac.clone());
+        let stranger = PublicKey([0x44; 32]);
+        let reached = PublicKey([0x45; 32]);
+
+        block_on_ready(node.open_meet()).unwrap();
+        block_on_ready(node.send_meet(Some(&stranger), b"end", true)).unwrap();
+        block_on_ready(node.send_meet(Some(&reached), b"request", false)).unwrap();
+        block_on_ready(node.send_meet(Some(&reached), b"end", true)).unwrap();
+
+        let state = mac.state.borrow();
+        assert!(state.peers.iter().any(|(key, _)| *key == stranger));
+        assert!(!state.session_holds.contains(&stranger));
+        assert!(state.session_holds.contains(&reached));
     }
 
     /// A Meet unicast reaches a session key only from a full source key:
@@ -1773,7 +2052,7 @@ mod tests {
         block_on_ready(node.open_meet()).unwrap();
         let session = node.meet_identity().unwrap();
         let peer = PublicKey([0x61; 32]);
-        block_on_ready(node.send_meet(Some(&peer), b"meet")).unwrap();
+        block_on_ready(node.send_meet(Some(&peer), b"meet", false)).unwrap();
         let heard = Rc::new(RefCell::new(Vec::new()));
         let log = heard.clone();
         let _subscription = node.on_receive(move |packet| {
@@ -1829,7 +2108,7 @@ mod tests {
         let peer = PublicKey([0x61; 32]);
         block_on_ready(node.open_meet()).unwrap();
         let session = node.meet_identity().unwrap();
-        block_on_ready(node.send_meet(Some(&peer), b"end")).unwrap();
+        block_on_ready(node.send_meet(Some(&peer), b"end", false)).unwrap();
         mac.state.borrow_mut().in_flight.push(session);
 
         block_on_ready(node.close_meet());
@@ -1846,7 +2125,7 @@ mod tests {
         assert!(!mac.state.borrow().session_holds.contains(&peer));
 
         // Retiring normally: erased on the cycle after its last ack.
-        block_on_ready(node.send_meet(Some(&peer), b"identity")).unwrap();
+        block_on_ready(node.send_meet(Some(&peer), b"identity", false)).unwrap();
         mac.state.borrow_mut().in_flight.push(next);
         block_on_ready(node.close_meet());
         mac.script(next, ack_of(peer, 42, 1_100));
@@ -2205,10 +2484,12 @@ mod tests {
         let ack = |receipt| MacEventRef::AckReceived {
             peer,
             receipt: SendReceipt(receipt),
-            via_route_retry: false,
+            route_retry: 0,
+            flooded: false,
             rx: Default::default(),
             hop_count: None,
             trace: None,
+            report: None,
         };
         mac.script(LocalIdentityId(1), ack(41));
         block_on_ready(host.step()).unwrap();
@@ -2242,7 +2523,7 @@ mod tests {
         let options = SendOptions::default();
         let ended = Rc::new(RefCell::new(Vec::new()));
         let log = ended.clone();
-        let _subscription = node.on_pfs_ended(move |peer| log.borrow_mut().push(peer));
+        let _subscription = node.on_pfs_ended(move |peer, _| log.borrow_mut().push(peer));
         block_on_ready(node.request_pfs(&peer, 60, &options)).unwrap();
         let response = OwnedMacCommand::PfsSessionResponse {
             ephemeral_key: peer_ephemeral,
@@ -2250,6 +2531,7 @@ mod tests {
         };
         block_on_ready(node.handle_pfs_command(&peer, frame(), &response, &options)).unwrap();
         mac.take_unicasts();
+        let local_ephemeral = node.pfs_local_keys()[0];
 
         let session = LocalIdentityId(10);
         let undelivered = |sends: usize| {
@@ -2265,10 +2547,12 @@ mod tests {
         let delivered = MacEventRef::AckReceived {
             peer: peer_ephemeral,
             receipt: SendReceipt(43),
-            via_route_retry: false,
+            route_retry: 0,
+            flooded: false,
             rx: Default::default(),
             hop_count: None,
             trace: None,
+            report: None,
         };
         mac.script(session, delivered);
         undelivered(2);
@@ -2295,6 +2579,128 @@ mod tests {
             parse_owned_mac_command(&sent[0].payload),
             OwnedMacCommand::EndPfsSession
         );
+        // The peer may still hold its half: the session is retired until
+        // the End is acknowledged.
+        assert!(sent[0].options.ack_requested);
+        assert_eq!(
+            mac.state.borrow().retired,
+            [(LocalIdentityId(1), local_ephemeral, peer_ephemeral)]
+        );
+    }
+
+    /// An active session with `peer`, which asked for it under
+    /// `peer_ephemeral`, on a fresh node; returns the node and this node's
+    /// ephemeral address.
+    #[cfg(feature = "software-crypto")]
+    fn answered_session(
+        mac: &FakeMac,
+        peer: PublicKey,
+        peer_ephemeral: PublicKey,
+    ) -> (crate::node::LocalNode<FakeMac>, PublicKey) {
+        let node = test_node(mac.clone());
+        let options = SendOptions::default();
+        block_on_ready(node.peer(peer)).unwrap();
+        let request = OwnedMacCommand::PfsSessionRequest {
+            ephemeral_key: peer_ephemeral,
+            duration_minutes: 60,
+        };
+        block_on_ready(node.handle_pfs_command(&peer, frame(), &request, &options)).unwrap();
+        mac.take_unicasts();
+        let local_ephemeral = node.pfs_local_keys()[0];
+        (node, local_ephemeral)
+    }
+
+    /// A session this node ends is retired: its keys are gone, but its
+    /// address is still recognized and it is kept, in the records too,
+    /// until the peer acknowledges the End.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_session_ended_here_is_retired_until_acknowledged() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let peer = PublicKey([0x55; 32]);
+        let peer_ephemeral = PublicKey([0x44; 32]);
+        let (node, local_ephemeral) = answered_session(&mac, peer, peer_ephemeral);
+
+        block_on_ready(node.end_pfs(&peer, &SendOptions::default())).unwrap();
+        let sent = mac.take_unicasts();
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].from, sent[0].to), (LocalIdentityId(1), peer));
+        assert_eq!(
+            parse_owned_mac_command(&sent[0].payload),
+            OwnedMacCommand::EndPfsSession
+        );
+        assert!(sent[0].options.ack_requested);
+        assert!(node.pfs_local_keys().is_empty());
+        assert_eq!(
+            mac.state.borrow().retired,
+            [(LocalIdentityId(1), local_ephemeral, peer_ephemeral)]
+        );
+        let view = block_on_ready(node.pfs_view(&peer));
+        assert_eq!(view.phase, crate::PfsPhase::None);
+        assert!(view.retired.is_some());
+        let records = block_on_ready(node.pfs_session_records(None));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].local_ephemeral, local_ephemeral);
+
+        let token = SendToken::new(LocalIdentityId(1), SendReceipt(42));
+        node.settle_pfs_close(token, true);
+        assert_eq!(block_on_ready(node.settle_retired_pfs()), [peer]);
+        assert!(mac.state.borrow().retired.is_empty());
+        assert!(block_on_ready(node.pfs_view(&peer)).retired.is_none());
+        assert!(block_on_ready(node.pfs_session_records(None)).is_empty());
+    }
+
+    /// An End this node sent that goes unacknowledged leaves the session
+    /// retired, and the peer's next traffic under it sends the End again.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_unacknowledged_end_is_sent_again_on_the_peers_traffic() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let peer = PublicKey([0x55; 32]);
+        let peer_ephemeral = PublicKey([0x44; 32]);
+        let (node, local_ephemeral) = answered_session(&mac, peer, peer_ephemeral);
+        let options = SendOptions::default();
+
+        block_on_ready(node.end_pfs(&peer, &options)).unwrap();
+        assert_eq!(mac.take_unicasts().len(), 1);
+        let token = SendToken::new(LocalIdentityId(1), SendReceipt(42));
+        node.settle_pfs_close(token, false);
+        assert!(block_on_ready(node.settle_retired_pfs()).is_empty());
+        let view = block_on_ready(node.pfs_view(&peer));
+        assert!(view.retired.is_some());
+
+        block_on_ready(node.close_retired_pfs(&local_ephemeral, &options));
+        let sent = mac.take_unicasts();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, peer);
+        assert_eq!(
+            parse_owned_mac_command(&sent[0].payload),
+            OwnedMacCommand::EndPfsSession
+        );
+    }
+
+    /// The peer's own End clears a session this node ended and retired.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_end_from_the_peer_clears_a_session_ended_here() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let peer = PublicKey([0x55; 32]);
+        let peer_ephemeral = PublicKey([0x44; 32]);
+        let (node, _) = answered_session(&mac, peer, peer_ephemeral);
+        let options = SendOptions::default();
+
+        block_on_ready(node.end_pfs(&peer, &options)).unwrap();
+        mac.take_unicasts();
+        block_on_ready(node.handle_pfs_command(
+            &peer,
+            frame(),
+            &OwnedMacCommand::EndPfsSession,
+            &options,
+        ))
+        .unwrap();
+        assert!(mac.state.borrow().retired.is_empty());
+        assert!(block_on_ready(node.pfs_view(&peer)).retired.is_none());
+        assert!(block_on_ready(node.pfs_session_records(None)).is_empty());
     }
 
     /// A peer that rebooted holds no session, and its End under the
@@ -2332,7 +2738,10 @@ mod tests {
             let ended = block_on_ready(node.handle_pfs_command(&peer, frame(), &end, &options));
             assert_eq!(
                 ended.unwrap(),
-                Some(PfsLifecycle::Ended(peer)),
+                Some(PfsLifecycle::Ended(
+                    peer,
+                    crate::node::PfsEndReason::EndedByPeer
+                )),
                 "asked {asked}"
             );
             assert!(node.state().borrow().pfs.sessions().is_empty());
@@ -2366,7 +2775,13 @@ mod tests {
         let carriage = crate::pfs::Carriage::default();
         let ended =
             block_on_ready(node.handle_pfs_command(&peer_ephemeral, carriage, &end, &options));
-        assert_eq!(ended.unwrap(), Some(PfsLifecycle::Ended(peer)));
+        assert_eq!(
+            ended.unwrap(),
+            Some(PfsLifecycle::Ended(
+                peer,
+                crate::node::PfsEndReason::EndedByPeer
+            ))
+        );
         assert!(node.state().borrow().pfs.sessions().is_empty());
     }
 
@@ -2403,7 +2818,13 @@ mod tests {
         // The peer ends that session, then asks for another.
         let first_end = frame();
         let ended = block_on_ready(node.handle_pfs_command(&peer, first_end, &end, &options));
-        assert_eq!(ended.unwrap(), Some(PfsLifecycle::Ended(peer)));
+        assert_eq!(
+            ended.unwrap(),
+            Some(PfsLifecycle::Ended(
+                peer,
+                crate::node::PfsEndReason::EndedByPeer
+            ))
+        );
         let request = OwnedMacCommand::PfsSessionRequest {
             ephemeral_key: PublicKey([0x45; 32]),
             duration_minutes: 60,
@@ -2422,7 +2843,13 @@ mod tests {
         assert_eq!(node.pfs_stale_ends(), 4);
 
         let ended = block_on_ready(node.handle_pfs_command(&peer, frame(), &end, &options));
-        assert_eq!(ended.unwrap(), Some(PfsLifecycle::Ended(peer)));
+        assert_eq!(
+            ended.unwrap(),
+            Some(PfsLifecycle::Ended(
+                peer,
+                crate::node::PfsEndReason::EndedByPeer
+            ))
+        );
     }
 
     #[cfg(feature = "software-crypto")]
@@ -2483,7 +2910,7 @@ mod tests {
             counter.get()
         });
         crate::pfs::Carriage {
-            channel: None,
+            group: None,
             counter: Some(counter),
         }
     }
@@ -2498,11 +2925,11 @@ mod tests {
         ))
     }
 
-    /// The next PFS command, as a blind unicast on `channel`.
+    /// The next PFS command, as a group unicast on `group`.
     #[cfg(feature = "software-crypto")]
-    fn on_channel(channel: ChannelKey) -> crate::pfs::Carriage {
+    fn on_group(group: GroupKey) -> crate::pfs::Carriage {
         crate::pfs::Carriage {
-            channel: Some(channel),
+            group: Some(group),
             ..frame()
         }
     }
@@ -2531,6 +2958,66 @@ mod tests {
         core::mem::forget(node.on_pfs_records_changed(move || counted.set(counted.get() + 1)));
         block_on_ready(node.restore_pfs_session_records(&[record], None));
         (node, changes)
+    }
+
+    /// A full retired table gives up the retired session that ends
+    /// soonest, the newcomer included, and counts each one given up.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_full_retired_table_gives_up_the_soonest_to_end() {
+        let capacity = umsh_mac::DEFAULT_RETIRED;
+        let record = |i: usize, lifetime_s: u32| PfsSessionRecord {
+            peer: PublicKey([i as u8 + 1; 32]),
+            local_ephemeral: PublicKey([0x80 + i as u8; 32]),
+            peer_ephemeral: PublicKey([0xC0 + i as u8; 32]),
+            expires_at: None,
+            lifetime_s,
+        };
+        let mac = FakeMac::new(vec![]);
+        let node = test_node(mac.clone());
+        let kept: Vec<_> = (0..capacity)
+            .map(|i| record(i, 1_000 + 10 * i as u32))
+            .collect();
+        block_on_ready(node.restore_pfs_session_records(&kept, None));
+        assert_eq!(mac.state.borrow().retired.len(), capacity);
+        assert_eq!(node.pfs_evicted_retired(), 0);
+
+        // One that ends later than the soonest takes its place.
+        let later = record(capacity, 5_000);
+        block_on_ready(node.restore_pfs_session_records(&[later], None));
+        let watched: Vec<_> = mac
+            .state
+            .borrow()
+            .retired
+            .iter()
+            .map(|(_, address, _)| *address)
+            .collect();
+        assert_eq!(watched.len(), capacity);
+        assert!(!watched.contains(&kept[0].local_ephemeral));
+        assert!(watched.contains(&later.local_ephemeral));
+        assert!(
+            block_on_ready(node.pfs_view(&kept[0].peer))
+                .retired
+                .is_none()
+        );
+        assert_eq!(node.pfs_evicted_retired(), 1);
+
+        // One that ends before all of them is the one given up.
+        let sooner = record(capacity + 1, 1);
+        block_on_ready(node.restore_pfs_session_records(&[sooner], None));
+        let watched = mac.state.borrow().retired.clone();
+        assert_eq!(watched.len(), capacity);
+        assert!(
+            !watched
+                .iter()
+                .any(|(_, address, _)| *address == sooner.local_ephemeral)
+        );
+        assert!(
+            block_on_ready(node.pfs_view(&kept[1].peer))
+                .retired
+                .is_some()
+        );
+        assert_eq!(node.pfs_evicted_retired(), 2);
     }
 
     #[cfg(feature = "software-crypto")]
@@ -2651,6 +3138,88 @@ mod tests {
         assert_eq!(changes.get(), 2);
     }
 
+    /// A retired session holds its peer's key for its life without making
+    /// the peer a contact: closing it sends to the peer, and the key goes
+    /// with the retired session.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_retired_session_holds_its_peer_without_making_it_a_contact() {
+        let mac = FakeMac::new(vec![]);
+        let record = retired_record(3_600, None);
+        let (node, _) = rebooted_node(&mac, record);
+        let registered = |mac: &FakeMac| {
+            mac.state
+                .borrow()
+                .peers
+                .iter()
+                .any(|(k, _)| *k == record.peer)
+        };
+        assert!(registered(&mac));
+
+        let options = SendOptions::default();
+        block_on_ready(node.close_retired_pfs(&record.local_ephemeral, &options));
+        assert_eq!(mac.take_unicasts().len(), 1);
+        assert!(!block_on_ready(mac.is_application_peer(&record.peer)));
+
+        node.settle_pfs_close(SendToken::new(LocalIdentityId(1), SendReceipt(42)), true);
+        assert_eq!(block_on_ready(node.settle_retired_pfs()), [record.peer]);
+        assert!(!registered(&mac));
+    }
+
+    /// A response, the End a late response earns, and a retired session's
+    /// close name this node by hint, whatever the options say: only a
+    /// contact opens a session, and it holds this node's key.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_commands_name_this_node_by_hint() {
+        use crate::node::LocalNodeState;
+        let full = SendOptions::default().with_full_source();
+        let peer = PublicKey([0x55; 32]);
+
+        let mac = FakeMac::new(vec![[3u8; 32]]);
+        let state = RefCell::new(LocalNodeState::new());
+        block_on_ready(mac.add_peer(peer)).unwrap();
+        block_on_ready(crate::pfs::accept_request(
+            &state,
+            &mac,
+            LocalIdentityId(1),
+            peer,
+            PublicKey([0x44; 32]),
+            60,
+            frame(),
+            &full,
+        ))
+        .unwrap();
+        let response = mac.take_unicasts();
+        assert!(matches!(
+            parse_owned_mac_command(&response[0].payload),
+            OwnedMacCommand::PfsSessionResponse { .. }
+        ));
+        assert!(!response[0].options.full_source);
+
+        let mac = FakeMac::new(vec![[7u8; 32], [8u8; 32]]);
+        let node = test_node(mac.clone());
+        let late = OwnedMacCommand::PfsSessionResponse {
+            ephemeral_key: PublicKey([0x44; 32]),
+            duration_minutes: 60,
+        };
+        block_on_ready(node.handle_pfs_command(&peer, frame(), &late, &full)).unwrap();
+        let end = mac.take_unicasts();
+        assert_eq!(
+            parse_owned_mac_command(&end[0].payload),
+            OwnedMacCommand::EndPfsSession
+        );
+        assert!(!end[0].options.full_source);
+
+        let mac = FakeMac::new(vec![]);
+        let record = retired_record(3_600, None);
+        let (node, _) = rebooted_node(&mac, record);
+        block_on_ready(node.close_retired_pfs(&record.local_ephemeral, &full));
+        let close = mac.take_unicasts();
+        assert_eq!(close[0].to, record.peer);
+        assert!(!close[0].options.full_source);
+    }
+
     #[cfg(feature = "software-crypto")]
     #[test]
     fn pfs_retired_close_that_goes_unanswered_is_tried_again() {
@@ -2709,9 +3278,128 @@ mod tests {
         ))
         .unwrap();
 
-        assert_eq!(ended, Some(crate::node::PfsLifecycle::Ended(record.peer)));
+        assert_eq!(
+            ended,
+            Some(crate::node::PfsLifecycle::Ended(
+                record.peer,
+                crate::node::PfsEndReason::Retired
+            ))
+        );
         assert!(mac.state.borrow().retired.is_empty());
         assert!(mac.take_unicasts().is_empty());
+    }
+
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_view_reports_each_phase() {
+        use crate::node::{PfsPhase, PfsView};
+        let mac = FakeMac::new(vec![[7u8; 32], [8u8; 32]]);
+        let node = test_node(mac.clone());
+        let peer = PublicKey([0x55; 32]);
+        let options = SendOptions::default();
+        assert_eq!(block_on_ready(node.pfs_view(&peer)), PfsView::default());
+
+        block_on_ready(node.request_pfs(&peer, 60, &options)).unwrap();
+        assert_eq!(
+            block_on_ready(node.pfs_view(&peer)).phase,
+            PfsPhase::Requested
+        );
+        let response = OwnedMacCommand::PfsSessionResponse {
+            ephemeral_key: PublicKey([0x44; 32]),
+            duration_minutes: 60,
+        };
+        block_on_ready(node.handle_pfs_command(&peer, frame(), &response, &options)).unwrap();
+        assert_eq!(
+            block_on_ready(node.pfs_view(&peer)).phase,
+            PfsPhase::Active {
+                remaining_ms: 3_600_000,
+                requested_here: true,
+            }
+        );
+
+        // A peer's request, once answered, waits for the peer's word.
+        let other = PublicKey([0x56; 32]);
+        block_on_ready(node.peer(other)).unwrap();
+        let request = OwnedMacCommand::PfsSessionRequest {
+            ephemeral_key: PublicKey([0x45; 32]),
+            duration_minutes: 30,
+        };
+        block_on_ready(node.handle_pfs_command(&other, frame(), &request, &options)).unwrap();
+        assert_eq!(
+            block_on_ready(node.pfs_view(&other)).phase,
+            PfsPhase::Answered
+        );
+    }
+
+    /// This node's own request replaces a retired session only once
+    /// established: one that goes unanswered leaves it, and no End goes
+    /// out under it meanwhile, since that would end the session asked for.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_retired_session_outlasts_a_request_that_fails() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let record = retired_record(3_600, None);
+        let (node, _) = rebooted_node(&mac, record);
+        let options = SendOptions::default().with_ack_requested(true);
+
+        block_on_ready(node.request_pfs(&record.peer, 60, &options)).unwrap();
+        mac.take_unicasts();
+        assert_eq!(mac.state.borrow().retired.len(), 1);
+
+        block_on_ready(node.close_retired_pfs(&record.local_ephemeral, &options));
+        assert!(mac.take_unicasts().is_empty());
+
+        assert_eq!(node.expire_pfs_requests(u64::MAX), vec![record.peer]);
+        assert_eq!(mac.state.borrow().retired.len(), 1);
+        let retired = block_on_ready(node.pfs_view(&record.peer)).retired;
+        assert!(retired.is_some());
+    }
+
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_retired_session_gives_way_once_a_request_is_answered() {
+        let mac = FakeMac::new(vec![[7u8; 32]]);
+        let record = retired_record(3_600, None);
+        let (node, _) = rebooted_node(&mac, record);
+        let options = SendOptions::default();
+
+        block_on_ready(node.request_pfs(&record.peer, 60, &options)).unwrap();
+        assert_eq!(mac.state.borrow().retired.len(), 1);
+        let response = OwnedMacCommand::PfsSessionResponse {
+            ephemeral_key: PublicKey([0x44; 32]),
+            duration_minutes: 60,
+        };
+        block_on_ready(node.handle_pfs_command(&record.peer, frame(), &response, &options))
+            .unwrap();
+        assert!(mac.state.borrow().retired.is_empty());
+        assert_eq!(block_on_ready(node.pfs_view(&record.peer)).retired, None);
+    }
+
+    /// Ending a retired session asks the peer to end it, with an
+    /// acknowledgment requested whatever the caller asked, and keeps it
+    /// until that acknowledgment.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn pfs_ending_a_retired_session_waits_for_its_acknowledgment() {
+        let mac = FakeMac::new(vec![]);
+        let record = retired_record(3_600, None);
+        let (node, _) = rebooted_node(&mac, record);
+
+        block_on_ready(node.end_pfs(&record.peer, &SendOptions::default())).unwrap();
+        let sent = mac.take_unicasts();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, record.peer);
+        assert_eq!(
+            parse_owned_mac_command(&sent[0].payload),
+            OwnedMacCommand::EndPfsSession
+        );
+        assert_eq!(mac.state.borrow().retired.len(), 1);
+        let retired = block_on_ready(node.pfs_view(&record.peer)).retired;
+        assert!(retired.is_some());
+
+        node.settle_pfs_close(SendToken::new(LocalIdentityId(1), SendReceipt(42)), true);
+        assert_eq!(block_on_ready(node.settle_retired_pfs()), [record.peer]);
+        assert!(mac.state.borrow().retired.is_empty());
     }
 
     #[cfg(feature = "software-crypto")]
@@ -2809,7 +3497,7 @@ mod tests {
         )
     }
 
-    /// A received packet of `packet_type` with no destination or channel,
+    /// A received packet of `packet_type` with no destination or group,
     /// naming its source by full key when `full_source` is set.
     #[cfg(feature = "software-crypto")]
     fn test_packet_sourced<'a>(
@@ -2825,7 +3513,7 @@ mod tests {
             options_range: 0..0,
             flood_hops: None,
             dst: None,
-            channel: None,
+            group: None,
             source: umsh_core::SourceAddrRef::Hint(from.hint()),
             sec_info: None,
             signature: None,
@@ -2846,14 +3534,14 @@ mod tests {
         )
     }
 
-    /// A received frame that arrived inside a channel—a blind unicast, or
+    /// A received frame that arrived inside a group—a group unicast, or
     /// the multicast a solicitation can ride.
     #[cfg(feature = "software-crypto")]
-    fn test_channel_packet<'a>(
+    fn test_group_packet<'a>(
         from: PublicKey,
         packet_type: umsh_core::PacketType,
-        channel_key: &'a umsh_core::ChannelKey,
-        channel_id: umsh_core::ChannelId,
+        group_key: &'a umsh_core::GroupKey,
+        group_hint: umsh_core::GroupHint,
         payload: &'a [u8],
     ) -> ReceivedPacketRef<'a> {
         let wire = Box::leak(payload.to_vec().into_boxed_slice());
@@ -2862,7 +3550,7 @@ mod tests {
             options_range: 0..0,
             flood_hops: None,
             dst: None,
-            channel: Some(channel_id),
+            group: Some(group_hint),
             source: umsh_core::SourceAddrRef::Hint(from.hint()),
             sec_info: None,
             signature: None,
@@ -2878,9 +3566,9 @@ mod tests {
             Some(from),
             Some(from.hint()),
             true,
-            Some(crate::ChannelInfoRef {
-                id: channel_id,
-                key: channel_key,
+            Some(crate::GroupInfoRef {
+                hint: group_hint,
+                key: group_key,
             }),
             umsh_mac::RxMetadata::default(),
         )
@@ -2942,7 +3630,7 @@ mod tests {
             options_range: 0..options_len,
             flood_hops: flood_hops.map(umsh_core::FloodHops),
             dst: None,
-            channel: None,
+            group: None,
             source: umsh_core::SourceAddrRef::Hint(from.hint()),
             sec_info: None,
             signature: None,
@@ -2978,13 +3666,14 @@ mod tests {
         now_ms: u64,
         unicasts: Vec<SentUnicast>,
         broadcasts: Vec<(Vec<u8>, SendOptions)>,
+        multicasts: Vec<(GroupKey, Vec<u8>, SendOptions)>,
         removed_ephemerals: Vec<LocalIdentityId>,
         peers: Vec<(PublicKey, PeerId)>,
         /// The peers the application holds, once each.
         contacts: Vec<PublicKey>,
         /// One entry per session hold.
         session_holds: Vec<PublicKey>,
-        channels: Vec<umsh_core::ChannelKey>,
+        groups: Vec<umsh_core::GroupKey>,
         observations: Vec<umsh_mac::TransmitterObservation>,
         own_key: Option<PublicKey>,
         /// Parks `add_peer`, as a busy MAC would.
@@ -3005,6 +3694,8 @@ mod tests {
         meet_room: Option<usize>,
         /// Identities with a frame still awaiting its acknowledgment.
         in_flight: Vec<LocalIdentityId>,
+        /// Peers whose acknowledgment has completed a send of ours.
+        acknowledged: Vec<PublicKey>,
     }
 
     #[cfg(feature = "software-crypto")]
@@ -3014,8 +3705,8 @@ mod tests {
         to: PublicKey,
         payload: Vec<u8>,
         options: SendOptions,
-        /// The channel a blind unicast went out on; `None` for plain unicast.
-        channel: Option<ChannelKey>,
+        /// The group a group unicast went out on; `None` for plain unicast.
+        group: Option<GroupKey>,
     }
 
     #[cfg(feature = "software-crypto")]
@@ -3040,8 +3731,12 @@ mod tests {
             core::mem::take(&mut self.state.borrow_mut().broadcasts)
         }
 
-        fn holds_channel(&self, key: &umsh_core::ChannelKey) -> bool {
-            self.state.borrow().channels.iter().any(|k| k.0 == key.0)
+        fn take_multicasts(&self) -> Vec<(GroupKey, Vec<u8>, SendOptions)> {
+            core::mem::take(&mut self.state.borrow_mut().multicasts)
+        }
+
+        fn holds_group(&self, key: &umsh_core::GroupKey) -> bool {
+            self.state.borrow().groups.iter().any(|k| k.0 == key.0)
         }
 
         fn observe(&self, hint: umsh_core::RepeaterHint, rssi_dbm: i16, snr: umsh_hal::Snr) {
@@ -3166,6 +3861,10 @@ mod tests {
             self.state.borrow().contacts.contains(key)
         }
 
+        async fn is_acknowledged_peer(&self, key: &PublicKey) -> bool {
+            self.state.borrow().acknowledged.contains(key)
+        }
+
         async fn for_each_peer(&self, f: &mut dyn FnMut(PublicKey)) {
             let peers: Vec<PublicKey> = self.state.borrow().peers.iter().map(|(k, _)| *k).collect();
             for peer in peers {
@@ -3173,29 +3872,29 @@ mod tests {
             }
         }
 
-        async fn add_private_channel(
+        async fn add_private_group(
             &self,
-            key: umsh_core::ChannelKey,
+            key: umsh_core::GroupKey,
         ) -> Result<(), MacBackendError<Self::SendError, Self::CapacityError>> {
             let mut state = self.state.borrow_mut();
-            if !state.channels.iter().any(|k| k.0 == key.0) {
-                state.channels.push(key);
+            if !state.groups.iter().any(|k| k.0 == key.0) {
+                state.groups.push(key);
             }
             Ok(())
         }
 
-        async fn add_named_channel(
+        async fn add_public_group(
             &self,
             _name: &str,
         ) -> Result<(), MacBackendError<Self::SendError, Self::CapacityError>> {
             Ok(())
         }
 
-        async fn remove_channel(&self, key: &umsh_core::ChannelKey) -> bool {
+        async fn remove_group(&self, key: &umsh_core::GroupKey) -> bool {
             let mut state = self.state.borrow_mut();
-            let before = state.channels.len();
-            state.channels.retain(|k| k.0 != key.0);
-            state.channels.len() != before
+            let before = state.groups.len();
+            state.groups.retain(|k| k.0 != key.0);
+            state.groups.len() != before
         }
 
         async fn send_broadcast(
@@ -3214,10 +3913,14 @@ mod tests {
         async fn send_multicast(
             &self,
             _from: LocalIdentityId,
-            _channel: &ChannelKey,
-            _payload: &[u8],
-            _options: &SendOptions,
+            group: &GroupKey,
+            payload: &[u8],
+            options: &SendOptions,
         ) -> Result<SendReceipt, MacBackendError<Self::SendError, Self::CapacityError>> {
+            self.state
+                .borrow_mut()
+                .multicasts
+                .push((*group, payload.to_vec(), options.clone()));
             Ok(SendReceipt(99))
         }
 
@@ -3246,16 +3949,16 @@ mod tests {
                 to: *dst,
                 payload: payload.to_vec(),
                 options: options.clone(),
-                channel: None,
+                group: None,
             });
             Ok(Some(self.next_receipt()))
         }
 
-        async fn send_blind_unicast(
+        async fn send_group_unicast(
             &self,
             from: LocalIdentityId,
             dst: &PublicKey,
-            channel: &ChannelKey,
+            group: &GroupKey,
             payload: &[u8],
             options: &SendOptions,
         ) -> Result<Option<SendReceipt>, MacBackendError<Self::SendError, Self::CapacityError>>
@@ -3265,7 +3968,7 @@ mod tests {
                 to: *dst,
                 payload: payload.to_vec(),
                 options: options.clone(),
-                channel: Some(*channel),
+                group: Some(*group),
             });
             Ok(Some(self.next_receipt()))
         }
@@ -3293,6 +3996,7 @@ mod tests {
             &self,
             _parent: LocalIdentityId,
             _identity: SoftwareIdentity,
+            _peer: umsh_mac::PfsSessionPeer,
         ) -> Result<LocalIdentityId, MacBackendError<Self::SendError, Self::CapacityError>>
         {
             let mut state = self.state.borrow_mut();
@@ -3443,10 +4147,12 @@ mod tests {
             MacEventRef::AckReceived {
                 peer,
                 receipt,
-                via_route_retry: false,
+                route_retry: 0,
+                flooded: false,
                 rx: Default::default(),
                 hop_count: None,
                 trace: None,
+                report: None,
             },
             MacEventRef::AckTimeout { peer, receipt },
             MacEventRef::TxAbandoned {
@@ -3476,7 +4182,7 @@ mod tests {
         let requester = PublicKey([0x41; 32]);
         node.enable_identity_responder_default(test_profile(our_key));
 
-        // Broadcast-style request that filters on our hint and carries a nonce.
+        // A request that filters on our hint and carries a nonce.
         let options = crate::mac_command::IdentityRequestBuilder::new()
             .nonce(0xCAFE_F00D)
             .unwrap()
@@ -3494,8 +4200,8 @@ mod tests {
         assert_eq!(unicasts.len(), 1, "exactly one unicast reply");
         let reply = &unicasts[0];
         assert_eq!(reply.to, requester, "reply is addressed to the requester");
-        // test_unicast_packet is source_authenticated → requester already has
-        // our key → hint source suffices.
+        // An authenticated unicast came from a requester that holds our
+        // key, so our hint suffices.
         assert!(!reply.options.full_source);
         // A targeted request gets an immediate reply; only broadcast and
         // multicast solicitations are jittered.
@@ -3509,29 +4215,29 @@ mod tests {
         assert!(identity.signature.is_none(), "responses are unsigned");
     }
 
-    /// A blind request concealed both endpoints behind the channel key. The
-    /// identity reply follows it back onto that channel rather than naming the
-    /// pair in the clear.
+    /// A request sent as a group unicast concealed both endpoints behind the
+    /// group key. The identity reply follows it back onto that group rather
+    /// than naming the pair in the clear.
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn identity_response_follows_a_blind_request_onto_its_channel() {
+    fn identity_response_follows_a_group_unicast_request_onto_its_group() {
         let mac = FakeMac::new(Vec::new());
         let node = responder_node(&mac);
         let our_key = PublicKey([0x11; 32]);
         let requester = PublicKey([0x41; 32]);
         node.enable_identity_responder_default(test_profile(our_key));
 
-        let channel_key = umsh_core::ChannelKey([0x5A; 32]);
-        let channel_id = umsh_core::ChannelId([0xC1, 0xD2]);
+        let group_key = umsh_core::GroupKey([0x5A; 32]);
+        let group_hint = umsh_core::GroupHint([0xC1, 0xD2]);
         let options = crate::mac_command::IdentityRequestBuilder::new()
             .filter_hint(&our_key.hint())
             .unwrap()
             .build();
-        let packet = test_channel_packet(
+        let packet = test_group_packet(
             requester,
-            umsh_core::PacketType::BlindUnicast,
-            &channel_key,
-            channel_id,
+            umsh_core::PacketType::GroupUnicast,
+            &group_key,
+            group_hint,
             &[],
         );
 
@@ -3543,15 +4249,15 @@ mod tests {
         let sent = mac.take_unicasts();
         assert_eq!(sent.len(), 1);
         assert_eq!(
-            sent[0].channel,
-            Some(channel_key),
-            "a blind request must not be answered off its channel"
+            sent[0].group,
+            Some(group_key),
+            "a group unicast request must not be answered off its group"
         );
     }
 
-    /// A multicast solicitation carries a channel too, but every node it
+    /// A multicast solicitation carries a group too, but every node it
     /// selects answers the same frame; targeted unicast replies are what keep
-    /// one solicitation from filling the channel with them.
+    /// one solicitation from filling the group with them.
     #[cfg(feature = "software-crypto")]
     #[test]
     fn identity_response_to_a_multicast_solicitation_stays_unicast() {
@@ -3561,17 +4267,17 @@ mod tests {
         let requester = PublicKey([0x41; 32]);
         node.enable_identity_responder_default(test_profile(our_key));
 
-        let channel_key = umsh_core::ChannelKey([0x5A; 32]);
-        let channel_id = umsh_core::ChannelId([0xC1, 0xD2]);
+        let group_key = umsh_core::GroupKey([0x5A; 32]);
+        let group_hint = umsh_core::GroupHint([0xC1, 0xD2]);
         let options = crate::mac_command::IdentityRequestBuilder::new()
             .filter_hint(&our_key.hint())
             .unwrap()
             .build();
-        let packet = test_channel_packet(
+        let packet = test_group_packet(
             requester,
             umsh_core::PacketType::Multicast,
-            &channel_key,
-            channel_id,
+            &group_key,
+            group_hint,
             &[],
         );
 
@@ -3582,7 +4288,38 @@ mod tests {
 
         let sent = mac.take_unicasts();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].channel, None);
+        assert_eq!(sent[0].group, None);
+        // A group MIC shows only that the requester holds the group key, not
+        // ours: the reply names us in full.
+        assert!(sent[0].options.full_source);
+    }
+
+    /// No respond policy can answer a broadcast by hint: the requester may
+    /// never have stored our key, and could not open the reply.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_hint_only_policy_still_answers_a_broadcast_in_full() {
+        let mac = FakeMac::new(vec![[0x12; 32]]);
+        let node = responder_node(&mac);
+        let our_key = PublicKey([0x11; 32]);
+        let requester = PublicKey([0x41; 32]);
+        node.enable_identity_responder(test_profile(our_key), |_| {
+            crate::RespondDecision::Respond { full_source: false }
+        });
+
+        let options = crate::mac_command::IdentityRequestBuilder::new()
+            .filter_hint(&our_key.hint())
+            .unwrap()
+            .build();
+        let packet = test_broadcast_packet(requester, None, None);
+        let plan = node
+            .evaluate_identity_request(&packet, requester, &options, 0)
+            .expect("a selected broadcast is answered");
+        block_on_ready(node.send_identity_response(plan));
+
+        let sent = mac.take_unicasts();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].options.full_source);
     }
 
     #[cfg(feature = "software-crypto")]
@@ -3791,6 +4528,56 @@ mod tests {
         assert_eq!(options.source_route.as_deref(), Some(&route[..]));
         assert!(options.trace);
         assert_eq!(options.flood_hops, None, "a route lends no flood budget");
+    }
+
+    /// A request aimed at one peer names us by our full key, whatever the
+    /// caller's options say: a peer that never stored it would drop a
+    /// request it cannot open.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_targeted_identity_request_names_us_in_full() {
+        let mac = FakeMac::new(vec![[0x12; 32]]);
+        let node = responder_node(&mac);
+        let peer = block_on_ready(node.peer(PublicKey([0x55; 32]))).unwrap();
+
+        block_on_ready(peer.request_identity(&SendOptions::default())).unwrap();
+        let sent = mac.take_unicasts();
+        let [request] = &sent[..] else {
+            panic!("one request");
+        };
+        let Ok(crate::MacCommand::IdentityRequest { options: body }) =
+            crate::mac_command::parse(&request.payload[1..])
+        else {
+            panic!("an identity request");
+        };
+        let filters = crate::mac_command::IdentityRequestFilters::new(body);
+        assert!(filters.nonce().unwrap().is_some());
+        assert!(request.options.full_source);
+    }
+
+    /// A group ask names us by our full key, whatever the caller's options
+    /// say: the member it finds may not know us, and could not seal its
+    /// answer to a hint.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn a_group_identity_request_names_us_in_full() {
+        let mac = FakeMac::new(vec![[0x12; 32]]);
+        let node = test_node(mac.clone());
+        let group = crate::Group::private(umsh_core::GroupKey([0x66; 32]), "trail");
+        let bound = block_on_ready(node.join(&group)).unwrap();
+
+        let hint = PublicKey([0x55; 32]).hint();
+        block_on_ready(bound.request_identity(&hint, &SendOptions::default())).unwrap();
+        let sent = mac.take_multicasts();
+        let [(key, payload, options)] = &sent[..] else {
+            panic!("one request");
+        };
+        assert_eq!(key, group.key());
+        assert!(matches!(
+            crate::mac_command::parse(&payload[1..]),
+            Ok(crate::MacCommand::IdentityRequest { .. })
+        ));
+        assert!(options.full_source);
     }
 
     /// One solicitation gets one reply, however many copies of it arrive.
@@ -4303,36 +5090,45 @@ mod tests {
         );
     }
 
+    /// The default policy names us by hint only to a requester that must
+    /// already hold our key: one whose unicast or group unicast opened under
+    /// the pairwise keys. A group MIC on a multicast, or a broadcast, proves
+    /// nothing of the kind.
     #[cfg(feature = "software-crypto")]
     #[test]
     fn default_policy_full_source_tracks_authentication() {
+        use crate::PacketFamily::{Broadcast, GroupUnicast, Multicast, Unicast};
         use crate::identity_responder::{IdentityRequestContext, default_respond_policy};
         use crate::mac_command::IdentityRequestFilters;
 
-        let base = |source_authenticated: bool| IdentityRequestContext {
-            from_key: PublicKey([0x41; 32]),
-            from_hint: None,
-            source_authenticated,
-            sender_authenticated: source_authenticated,
-            has_full_source: false,
-            channel: None,
-            family: crate::PacketFamily::Unicast,
-            filters: IdentityRequestFilters::new(&[]),
-            rssi: None,
-            snr: None,
-            trace: None,
+        let full_source = |family: crate::PacketFamily, source_authenticated: bool| {
+            let ctx = IdentityRequestContext {
+                from_key: PublicKey([0x41; 32]),
+                from_hint: None,
+                source_authenticated,
+                sender_authenticated: source_authenticated,
+                has_full_source: false,
+                group: None,
+                family,
+                filters: IdentityRequestFilters::new(&[]),
+                rssi: None,
+                snr: None,
+                trace: None,
+            };
+            match default_respond_policy(&ctx) {
+                crate::RespondDecision::Respond { full_source } => full_source,
+                crate::RespondDecision::Ignore => panic!("the default policy answers"),
+            }
         };
 
-        // Authenticated request → sender already holds our key → hint reply.
-        assert_eq!(
-            default_respond_policy(&base(true)),
-            crate::RespondDecision::Respond { full_source: false }
-        );
-        // Unauthenticated request → sender may lack our key → include it.
-        assert_eq!(
-            default_respond_policy(&base(false)),
-            crate::RespondDecision::Respond { full_source: true }
-        );
+        assert!(!full_source(Unicast, true));
+        assert!(!full_source(GroupUnicast, true));
+        assert!(full_source(Unicast, false));
+        assert!(full_source(GroupUnicast, false));
+        assert!(full_source(Multicast, true));
+        assert!(full_source(Multicast, false));
+        assert!(full_source(Broadcast, true));
+        assert!(full_source(Broadcast, false));
     }
 
     // --- Peer Repeaters responder ---
@@ -4369,26 +5165,26 @@ mod tests {
     /// reparse it exactly as a receiver would.
     #[cfg(feature = "software-crypto")]
     /// The peer-repeater listing names the neighborhood around this node. A
-    /// request that arrived concealed on a channel is answered there, not in
+    /// request that arrived concealed on a group is answered there, not in
     /// the open.
     #[cfg(feature = "software-crypto")]
     #[test]
-    fn peer_repeaters_response_follows_a_blind_request_onto_its_channel() {
+    fn peer_repeaters_response_follows_a_group_unicast_request_onto_its_group() {
         let mac = FakeMac::new(Vec::new());
         let node = responder_node(&mac);
         node.enable_peer_repeaters_responder();
-        let channel = ChannelKey([0x5A; 32]);
+        let group = GroupKey([0x5A; 32]);
 
         block_on_ready(node.answer_peer_repeaters_request(
             PublicKey([0x41; 32]),
-            Some(channel),
+            Some(group),
             &peer_repeaters_request(Some(7), None),
             None,
         ));
 
         let sent = mac.take_unicasts();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].channel, Some(channel));
+        assert_eq!(sent[0].group, Some(group));
     }
 
     /// A page goes back along this node's own route to the asker, which the
@@ -4612,9 +5408,9 @@ mod tests {
         block_on_ready(node.answer_peer_repeaters_request(asker, None, &request, None));
         assert_eq!(sent_response(&mac).0, asker);
 
-        let channel = ChannelKey([0x5A; 32]);
-        block_on_ready(node.answer_peer_repeaters_request(asker, Some(channel), &request, None));
-        assert_eq!(sent_response(&mac).0, asker, "blind");
+        let group = GroupKey([0x5A; 32]);
+        block_on_ready(node.answer_peer_repeaters_request(asker, Some(group), &request, None));
+        assert_eq!(sent_response(&mac).0, asker, "group unicast");
     }
 
     #[cfg(feature = "software-crypto")]

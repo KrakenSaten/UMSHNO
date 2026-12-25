@@ -1,9 +1,11 @@
-//! This node, and the code that shares it or a joined channel.
+//! This node, and the code that shares it, a saved peer, or a joined
+//! group.
 //!
 //! Identity: its title, as a chat's header shows a peer, over its whole
-//! address, its name, which pressing edits in place, its code, and, on a
-//! board with a GNSS receiver, whether it shares its location. Leaving it
-//! keeps the name as typed.
+//! address, its name, which pressing edits in place, its code, on a board
+//! with a GNSS receiver whether it shares its location, and whether
+//! strangers' messages come in as requests. Leaving it keeps the name as
+//! typed.
 //!
 //! Share: the code over the whole screen, with what it is beside it. A tap
 //! anywhere, a press, or Backspace goes back.
@@ -15,7 +17,7 @@ use crate::board::Metrics;
 use crate::model::{ChatKind, Shareable, State};
 use crate::nav::{NameText, keys};
 use crate::qr::QrImage;
-use crate::settings_text::channel_kind;
+use crate::settings_text::group_kind;
 use crate::view::form::{address, edited_name};
 use crate::view::header::{about, titled};
 use crate::view::setting::{End, ROW, Row, shell, titled_page};
@@ -28,7 +30,8 @@ const ADDRESS: u32 = 22;
 const ADDRESS_INSET: u32 = 10;
 const ADDRESS_GAP: u32 = 6;
 
-/// This node's title, address, name, code and location sharing.
+/// This node's title, address, name, code, location sharing, and message
+/// requests.
 #[inline(never)]
 pub(super) fn identity(state: &State, ui: &mut Ui, name: &NameText) {
     let m = state.metrics();
@@ -83,6 +86,12 @@ pub(super) fn identity(state: &State, ui: &mut Ui, name: &NameText) {
                     .show(ui, m)
                     .on_press(State::toggle_share_location);
             }
+            if let Some(refuse) = state.node.refuse_strangers() {
+                Row::new("Allow message requests", keys::MESSAGE_REQUESTS)
+                    .end(End::Switch(!refuse))
+                    .show(ui, m)
+                    .on_press(State::toggle_message_requests);
+            }
         },
     );
 }
@@ -120,22 +129,40 @@ const fn column(m: &Metrics) -> u32 {
 #[inline(never)]
 pub(super) fn share(state: &State, ui: &mut Ui, what: Shareable) {
     let m = state.metrics();
-    let (name, node, kind) = match what {
-        Shareable::Identity => (state.status.device_name.as_str(), true, None),
-        Shareable::Channel(chat) => match state.chat(chat) {
+    let uri = state.node.share_uri(what);
+    let peer = match what {
+        Shareable::Peer(peer) => state.peer(peer),
+        _ => None,
+    };
+    let (name, address_shown, kind) = match what {
+        Shareable::Identity => (
+            state.status.device_name.as_str(),
+            Some(state.node.address()),
+            None,
+        ),
+        // The address the link carries.
+        Shareable::Peer(_) => (
+            peer.as_ref().map_or("", |peer| peer.name.as_str()),
+            uri.as_deref()
+                .and_then(|uri| uri.strip_prefix("umsh:n:"))
+                .and_then(|rest| rest.split(':').next())
+                .and_then(|address| heapless::String::<44>::try_from(address).ok()),
+            None,
+        ),
+        Shareable::Group(chat) => match state.chat(chat) {
             Some(chat) => (
                 chat.name.as_str(),
-                false,
+                None,
                 match chat.kind {
-                    ChatKind::Channel { access } => Some(channel_kind(access)),
+                    ChatKind::Group { access } => Some(group_kind(access)),
                     ChatKind::Peer { .. } => None,
                 },
             ),
-            None => ("", false, None),
+            None => ("", None, None),
         },
     };
     // The code is made again where it is painted; what it says says when.
-    let revision = state.node.share_uri(what).map_or(0, |uri| hash(&uri));
+    let revision = uri.map_or(0, |uri| hash(&uri));
     let room = room(m);
     shell(ui, |ui| {
         ui.button(keys::SHARE_CODE, |ui, _| {
@@ -144,10 +171,10 @@ pub(super) fn share(state: &State, ui: &mut Ui, what: Shareable) {
                     .size(room, m.below_strip());
                 ui.column(|ui| {
                     line(ui, name, &font::BOLD, m.body, theme::TEXT).height(NAME);
-                    if node {
+                    if let Some(shown) = &address_shown {
                         address(
                             ui,
-                            &state.node.address(),
+                            shown,
                             &font::MONO,
                             m.small,
                             theme::TEXT_SECONDARY,

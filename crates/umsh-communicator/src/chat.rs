@@ -2,10 +2,10 @@
 //! frames the device node receives, over the store that keeps what they
 //! say.
 //!
-//! A channel is held while the device holds it (`PROP_DEV_CHANNEL_KEYS`).
-//! The device reports only its channels' tags: the keys of `public` and
-//! `EMERGENCY` are known by name, a channel joined here brings its own,
-//! and the device node hands over the rest.
+//! A group is held while the device holds it (`PROP_DEV_GROUP_KEYS`).
+//! The device reports only its groups' short group IDs: the keys of
+//! `public` and `EMERGENCY` are known by name, a group joined here brings
+//! its own, and the device node hands over the rest.
 
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -18,7 +18,7 @@ use core::fmt::Write as _;
 /// forward secrecy, with some to spare.
 const FORWARD_SECRECY_MAX: usize = 1024;
 
-use umsh_core::{ChannelKey, ChannelTag, NodeHint, PublicKey, base58};
+use umsh_core::{GroupKey, NodeHint, PublicKey, ShortGroupId, base58};
 use umsh_text::chat::{Change, ChatFacade, ChatOutput, Seeds};
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{
@@ -27,9 +27,9 @@ use umsh_text::engine::{
 };
 use umsh_text::node_adapter::{
     BudgetQuery, Departed, Departure, InboundText, Sent, TransmitPolicy, TransmitQueue,
-    WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS, WellKnownChannels,
+    WELL_KNOWN_GROUP_MAX_FLOOD_HOPS, WellKnownGroups,
 };
-use umsh_text::validate::DirectChannelProfile;
+use umsh_text::validate::DirectAndGroupProfile;
 use umsh_text::{ConversationKey, MessageType, SenderScope};
 use umsh_ux_communicator::avatar::{self, AvatarStyle, PeerShape};
 use umsh_ux_communicator::heapless::String;
@@ -43,14 +43,14 @@ use umsh_ux_communicator::{EditBuffer, EditText as _};
 use crate::batch::{Batch, Committed, Subject};
 use crate::ids::{ChatId, MessageId};
 use crate::record::{
-    self, BODY_MAX, BuiltinChannel, ChannelAccess, ChannelChange, ChatChange, ChatRecord, LinkInfo,
-    MessageMeta, MessageRecord, PeerRecord,
+    self, BODY_MAX, BuiltinGroup, ChatChange, ChatRecord, GroupAccess, GroupChange, LinkInfo,
+    MessageMeta, MessageRecord, PeerFilter, PeerRecord,
 };
 use crate::store::ChatStore;
 use crate::task::Command;
 
-mod channels;
 mod directory;
+mod groups;
 mod neighbors;
 mod peers;
 mod places;
@@ -58,8 +58,8 @@ mod repeats;
 mod routes;
 mod shown;
 
-pub(crate) use channels::Joined;
-pub use directory::{HeldChannel, KnownNode};
+pub use directory::{HeldGroup, KnownNode};
+pub(crate) use groups::Joined;
 pub(crate) use peers::short_age;
 pub(crate) use places::Gathered;
 
@@ -83,7 +83,7 @@ const TRANSMIT_WINDOW: usize = 4;
 
 /// How far a message travels when nothing narrower applies: as far as
 /// the protocol lets `public` go.
-const FLOOD_HOPS: u8 = WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS;
+const FLOOD_HOPS: u8 = WELL_KNOWN_GROUP_MAX_FLOOD_HOPS;
 
 /// How long after it was written a message of mine can be edited, as on
 /// the phones: peers keep only a bounded window of recent wire IDs, and a
@@ -98,6 +98,11 @@ const ANSWER_WINDOW_MS: u64 = 15 * 60 * 1000;
 /// newest one from a sender.
 const NEWEST_SCAN: usize = 64;
 
+/// The least time between two requests calling for attention: keys cost
+/// nothing to mint, so however many strangers write, no more than one
+/// request in this long sounds.
+pub const REQUEST_NOTIFY_GAP_MS: u64 = 10 * 60 * 1000;
+
 /// A message that came in part, as the engine is asked about it.
 struct Asked {
     conversation: ConversationKey,
@@ -109,7 +114,8 @@ struct Asked {
     present: u16,
     age_ms: u64,
     newest_id: Option<u8>,
-    shown: alloc::string::String,
+    /// What it shows before anything is missing.
+    lead: alloc::string::String,
 }
 
 impl Asked {
@@ -124,7 +130,7 @@ impl Asked {
             present: self.present,
             age_ms: self.age_ms,
             newest_id: self.newest_id,
-            shown: &self.shown,
+            lead: &self.lead,
         }
     }
 }
@@ -198,24 +204,24 @@ fn outcome(delivery: &record::Delivery) -> Option<bool> {
 /// What the node needs of the board's cryptography, which it does not
 /// carry itself.
 #[derive(Clone, Copy)]
-pub struct ChannelCrypto {
+pub struct GroupCrypto {
     /// The keys of `public` and `EMERGENCY`.
-    pub well_known: WellKnownChannels,
-    /// A channel's tag, as `umsh_crypto::CryptoEngine::derive_channel_tag`
-    /// derives it.
-    pub tag: fn(&ChannelKey) -> ChannelTag,
-    /// A named channel's key, as
-    /// `umsh_crypto::CryptoEngine::derive_named_channel_key` derives it, or
-    /// `None` for a name that names no channel.
-    pub named: fn(&str) -> Option<ChannelKey>,
+    pub well_known: WellKnownGroups,
+    /// A group's short group ID, as
+    /// `umsh_crypto::CryptoEngine::derive_short_group_id` derives it.
+    pub short_group_id: fn(&GroupKey) -> ShortGroupId,
+    /// A public group's key, as
+    /// `umsh_crypto::CryptoEngine::derive_public_group_key` derives it, or
+    /// `None` for a name that names no group.
+    pub public_group_key: fn(&str) -> Option<GroupKey>,
     /// Whether a signature by a key verifies, as
     /// `umsh_crypto::verify_ed25519_signature` checks it: the check a
     /// shared node's identity needs.
     pub verify: fn(&PublicKey, &[u8], &[u8; 64]) -> bool,
 }
 
-impl ChannelCrypto {
-    /// The channel keys a communicator's device lists hold after a reset
+impl GroupCrypto {
+    /// The group keys a communicator's device lists hold after a reset
     /// with none kept: `public` and `EMERGENCY` (`ulcp-device.md`, Lists
     /// Held by the Device's Store). The board hands them to the session as
     /// it holds the lists.
@@ -236,18 +242,18 @@ impl ChannelCrypto {
             )
         }
         Self {
-            well_known: WellKnownChannels::derive(),
-            tag: |key| engine().derive_channel_tag(key),
-            named: |name| engine().derive_named_channel_key(name).ok(),
+            well_known: WellKnownGroups::derive(),
+            short_group_id: |key| engine().derive_short_group_id(key),
+            public_group_key: |name| engine().derive_public_group_key(name).ok(),
             verify: umsh_crypto::verify_ed25519_signature,
         }
     }
 
-    fn builtin(&self, key: &ChannelKey) -> Option<BuiltinChannel> {
+    fn builtin(&self, key: &GroupKey) -> Option<BuiltinGroup> {
         if self.well_known.is_public(key) {
-            Some(BuiltinChannel::Public)
+            Some(BuiltinGroup::Public)
         } else if self.well_known.is_emergency(key) {
-            Some(BuiltinChannel::Emergency)
+            Some(BuiltinGroup::Emergency)
         } else {
             None
         }
@@ -258,9 +264,9 @@ impl ChannelCrypto {
 /// store.
 pub(crate) struct Chats<S> {
     store: Watched<S>,
-    crypto: ChannelCrypto,
+    crypto: GroupCrypto,
     heap: TextHeap,
-    facade: Option<ChatFacade<DirectChannelProfile>>,
+    facade: Option<ChatFacade<DirectAndGroupProfile>>,
     /// What the facade's engine runs as.
     seeds: Seeds,
     /// The store's IDs for the engine's handles, for the engine's
@@ -290,8 +296,8 @@ pub(crate) struct Chats<S> {
     /// that the store keeps no record of, a reaction or a deletion, goes
     /// under a session with forward secrecy: what its frames are held to.
     unkept_secrecy: BTreeMap<MessageHandle, bool>,
-    /// The device's channels, by tag.
-    held: Vec<ChannelTag>,
+    /// The device's groups, by short group ID.
+    held: Vec<ShortGroupId>,
     /// The frames the facade released, on their way to the device node.
     outbox: TransmitQueue,
     policy: TransmitPolicy,
@@ -317,10 +323,18 @@ pub(crate) struct Chats<S> {
     changing: routes::Changing,
     /// Sessions with forward secrecy, asked for or held, by peer.
     secrecy: BTreeMap<[u8; 32], peers::Session>,
+    /// How the last session with forward secrecy with each peer, or the
+    /// last attempt at one, ended, since the device started.
+    secrecy_last: BTreeMap<[u8; 32], umsh_ux_communicator::model::SecrecyOutcome>,
+    /// The session with forward secrecy last read for a peer's page, and
+    /// when, on the board's clock.
+    secrecy_read: Option<([u8; 32], crate::task::SecrecyRead, u64)>,
     /// What repeaters report hearing, by repeater.
     repeaters: BTreeMap<[u8; 32], neighbors::Repeater>,
     /// The nonce of the last Peer Repeaters Request.
     nonce: u16,
+    /// The last time Discover nearby asked, until a restart.
+    discovery: Option<peers::Discovery>,
     /// What the chats ask of the device node besides sending frames.
     commands: VecDeque<Command>,
     /// The saved peers, as last taken from the device.
@@ -338,10 +352,26 @@ pub(crate) struct Chats<S> {
     /// Whether test messages on `EMERGENCY` call for attention, as the
     /// device last said: the node sets it before each use.
     pub(crate) test_message_alerts: bool,
+    /// Whether the device identity refuses strangers, as the device last
+    /// said: the node sets it before each use.
+    pub(crate) refuse_strangers: bool,
+    /// Whether only saved peers are accepted, whatever else the store
+    /// accepts: limits that cover the peers. The node sets it before each
+    /// use.
+    pub(crate) saved_only: bool,
+    /// [`Chats::saved_only`] as whom the chats accept was last told.
+    told_saved_only: bool,
+    /// Strangers' text frames dropped while refusing them.
+    refused: u32,
+    /// The store's [`ChatStore::acceptance`] when whom it accepts was last
+    /// told to the engine and the device node.
+    acceptance: Option<u32>,
+    /// When a request last called for attention, on the uptime clock.
+    request_noticed_ms: Option<u64>,
 }
 
 impl<S: ChatStore> Chats<S> {
-    pub fn new(store: S, crypto: ChannelCrypto, heap: TextHeap) -> Self {
+    pub fn new(store: S, crypto: GroupCrypto, heap: TextHeap) -> Self {
         Self {
             store: Watched::new(store),
             crypto,
@@ -374,15 +404,24 @@ impl<S: ChatStore> Chats<S> {
             reading: BTreeSet::new(),
             changing: routes::Changing::new(),
             secrecy: BTreeMap::new(),
+            secrecy_last: BTreeMap::new(),
+            secrecy_read: None,
             repeaters: BTreeMap::new(),
             nonce: 0,
+            discovery: None,
             commands: VecDeque::new(),
             saved: Vec::new(),
             body: RefCell::new(vec![0; BODY_MAX]),
-            emergency: ConversationKey::ChannelGroup {
-                channel: (crypto.tag)(&crypto.well_known.emergency),
+            emergency: ConversationKey::GroupChat {
+                group: (crypto.short_group_id)(&crypto.well_known.emergency),
             },
             test_message_alerts: false,
+            refuse_strangers: false,
+            saved_only: false,
+            told_saved_only: false,
+            refused: 0,
+            acceptance: None,
+            request_noticed_ms: None,
             rows: RefCell::new(None),
             shown: RefCell::new(Shown::new()),
         }
@@ -403,7 +442,8 @@ impl<S: ChatStore> Chats<S> {
 
     /// Starts the chats as `local_key`, the device identity, carrying on
     /// each outbound stream from where the store left it. What the store
-    /// shows on its way went with the last session, and has failed.
+    /// shows on its way, out or in, went with the last session: the one has
+    /// failed, and the other is lost.
     pub fn start(
         &mut self,
         local_key: PublicKey,
@@ -414,11 +454,12 @@ impl<S: ChatStore> Chats<S> {
         if self.facade.is_some() {
             return;
         }
-        // Left unwritten, those messages read as sending until retried.
+        // Left unwritten, those messages read as sending until retried, or as
+        // still to come.
         self.rows.replace(None);
         _ = self.store.interrupt();
         let mut facade = ChatFacade::new(
-            DirectChannelProfile,
+            DirectAndGroupProfile,
             local_key,
             EngineConfig::default(),
             seeds,
@@ -435,61 +476,63 @@ impl<S: ChatStore> Chats<S> {
         self.hold(held.into_iter(), events);
     }
 
-    /// The device holds exactly `tags`.
+    /// The device holds exactly `short_ids`.
     pub fn hold(
         &mut self,
-        tags: impl Iterator<Item = ChannelTag>,
+        short_ids: impl Iterator<Item = ShortGroupId>,
         events: &mut dyn FnMut(NodeEvent),
     ) {
         self.held.clear();
-        self.held.extend(tags);
+        self.held.extend(short_ids);
         let Some(facade) = &mut self.facade else {
             return;
         };
-        let gone: Vec<ChannelTag> = facade
-            .channels()
-            .tags()
-            .filter(|tag| !self.held.contains(tag))
+        let gone: Vec<ShortGroupId> = facade
+            .groups()
+            .short_group_ids()
+            .filter(|short_id| !self.held.contains(short_id))
             .collect();
-        for tag in &gone {
-            facade.channels_mut().remove(tag);
+        for short_id in &gone {
+            facade.groups_mut().remove(short_id);
         }
         let well_known = self.crypto.well_known;
         for key in [well_known.public, well_known.emergency] {
-            let tag = (self.crypto.tag)(&key);
-            if self.held.contains(&tag) {
-                self.register(tag, key, events);
+            let short_id = (self.crypto.short_group_id)(&key);
+            if self.held.contains(&short_id) {
+                self.register(short_id, key, events);
             }
         }
     }
 
-    /// Whether the device holds a channel the chats have no key for: one
+    /// Whether the device holds a group the chats have no key for: one
     /// joined elsewhere, whose key the device node has.
     pub fn misses_keys(&self) -> bool {
-        self.facade
-            .as_ref()
-            .is_some_and(|facade| self.held.iter().any(|tag| !facade.channels().contains(tag)))
+        self.facade.as_ref().is_some_and(|facade| {
+            self.held
+                .iter()
+                .any(|short_id| !facade.groups().contains(short_id))
+        })
     }
 
-    /// Takes `key`, the key of a channel the device node holds, for the
-    /// channel the device lists under its tag.
-    pub fn learn_key(&mut self, key: ChannelKey, events: &mut dyn FnMut(NodeEvent)) {
-        let tag = (self.crypto.tag)(&key);
-        if self.held.contains(&tag) {
-            self.register(tag, key, events);
+    /// Takes `key`, the key of a group the device node holds, for the
+    /// group the device lists under its short group ID.
+    pub fn learn_key(&mut self, key: GroupKey, events: &mut dyn FnMut(NodeEvent)) {
+        let short_id = (self.crypto.short_group_id)(&key);
+        if self.held.contains(&short_id) {
+            self.register(short_id, key, events);
         }
     }
 
-    /// The frames the device node is to measure: those to each channel the
+    /// The frames the device node is to measure: those to each group the
     /// chats hold, and to each chat's peer.
     pub fn budget_queries(&self) -> Vec<BudgetQuery> {
         let Some(facade) = &self.facade else {
             return Vec::new();
         };
         let mut conversations: Vec<ConversationKey> = facade
-            .channels()
-            .tags()
-            .map(|channel| ConversationKey::ChannelGroup { channel })
+            .groups()
+            .short_group_ids()
+            .map(|group| ConversationKey::GroupChat { group })
             .collect();
         for record in self.store.chats().flatten() {
             if !conversations.contains(&record.conversation) {
@@ -499,7 +542,7 @@ impl<S: ChatStore> Chats<S> {
         conversations
             .into_iter()
             .filter_map(|conversation| {
-                BudgetQuery::new(facade.channels(), &self.policy, conversation)
+                BudgetQuery::new(facade.groups(), &self.policy, conversation)
             })
             .collect()
     }
@@ -567,42 +610,47 @@ impl<S: ChatStore> Chats<S> {
         Some(facade.max_body_len(conversation, self.budget(conversation)?))
     }
 
-    /// Holds the channel `key` names in the facade, and keeps a chat for
+    /// Holds the group `key` names in the facade, and keeps a chat for
     /// it.
-    fn register(&mut self, tag: ChannelTag, key: ChannelKey, events: &mut dyn FnMut(NodeEvent)) {
+    fn register(
+        &mut self,
+        short_id: ShortGroupId,
+        key: GroupKey,
+        events: &mut dyn FnMut(NodeEvent),
+    ) {
         let Some(facade) = &mut self.facade else {
             return;
         };
-        if facade.channels().contains(&tag) {
+        if facade.groups().contains(&short_id) {
             return;
         }
-        facade.channels_mut().register(tag, key, None);
+        facade.groups_mut().register(short_id, key, None, None);
         if !self
             .store
-            .channels()
+            .groups()
             .flatten()
-            .any(|channel| channel.tag == tag)
+            .any(|group| group.short_group_id == short_id)
         {
             let builtin = self.crypto.builtin(&key);
             let (name, access) = match builtin {
-                Some(builtin @ BuiltinChannel::Public) => {
-                    (record::name(builtin.name()), ChannelAccess::Named)
+                Some(builtin @ BuiltinGroup::Public) => {
+                    (record::name(builtin.name()), GroupAccess::Public)
                 }
-                Some(builtin @ BuiltinChannel::Emergency) => {
-                    (record::name(builtin.name()), ChannelAccess::Clear)
+                Some(builtin @ BuiltinGroup::Emergency) => {
+                    (record::name(builtin.name()), GroupAccess::Clear)
                 }
-                None => (channels::default_name(&key), ChannelAccess::Private),
+                None => (groups::default_name(&key), GroupAccess::Private),
             };
-            let change = ChannelChange::Add {
+            let change = GroupChange::Add {
                 name: name.as_str(),
                 access,
                 builtin,
             };
-            if self.store.update_channel(&tag, change).is_err() {
+            if self.store.update_group(&short_id, change).is_err() {
                 return;
             }
         }
-        let conversation = ConversationKey::ChannelGroup { channel: tag };
+        let conversation = ConversationKey::GroupChat { group: short_id };
         if self.store.chat_for(&conversation).is_none() {
             let open = ChatChange::Open {
                 conversation,
@@ -627,17 +675,34 @@ impl<S: ChatStore> Chats<S> {
         events: &mut dyn FnMut(NodeEvent),
     ) {
         // The key that authenticated the frame is one the node holds.
-        if let Some(key) = inbound.channel_key() {
-            let tag = (self.crypto.tag)(&key);
-            self.register(tag, key, events);
+        if let Some(key) = inbound.group_key() {
+            let short_id = (self.crypto.short_group_id)(&key);
+            self.register(short_id, key, events);
         }
         let Some(facade) = &mut self.facade else {
             return;
         };
-        let Some(source) = inbound.source(facade.channels()) else {
+        let Some(source) = inbound.source(facade.groups()) else {
             return;
         };
-        if let Some(key) = source.full_key() {
+        // Refused, a stranger's text is not kept. What requested an
+        // acknowledgment the device node judged before acknowledging it,
+        // and is never dropped here; what requested none reaches here past
+        // it, and is judged by the sender's key.
+        if self.refuse_strangers
+            && !inbound.rx.ack_requested
+            && let ConversationKey::Direct { peer } | ConversationKey::GroupDirect { peer, .. } =
+                source.envelope().conversation
+            && !self.accepts_sender(&peer)
+        {
+            self.refused = self.refused.saturating_add(1);
+            return;
+        }
+        // A stranger's request is not heard from: keys cost nothing to
+        // mint, and what is kept of how each node was heard is bounded.
+        if let Some(key) = source.full_key()
+            && self.store.accepted(&source.envelope().conversation)
+        {
             self.hear(&key, &inbound.rx, now_ms, events);
         }
         let Some(facade) = &mut self.facade else {
@@ -658,6 +723,67 @@ impl<S: ChatStore> Chats<S> {
         self.settle(Some(link), now_ms, time, events);
     }
 
+    /// Whether `key` is accepted: by the store, or while only saved peers
+    /// are, as a saved peer.
+    fn accepts_sender(&self, key: &PublicKey) -> bool {
+        if self.saved_only {
+            return self
+                .store
+                .peer(key)
+                .ok()
+                .flatten()
+                .is_some_and(|peer| peer.saved);
+        }
+        self.store.accepts_sender(key)
+    }
+
+    /// Tells the engine and the device node whom the store accepts at the
+    /// next [`Chats::sync_acceptance`], whether or not it changed.
+    pub fn resync_acceptance(&mut self) {
+        self.acceptance = None;
+    }
+
+    /// Strangers' text frames dropped while refusing them.
+    pub fn refused(&self) -> u32 {
+        self.refused
+    }
+
+    /// Tells the engine, and `publish`, whom the store accepts, if that
+    /// may have changed since they were last told. Once the chats have
+    /// started.
+    pub fn sync_acceptance(
+        &mut self,
+        publish: Option<crate::node::PublishAccepted>,
+        now_ms: u64,
+        time: Option<u32>,
+        events: &mut dyn FnMut(NodeEvent),
+    ) {
+        let acceptance = self.store.acceptance();
+        if self.acceptance == Some(acceptance) && self.told_saved_only == self.saved_only {
+            return;
+        }
+        let Some(facade) = &mut self.facade else {
+            return;
+        };
+        self.acceptance = Some(acceptance);
+        self.told_saved_only = self.saved_only;
+        let keys: BTreeSet<[u8; 32]> = if self.saved_only {
+            self.store
+                .peers(PeerFilter::Saved)
+                .filter_map(Result::ok)
+                .map(|peer| peer.key.0)
+                .collect()
+        } else {
+            self.store.accepted_senders().map(|key| key.0).collect()
+        };
+        let keys: Vec<[u8; 32]> = keys.into_iter().collect();
+        if let Some(publish) = publish {
+            publish(&keys);
+        }
+        facade.set_accepted(keys.iter().map(|key| PublicKey(*key)).collect(), now_ms);
+        self.settle(None, now_ms, time, events);
+    }
+
     /// Advances the engine's timers: reassembly, notification, repair.
     pub fn tick(&mut self, now_ms: u64, time: Option<u32>, events: &mut dyn FnMut(NodeEvent)) {
         let Some(facade) = &mut self.facade else {
@@ -669,6 +795,7 @@ impl<S: ChatStore> Chats<S> {
         self.lapse_repeats(now_ms, events);
         self.lapse_holds(now_ms, events);
         self.lapse_listings(now_ms, events);
+        self.lapse_offers(now_ms, events);
     }
 
     /// Asks again for `message` in `chat`, a message missing here or one
@@ -737,14 +864,17 @@ impl<S: ChatStore> Chats<S> {
         let Ok(Some(record)) = self.store.message(MessageId(message)) else {
             return false;
         };
-        if record.chat.0 != chat || self.asking.contains(&record.id) {
-            return false;
+        record.chat.0 == chat && self.offer(&record, now_ms, time).is_some()
+    }
+
+    /// For how much longer the user may ask for the missing parts of
+    /// `record`, when they may, in milliseconds.
+    fn offer(&self, record: &MessageRecord, now_ms: u64, time: Option<u32>) -> Option<u64> {
+        if self.asking.contains(&record.id) {
+            return None;
         }
-        let (Some(asked), Some(facade)) =
-            (self.partial(&record, now_ms, time), self.facade.as_ref())
-        else {
-            return false;
-        };
+        let asked = self.partial(record, now_ms, time)?;
+        let facade = self.facade.as_ref()?;
         let handle = self.handle_of(record.id);
         let offer = facade.missing_offer(
             &asked.message(),
@@ -752,7 +882,7 @@ impl<S: ChatStore> Chats<S> {
             handle.unwrap_or(MessageHandle(0)),
             now_ms,
         );
-        offer == MissingOffer::Ask
+        (offer == MissingOffer::Ask).then(|| ANSWER_WINDOW_MS.saturating_sub(asked.age_ms))
     }
 
     /// Asks the sender of `record`, a message that came in part, for every
@@ -807,14 +937,22 @@ impl<S: ChatStore> Chats<S> {
     }
 
     /// `record` as the engine is asked about it: a message that came in
-    /// part, while how long ago it came is known.
+    /// part, while how long ago it came is known and some of what it is
+    /// missing can still be had.
     fn partial(&self, record: &MessageRecord, now_ms: u64, time: Option<u32>) -> Option<Asked> {
-        let engine::CompletionStatus::Partial { present, count, .. } = record.status else {
+        let engine::CompletionStatus::Partial {
+            present,
+            count,
+            gaps,
+            ..
+        } = record.status
+        else {
             return None;
         };
         if record.direction != engine::Direction::Inbound
             || record.presence != engine::Presence::Present
             || record.flags.deleted
+            || gaps.is_settled()
         {
             return None;
         }
@@ -847,10 +985,10 @@ impl<S: ChatStore> Chats<S> {
                     && kept.wire_id.is_some()
             })
             .and_then(|kept| kept.wire_id);
-        let mut body = vec![0u8; BODY_MAX];
-        let shown = self
+        let mut body = self.body.borrow_mut();
+        let body = self
             .store
-            .body(record.id, &mut body)
+            .body(record.id, &mut body[..])
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -864,7 +1002,7 @@ impl<S: ChatStore> Chats<S> {
             present,
             age_ms,
             newest_id,
-            shown: alloc::string::String::from(shown),
+            lead: alloc::string::String::from(gaps.lead(body)),
         })
     }
 
@@ -889,15 +1027,25 @@ impl<S: ChatStore> Chats<S> {
             // change what a row shows.
             self.store.changed();
             self.outbox.enqueue(drain.outbound);
-            self.commit(&drain.outputs, link.take(), time, events);
+            self.commit(&drain.outputs, link.take(), now_ms, time, events);
             for output in &drain.outputs {
                 match output {
                     ChatOutput::Mutation(mutation) => self.note_partial(mutation, now_ms),
-                    ChatOutput::Event(engine::Event::MissingRequestFinished { handle, .. }) => {
+                    ChatOutput::Event(engine::Event::MissingRequestFinished {
+                        handle,
+                        outcome,
+                    }) => {
                         if let Some(id) = self.kept(*handle)
                             && self.asking.remove(&id)
                             && let Ok(Some(record)) = self.store.message(id)
                         {
+                            if *outcome == engine::MissingOutcome::Unavailable {
+                                let resolve = |_| None;
+                                let mut batch = Batch::new(time, &resolve);
+                                batch.unavailable(id);
+                                // Not kept, they can be asked for again.
+                                _ = self.store.commit(&batch);
+                            }
                             self.rows.replace(None);
                             self.store.changed();
                             events(NodeEvent::MessageChanged {
@@ -939,10 +1087,12 @@ impl<S: ChatStore> Chats<S> {
         &mut self,
         outputs: &[ChatOutput],
         link: Option<LinkInfo>,
+        now_ms: u64,
         time: Option<u32>,
         events: &mut dyn FnMut(NodeEvent),
     ) {
-        let outputs = &*self.quiet_tests(outputs);
+        let quiet = self.quiet_requests(outputs, now_ms);
+        let outputs = &*self.quiet_tests(&quiet);
         // How the messages whose delivery this reports stood before it, so
         // that one it brings to an outcome is announced as settled. One
         // being sent again has no outcome yet, whatever it last came to.
@@ -1014,7 +1164,7 @@ impl<S: ChatStore> Chats<S> {
                         && insert.notify
                 }
                 Change::UpdateBody { notify, .. } => *notify,
-                Change::Edit { .. } | Change::Delete { .. } => false,
+                Change::Edit { .. } | Change::Delete { .. } | Change::Placeholder { .. } => false,
             })
             .filter_map(|mutation| self.handles.get(&mutation.handle).copied())
             .collect();
@@ -1050,12 +1200,89 @@ impl<S: ChatStore> Chats<S> {
                 match &mut mutation.change {
                     Change::Insert(insert) => insert.notify = false,
                     Change::UpdateBody { notify, .. } => *notify = false,
-                    Change::Edit { .. } | Change::Delete { .. } => {}
+                    Change::Edit { .. } | Change::Delete { .. } | Change::Placeholder { .. } => {}
                 }
             }
             output
         };
         Cow::Owned(outputs.iter().map(quiet).collect())
+    }
+
+    /// `outputs`, with each request's message no longer asking to be
+    /// noticed, except the one that opens a request when none has called
+    /// for attention for [`REQUEST_NOTIFY_GAP_MS`]: later messages in a
+    /// request never do. They are kept and shown like any other, and
+    /// arrive only as changes.
+    fn quiet_requests<'a>(
+        &mut self,
+        outputs: &'a [ChatOutput],
+        now_ms: u64,
+    ) -> Cow<'a, [ChatOutput]> {
+        let arrivals: Vec<(usize, bool)> = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(at, output)| Some((at, self.request_arrival(output)?)))
+            .collect();
+        let mut quiet = Vec::new();
+        for (at, opens) in arrivals {
+            let due = self
+                .request_noticed_ms
+                .is_none_or(|then| now_ms.saturating_sub(then) >= REQUEST_NOTIFY_GAP_MS);
+            if opens && due {
+                self.request_noticed_ms = Some(now_ms);
+            } else {
+                quiet.push(at);
+            }
+        }
+        if quiet.is_empty() {
+            return Cow::Borrowed(outputs);
+        }
+        let mut outputs = outputs.to_vec();
+        for at in quiet {
+            if let ChatOutput::Mutation(mutation) = &mut outputs[at] {
+                match &mut mutation.change {
+                    Change::Insert(insert) => insert.notify = false,
+                    Change::UpdateBody { notify, .. } => *notify = false,
+                    Change::Edit { .. } | Change::Delete { .. } | Change::Placeholder { .. } => {}
+                }
+            }
+        }
+        Cow::Owned(outputs)
+    }
+
+    /// Whether `output` asks for a request's message to be noticed, and if
+    /// so whether it is the message that opens the request.
+    fn request_arrival(&self, output: &ChatOutput) -> Option<bool> {
+        let ChatOutput::Mutation(mutation) = output else {
+            return None;
+        };
+        match &mutation.change {
+            Change::Insert(insert)
+                if insert.notify && insert.direction == engine::Direction::Inbound =>
+            {
+                let conversation = &insert.conversation;
+                if self.store.accepted(conversation) {
+                    return None;
+                }
+                let chat = self.store.chat_for(conversation);
+                Some(chat.is_none_or(|chat| self.store.message_count(chat) == 0))
+            }
+            // A message completing: it opens the request when it is all
+            // its chat holds.
+            Change::UpdateBody { notify: true, .. } => {
+                let id = *self.handles.get(&mutation.handle)?;
+                let chat = self.store.message(id).ok()??.chat;
+                let record = self.store.chat(chat)?;
+                if !record.request() {
+                    return None;
+                }
+                Some(
+                    self.store.message_count(chat) == 1
+                        && self.store.message_id_at(chat, 0) == Some(id),
+                )
+            }
+            _ => None,
+        }
     }
 
     /// Whether `output` asks for a test message on `EMERGENCY` to be
@@ -1123,7 +1350,7 @@ impl<S: ChatStore> Chats<S> {
 
     // ─── Sending ─────────────────────────────────────────────────────
 
-    /// Carries `name` as the Sender Handle of our channel messages.
+    /// Carries `name` as the Sender Handle of our group messages.
     pub fn set_handle(&mut self, name: &str) {
         if let Some(facade) = &mut self.facade
             && facade.local_handle() != name
@@ -1638,7 +1865,7 @@ impl<S: ChatStore> Chats<S> {
         let Ok(drain) = facade.reject(composed, &checkpoints, self.seeds, now_ms) else {
             return;
         };
-        self.commit(&drain.outputs, None, time, events);
+        self.commit(&drain.outputs, None, now_ms, time, events);
         self.handles.clear();
         self.revisions.clear();
         self.superseded.clear();
@@ -1657,7 +1884,7 @@ impl<S: ChatStore> Chats<S> {
     ) -> Option<Departure> {
         loop {
             let facade = self.facade.as_mut()?;
-            match self.outbox.depart(facade.channels(), &self.policy)? {
+            match self.outbox.depart(facade.groups(), &self.policy)? {
                 Ok(mut departure) => {
                     self.bind_secrecy(&mut departure);
                     return Some(departure);
@@ -1806,19 +2033,65 @@ impl<S: ChatStore> Chats<S> {
         self.store.unread_chats()
     }
 
-    pub fn channel_chats(&self, chats: &mut model::ChannelChats) {
-        let channels =
-            self.store.chats().flatten().filter(|record| {
-                matches!(record.conversation, ConversationKey::ChannelGroup { .. })
-            });
-        for record in channels {
+    pub fn request_count(&self) -> usize {
+        self.store.request_count()
+    }
+
+    pub fn request_at(&self, index: usize) -> Option<model::ChatId> {
+        self.store.request_at(index).map(|chat| chat.0)
+    }
+
+    /// Takes up the request `chat`: it is the user's like any other chat.
+    pub fn accept_chat(&mut self, chat: model::ChatId, events: &mut dyn FnMut(NodeEvent)) {
+        if self
+            .store
+            .update_chat(ChatId(chat), ChatChange::Accept)
+            .is_ok()
+        {
+            events(NodeEvent::ChatChanged(chat));
+            self.announce_evicted(events);
+        }
+    }
+
+    /// Deletes the request `chat` and its messages. Its sender's next
+    /// message starts a new one.
+    pub fn decline_chat(&mut self, chat: model::ChatId, events: &mut dyn FnMut(NodeEvent)) {
+        if !self
+            .store
+            .chat(ChatId(chat))
+            .is_some_and(|kept| kept.request())
+        {
+            return;
+        }
+        if self
+            .store
+            .update_chat(ChatId(chat), ChatChange::Delete)
+            .is_ok()
+        {
+            events(NodeEvent::ChatRemoved(chat));
+        }
+    }
+
+    pub fn group_chats(&self, chats: &mut model::GroupChats) {
+        let groups = self
+            .store
+            .chats()
+            .flatten()
+            .filter(|record| matches!(record.conversation, ConversationKey::GroupChat { .. }));
+        for record in groups {
             if chats.push(record.id.0).is_err() {
                 break;
             }
         }
     }
 
-    pub fn message(&self, chat: model::ChatId, message: model::MessageId) -> Option<Message> {
+    pub fn message(
+        &self,
+        chat: model::ChatId,
+        message: model::MessageId,
+        now_ms: u64,
+        time: Option<u32>,
+    ) -> Option<Message> {
         if let Some(shown) = self.shown_message(chat, message) {
             return Some(shown);
         }
@@ -1826,7 +2099,7 @@ impl<S: ChatStore> Chats<S> {
         if record.chat.0 != chat {
             return None;
         }
-        self.message_of(&record, &self.conversation(chat)?)
+        Some(self.row_of(&record, now_ms, time)?.0)
     }
 
     pub fn rows(&self, chat: model::ChatId) -> usize {
@@ -2006,14 +2279,14 @@ impl<S: ChatStore> Chats<S> {
     }
 
     /// Who reacted to a message in `conversation`, as its details show
-    /// them: the peer of a direct chat as the chat shows them; a channel's
+    /// them: the peer of a direct chat as the chat shows them; a group's
     /// member by the name they are known by, or else by their address.
     fn reactor(
         &self,
         sender: SenderScope,
         conversation: &ConversationKey,
     ) -> Option<(String<32>, AvatarStyle)> {
-        let ConversationKey::ChannelGroup { channel } = conversation else {
+        let ConversationKey::GroupChat { group } = conversation else {
             let chat = self.store.chat_for(conversation)?;
             let record = self
                 .store
@@ -2029,7 +2302,7 @@ impl<S: ChatStore> Chats<S> {
                 hint,
                 self.facade
                     .as_ref()
-                    .and_then(|facade| facade.member_key(channel, &hint))
+                    .and_then(|facade| facade.member_key(group, &hint))
                     .or_else(|| self.only_peer_with(hint)),
             ),
             SenderScope::Local => return None,
@@ -2126,7 +2399,7 @@ impl<S: ChatStore> Chats<S> {
         }
     }
 
-    /// Removes the messages in `chat`, direct or channel, keeping the chat
+    /// Removes the messages in `chat`, direct or group, keeping the chat
     /// and where its conversation stands.
     pub fn clear_chat(&mut self, chat: model::ChatId, events: &mut dyn FnMut(NodeEvent)) {
         if self
@@ -2150,7 +2423,7 @@ impl<S: ChatStore> Chats<S> {
         self.store.message_count(ChatId(chat))
     }
 
-    /// Calls `chat` `name` here, or by its peer's or channel's own name
+    /// Calls `chat` `name` here, or by its peer's or group's own name
     /// when `None`.
     pub fn rename_chat(
         &mut self,
@@ -2198,6 +2471,7 @@ impl<S: ChatStore> Chats<S> {
         summary.unread = record.unread > 0;
         summary.muted = record.muted;
         summary.last_activity = record.last_activity;
+        summary.request = record.request();
         summary.forward_secret = self.sends_secret(&record.conversation);
         let last = self.store.messages(record.id, None).flatten().next();
         if let Some(last) = last.and_then(|last| self.message_of(&last, &record.conversation)) {
@@ -2220,36 +2494,36 @@ impl<S: ChatStore> Chats<S> {
     /// How a chat is shown: its name, its avatar, and whom it is with.
     fn face(&self, record: &ChatRecord) -> Option<(String<32>, AvatarStyle, ChatKind)> {
         match record.conversation {
-            ConversationKey::ChannelGroup { channel } => {
+            ConversationKey::GroupChat { group } => {
                 let kept = self
                     .store
-                    .channels()
+                    .groups()
                     .flatten()
-                    .find(|kept| kept.tag == channel)?;
-                // A built-in channel is shown by its own name, whatever was
+                    .find(|kept| kept.short_group_id == group)?;
+                // A built-in group is shown by its own name, whatever was
                 // kept for it.
                 let name = record
                     .name
                     .as_deref()
-                    .or(kept.builtin.map(BuiltinChannel::name))
+                    .or(kept.builtin.map(BuiltinGroup::name))
                     .unwrap_or(kept.name.as_str());
                 let builtin = kept.builtin.map(|builtin| match builtin {
-                    BuiltinChannel::Public => avatar::BuiltinChannel::Public,
-                    BuiltinChannel::Emergency => avatar::BuiltinChannel::Emergency,
+                    BuiltinGroup::Public => avatar::BuiltinGroup::Public,
+                    BuiltinGroup::Emergency => avatar::BuiltinGroup::Emergency,
                 });
-                let tint = [channel.0[0], channel.0[1], channel.0[2]];
+                let tint = [group.0[0], group.0[1], group.0[2]];
                 let access = match kept.access {
-                    ChannelAccess::Named => model::ChannelAccess::Named,
-                    ChannelAccess::Private => model::ChannelAccess::Private,
-                    ChannelAccess::Clear => model::ChannelAccess::Clear,
+                    GroupAccess::Public => model::GroupAccess::Public,
+                    GroupAccess::Private => model::GroupAccess::Private,
+                    GroupAccess::Clear => model::GroupAccess::Clear,
                 };
                 Some((
                     cut(name),
-                    AvatarStyle::channel(builtin, name, tint),
-                    ChatKind::Channel { access },
+                    AvatarStyle::group(builtin, name, tint),
+                    ChatKind::Group { access },
                 ))
             }
-            ConversationKey::Direct { peer } | ConversationKey::ChannelDirect { peer, .. } => {
+            ConversationKey::Direct { peer } | ConversationKey::GroupDirect { peer, .. } => {
                 let kept = self.store.peer(&peer).ok().flatten();
                 let lettering = address(&peer.0);
                 let lettering = lettering.get(..4).unwrap_or_default();
@@ -2284,6 +2558,28 @@ impl<S: ChatStore> Chats<S> {
         }
     }
 
+    /// `record` as its row shows it, and for how much longer, in
+    /// milliseconds, its missing parts can be asked for, when they can.
+    fn row_of(
+        &self,
+        record: &MessageRecord,
+        now_ms: u64,
+        time: Option<u32>,
+    ) -> Option<(Message, Option<u64>)> {
+        let mut message = self.message_of(record, &self.conversation(record.chat.0)?)?;
+        let mut offer = None;
+        if let Some(parts) = &mut message.parts
+            && !parts.coming
+            && !parts.gaps.is_empty()
+        {
+            offer = self.offer(record, now_ms, time);
+            parts.askable = offer.is_some();
+        }
+        Some((message, offer))
+    }
+
+    /// `record` as it is shown, apart from whether its missing parts can be
+    /// asked for, which [`row_of`](Self::row_of) finds.
     fn message_of(
         &self,
         record: &MessageRecord,
@@ -2301,7 +2597,7 @@ impl<S: ChatStore> Chats<S> {
             .then(|| self.status_name(record, conversation))
             .flatten();
         let direction = direction(record.direction);
-        let channel = matches!(conversation, ConversationKey::ChannelGroup { .. });
+        let group = matches!(conversation, ConversationKey::GroupChat { .. });
         let delivery = match direction {
             model::Direction::Inbound => model::Delivery::Delivered,
             model::Direction::Outbound => {
@@ -2318,7 +2614,7 @@ impl<S: ChatStore> Chats<S> {
                     model::Delivery::Delivered
                 } else if delivery.sent == 0 {
                     model::Delivery::Sending
-                } else if !channel && self.confirming(record.id) {
+                } else if !group && self.confirming(record.id) {
                     model::Delivery::Confirming
                 } else {
                     model::Delivery::Sent
@@ -2357,21 +2653,12 @@ impl<S: ChatStore> Chats<S> {
             parts: match record.status {
                 engine::CompletionStatus::Complete => None,
                 engine::CompletionStatus::Partial {
-                    present,
-                    count,
-                    finalized,
-                } => {
-                    let all = 1u16
-                        .checked_shl(u32::from(count))
-                        .map_or(u16::MAX, |bit| bit - 1);
-                    // What is asked for again is awaited, not lost.
-                    let lost = finalized && !self.asking.contains(&record.id);
-                    Some(model::Parts {
-                        count,
-                        received: present,
-                        lost: if lost { all & !present } else { 0 },
-                    })
-                }
+                    finalized, gaps, ..
+                } => Some(model::Parts {
+                    gaps,
+                    coming: !finalized || self.asking.contains(&record.id),
+                    askable: false,
+                }),
             },
             via: match direction {
                 model::Direction::Outbound => self.via(record.id),
@@ -2459,14 +2746,14 @@ impl<S: ChatStore> Chats<S> {
         })
     }
 
-    /// The hint an incoming channel message names its sender by, and the
+    /// The hint an incoming group message names its sender by, and the
     /// key behind it when one is known.
     fn sender_key(
         &self,
         scope: SenderScope,
         conversation: &ConversationKey,
     ) -> Option<(NodeHint, Option<PublicKey>)> {
-        let ConversationKey::ChannelGroup { channel } = conversation else {
+        let ConversationKey::GroupChat { group } = conversation else {
             return None;
         };
         match scope {
@@ -2474,7 +2761,7 @@ impl<S: ChatStore> Chats<S> {
                 hint,
                 self.facade
                     .as_ref()
-                    .and_then(|facade| facade.member_key(channel, &hint))
+                    .and_then(|facade| facade.member_key(group, &hint))
                     .or_else(|| self.only_peer_with(hint)),
             )),
             SenderScope::Peer(key) => Some((key.hint(), Some(key))),
@@ -2482,7 +2769,7 @@ impl<S: ChatStore> Chats<S> {
         }
     }
 
-    /// Who sent an incoming channel message, as the channel shows them:
+    /// Who sent an incoming group message, as the group shows them:
     /// by the name they gave, or else by their address.
     fn record_sender(
         &self,
@@ -2566,6 +2853,7 @@ fn emote(reaction: model::Reaction) -> Option<crate::Reaction> {
         model::Reaction::Exclaim => crate::Reaction::Exclaim,
         model::Reaction::Question => crate::Reaction::Question,
         model::Reaction::Emoji(_) => return crate::Reaction::from_body(reaction.face()),
+        model::Reaction::Infinity => return crate::Reaction::from_body("\u{267E}\u{FE0F}"),
         model::Reaction::Other => return None,
     })
 }

@@ -4,10 +4,18 @@ import android.content.ClipboardManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.placeCursorAtEnd
 import androidx.compose.runtime.remember
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.tryPerformAccessibilityChecks
 import com.voria.umsh.app.A11yValidator
@@ -29,9 +37,11 @@ import androidx.compose.ui.test.LayoutDirection
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.unit.LayoutDirection
 import com.voria.umsh.features.conversations.bubbleShape
+import com.voria.umsh.features.conversations.enterSends
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -62,11 +72,12 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
-import com.voria.umsh.models.ChannelKind
-import com.voria.umsh.models.ChannelSummary
+import com.voria.umsh.models.GroupKind
+import com.voria.umsh.models.GroupSummary
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.models.Octets
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -115,28 +126,28 @@ class DesignSystemTest {
     }
 
     @Test
-    fun aBadgeNamesItsChannelByTitle() {
-        val channel = ChannelSummary(
-            id = "ID", kind = ChannelKind.Named, canonicalName = null, name = "🔥 Hot Topic", alias = null,
-            channelIdHex = "5b2a", tint = Octets(byteArrayOf(0x5b, 0x2a, 0x86.toByte())), regionCode = null,
+    fun aBadgeNamesItsGroupByTitle() {
+        val group = GroupSummary(
+            id = "ID", kind = GroupKind.Public, canonicalName = null, name = "🔥 Hot Topic", alias = null,
+            groupHintHex = "5b2a", tint = Octets(byteArrayOf(0x5b, 0x2a, 0x86.toByte())), regionCode = null,
             maxFloodHops = null, joinedPhone = true, notificationsEnabled = true, joinedAtMs = null,
             conversationAddress = null,
         )
-        compose.setContent { UmshTheme(fallbackScheme = true) { ChannelBadge(channel, Modifier.testTag("badge")) } }
+        compose.setContent { UmshTheme(fallbackScheme = true) { GroupBadge(group, Modifier.testTag("badge")) } }
         compose.onNodeWithTag("badge").assert(
             SemanticsMatcher.expectValue(
                 SemanticsProperties.ContentDescription,
-                listOf(context.getString(R.string.channel_badge, "Hot Topic")),
+                listOf(context.getString(R.string.group_badge, "Hot Topic")),
             ),
         )
     }
 
     @Test
     fun aNeverNamedBadgeSpellsItsIdentifier() {
-        val channel = channel(kind = ChannelKind.PrivateKey, name = null, idHex = "3f9a")
-        compose.setContent { UmshTheme(fallbackScheme = true) { ChannelBadge(channel, Modifier.testTag("badge")) } }
+        val group = group(kind = GroupKind.PrivateKey, name = null, hintHex = "3f9a")
+        compose.setContent { UmshTheme(fallbackScheme = true) { GroupBadge(group, Modifier.testTag("badge")) } }
         val spoken = compose.onNodeWithTag("badge").fetchSemanticsNode().config[SemanticsProperties.Text].single()
-        assertEquals(context.getString(R.string.channel_badge_private, "\u2066" + "3F9A\u2069"), spoken.text)
+        assertEquals(context.getString(R.string.group_badge_private, "\u2066" + "3F9A\u2069"), spoken.text)
         assertEquals(VerbatimTtsAnnotation("3F9A"), spoken.getTtsAnnotations(0, spoken.length).single().item)
     }
 
@@ -293,7 +304,7 @@ class DesignSystemTest {
      * D17's accepted exception: a reaction chip is 32 dp (WCAG 2.5.8's 24 dp
      * minimum holds, and the message's actions reach it too). The member
      * avatar (28 dp) is the other accepted exception; it is drawn only inside
-     * a channel thread and is covered by the same suppression in ATF runs.
+     * a group thread and is covered by the same suppression in ATF runs.
      */
     @Test
     fun touchTargetsAreFullSizeOrAnAcceptedException() {
@@ -334,9 +345,128 @@ class DesignSystemTest {
         compose.onAllNodes(isRoot()).tryPerformAccessibilityChecks()
     }
 
-    private fun channel(kind: ChannelKind, name: String?, idHex: String) = ChannelSummary(
+    /**
+     * A phone's sheet passes ATF with only its accepted exceptions (the drag
+     * handle and the scrim's sliver): Material moves the sheet up after its
+     * tagged modifier, and the join still finds the handle's tag.
+     */
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test
+    fun aSheetOnAPhoneHasOnlyItsAcceptedExceptions() {
+        compose.setContent {
+            UmshTheme(fallbackScheme = true) {
+                UmshBottomSheet(onDismissRequest = {}) {
+                    Text("Ten minutes out.", Modifier.testTag("sheet text"))
+                }
+            }
+        }
+        compose.onNodeWithTag("sheet text").assertIsDisplayed()
+        compose.onNodeWithTag(Tags.SHEET_DRAG_HANDLE, useUnmergedTree = true).assertExists()
+        compose.onAllNodes(isRoot()).tryPerformAccessibilityChecks()
+    }
+
+    // --- P5g: hardware keyboard and mouse ----------------------------------
+
+    /** The composer over [draft], counting sends, with a hardware keyboard or none. */
+    private fun composer(draft: TextFieldState, keyboard: Boolean, sends: () -> Unit) {
+        compose.setContent {
+            UmshTheme(fallbackScheme = true) {
+                CompositionLocalProvider(LocalHardwareKeyboard provides keyboard) {
+                    Composer(
+                        draft = draft,
+                        editText = remember { TextFieldState() },
+                        title = "Ridge Medic",
+                        state = ComposerState.Ready,
+                        security = MessageSecurity.Encrypted,
+                        mode = ComposeMode.Plain,
+                        replyName = null,
+                        sending = false,
+                        onSend = sends,
+                        onCancelMode = {},
+                        onConnectRadio = null,
+                        focusRequester = remember { FocusRequester() },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag(Tags.COMPOSER_FIELD).performClick()
+        // A click puts the cursor under the pointer, which on a narrow screen
+        // (API 31's 320 dp) falls inside the draft; the keys go at its end.
+        compose.runOnIdle { draft.edit { placeCursorAtEnd() } }
+    }
+
+    /** With a hardware keyboard (D26), Enter sends and Shift+Enter starts a new line. */
+    @Test
+    fun withAHardwareKeyboardEnterSendsAndShiftEnterBreaksTheLine() {
+        val draft = TextFieldState("Ten minutes out.")
+        var sent = 0
+        composer(draft, keyboard = true) { sent++ }
+        compose.onNodeWithTag(Tags.COMPOSER_FIELD).performKeyInput {
+            withKeyDown(Key.ShiftLeft) { pressKey(Key.Enter) }
+        }
+        compose.runOnIdle {
+            assertEquals(0, sent)
+            assertEquals("Ten minutes out.\n", draft.text.toString())
+        }
+        compose.onNodeWithTag(Tags.COMPOSER_FIELD).performKeyInput { pressKey(Key.Enter) }
+        compose.runOnIdle {
+            assertEquals(1, sent)
+            // The newline Enter would have typed is not there.
+            assertEquals("Ten minutes out.\n", draft.text.toString())
+        }
+    }
+
+    /** Enter while the IME is still composing a word is the IME's: it commits the word, never a send (D26). */
+    @Test
+    fun enterDuringACompositionDoesNotSend() {
+        var sent = 0
+        for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+            val enter = KeyEvent(android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_ENTER))
+            assertFalse(enterSends(enter, hardwareKeyboard = true, composing = true) { sent++ })
+            assertTrue(enterSends(enter, hardwareKeyboard = true, composing = false) { sent++ })
+        }
+        // Once, on the press.
+        assertEquals(1, sent)
+    }
+
+    /** With none, Enter is the soft keyboard's: a new line, never a send. */
+    @Test
+    fun withoutAHardwareKeyboardEnterBreaksTheLine() {
+        val draft = TextFieldState("Ten minutes out.")
+        var sent = 0
+        composer(draft, keyboard = false) { sent++ }
+        compose.onNodeWithTag(Tags.COMPOSER_FIELD).performKeyInput { pressKey(Key.Enter) }
+        compose.runOnIdle {
+            assertEquals(0, sent)
+            assertEquals("Ten minutes out.\n", draft.text.toString())
+        }
+    }
+
+    /**
+     * The radio control takes keyboard focus (D26), as Tab moves it;
+     * Material's Surface draws its focus and hover states. Its semantics
+     * are cleared for one spoken description, so focus is read from the
+     * layout.
+     */
+    @Test
+    fun theRadioControlTakesKeyboardFocus() {
+        var focused = false
+        compose.setContent {
+            UmshTheme(fallbackScheme = true) {
+                Box(Modifier.onFocusChanged { focused = it.hasFocus }) {
+                    RadioControl(radio = null, now = Instant.EPOCH, onShowDetails = {})
+                }
+            }
+        }
+        compose.onNodeWithTag(Tags.RADIO_CONTROL).performMouseInput { moveTo(center) }
+        // Through the window, as a keyboard's Tab arrives: Android moves focus into the content.
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_TAB)
+        compose.runOnIdle { assertTrue("Tab reaches the radio control", focused) }
+    }
+
+    private fun group(kind: GroupKind, name: String?, hintHex: String) = GroupSummary(
         id = "ID", kind = kind, canonicalName = null, name = name, alias = null,
-        channelIdHex = idHex, tint = Octets(byteArrayOf(0x3f, 0x9a.toByte(), 0x10)), regionCode = null,
+        groupHintHex = hintHex, tint = Octets(byteArrayOf(0x3f, 0x9a.toByte(), 0x10)), regionCode = null,
         maxFloodHops = null, joinedPhone = true, notificationsEnabled = true, joinedAtMs = null,
         conversationAddress = null,
     )

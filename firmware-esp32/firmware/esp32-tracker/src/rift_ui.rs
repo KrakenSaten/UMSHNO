@@ -17,7 +17,7 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use umsh_ux_communicator::input::{Arrow, Input, TouchPhase};
 use umsh_ux_communicator::model::{
-    ChannelChats, ChatId, ChatKind, Delivery, Direction, Message, MessageId, Node as _, NodeEvent,
+    ChatId, ChatKind, Delivery, Direction, GroupChats, Message, MessageId, Node as _, NodeEvent,
     Presence, brightness_level,
 };
 
@@ -145,7 +145,7 @@ static NODE: AtomicPtr<Node> = AtomicPtr::new(core::ptr::null_mut());
 /// The channels' chats in the order RIFT 2 numbers them: by chat
 /// identifier, which counts up as chats are made, so a channel keeps its
 /// index while it is joined.
-static CHANNELS: Mutex<RefCell<ChannelChats>> = Mutex::new(RefCell::new(ChannelChats::new()));
+static CHANNELS: Mutex<RefCell<GroupChats>> = Mutex::new(RefCell::new(GroupChats::new()));
 
 /// The installed MeshCore engine's version, as read at start.
 static MESHCORE: Mutex<RefCell<Option<[u8; 32]>>> = Mutex::new(RefCell::new(None));
@@ -366,8 +366,8 @@ pub(crate) fn fingerprint(chat: ChatId) -> u32 {
 }
 
 fn refresh_channels(node: &Node) {
-    let mut chats = ChannelChats::new();
-    node.channel_chats(&mut chats);
+    let mut chats = GroupChats::new();
+    node.group_chats(&mut chats);
     chats.sort_unstable();
     critical_section::with(|cs| *CHANNELS.borrow_ref_mut(cs) = chats);
 }
@@ -1124,7 +1124,7 @@ fn arrived(node: &Node, chat: ChatId, message: MessageId) {
     // The whole text, by its length: RIFT 2 shows all of it.
     let text: &str = &received.text;
     match summary.kind {
-        ChatKind::Channel { .. } => {
+        ChatKind::Group { .. } => {
             let Some(index) = channel_index(chat) else {
                 return;
             };
@@ -1226,7 +1226,7 @@ fn restore(node: &Node) {
         let Some(summary) = node.chat(chat) else {
             continue;
         };
-        if matches!(summary.kind, ChatKind::Channel { .. }) && channel_index(chat).is_none() {
+        if matches!(summary.kind, ChatKind::Group { .. }) && channel_index(chat).is_none() {
             continue;
         }
         let rows = node.rows(chat);
@@ -1300,7 +1300,7 @@ fn restore_one(node: &Node, chat: ChatId, message: MessageId, unread: bool) -> b
         ticket: 0,
     };
     let sender: CText<40> = match summary.kind {
-        ChatKind::Channel { .. } => {
+        ChatKind::Group { .. } => {
             let Some(index) = channel_index(chat) else {
                 return false;
             };

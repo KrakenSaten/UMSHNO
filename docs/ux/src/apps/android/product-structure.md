@@ -19,14 +19,14 @@ These do not change between platforms:
   the delivery and readiness states;
 - what each screen is for and what information it carries;
 - each destructive action's own wording and its own confirmation; and
-- the canonical rendering of addresses, hints, peer avatars, and channel
+- the canonical rendering of addresses, hints, peer avatars, and group
   badges ([Peer Identity](../peer-identity-and-sessions.md),
-  [Channel Badges](../channel-badges.md)).
+  [Group Badges](../group-badges.md)).
 
 ## Platform character
 
 - Jetpack Compose and Material 3 components, with Material 3 dynamic color for
-  app chrome. Avatars, channel badges, and message bubbles keep the fixed colors
+  app chrome. Avatars, group badges, and message bubbles keep the fixed colors
   their canonical rules give them.
 - Material Symbols for icons, auto-mirrored in right-to-left layouts except
   where direction is literal (a bearing arrow).
@@ -35,22 +35,30 @@ These do not change between platforms:
   dialog where iOS uses an editing sheet, `AlertDialog` for confirmations,
   long-press `DropdownMenu` for context menus, the Android Sharesheet for
   sharing.
-- Font scale, TalkBack, high-contrast text, remove-animations, and switch
-  access are supported on every screen. Touch targets are at least 48 dp.
+- Every screen is laid out for font scale up to 200% and Display size
+  Largest (rows reflow, [AQ](mockups.md#aq-large-text)), for high-contrast
+  text and Remove animations. Every control is to give TalkBack and Switch
+  Access a label, a role, and actions; the Accessibility Test Framework
+  checks the labels, and the spoken checks are on the Pixel checklist
+  (Android ADR 0011).
+  Touch targets are at least 48 dp, except reaction chips (32 dp), a group
+  member's avatar (28 dp), a message with one line (40–44 dp), whose actions
+  the message's menu also reaches, and Material's sheet drag handle, which a
+  swipe on the sheet and Back stand in for.
 
 ## Destinations
 
 | Order | Destination | Icon | Holds |
 |---|---|---|---|
-| 1 | **Conversations** | `forum` | Direct and channel conversations, drafts, unread state |
+| 1 | **Chats** | `forum` | Direct chats and Group Chats, drafts, unread state |
 | 2 | **Peers** | `hub` | Known nodes, saved peers, repeaters, discovery, adding peers |
 | 3 | **Map** | `map` | Nodes with usable location, and the node cards and list over them |
-| 4 | **Settings** | `settings` | Your identity and its channels, the radio, devices, routing, regions, notifications, storage, diagnostics, about |
+| 4 | **Settings** | `settings` | Your identity and its groups, the radio, devices, routing, regions, notifications, storage, diagnostics, about |
 
 The selected item uses the filled icon; the others use the outlined one.
-Conversations is the start destination.
+Chats is the start destination.
 
-The Conversations item carries a numbered badge with the count of conversations
+The Chats item carries a numbered badge with the count of conversations
 that have unread messages, not the count of messages. No other item is badged
 for routine activity.
 
@@ -63,7 +71,7 @@ window width, not the device type:
 |---|---|---|
 | Compact, under 600 dp (phones, folded foldables) | `NavigationBar` at the bottom | One |
 | Medium, 600–839 dp (small tablets portrait, unfolded foldables portrait) | Collapsed `WideNavigationRail` (96 dp) at the start edge | One |
-| Expanded, 840 dp and wider (tablets, unfolded foldables landscape, desktop windows) | Collapsed `WideNavigationRail` (96 dp) at the start edge | Two for Conversations, Peers, and Settings when the window is at least 480 dp tall, otherwise one; one for Map |
+| Expanded, 840 dp and wider (tablets, unfolded foldables landscape, desktop windows) | Collapsed `WideNavigationRail` (96 dp) at the start edge | Two for Chats, Peers, and Settings when the window is at least 480 dp tall, otherwise one; one for Map |
 
 A phone in landscape is expanded in width but under 480 dp tall, so it gets
 the rail and one pane, as a medium window does. The Map's node list follows
@@ -82,12 +90,12 @@ switches, configuration changes, and process death.
 2. Selecting the destination already shown pops its stack to its root, and
    scrolls the root to the top if it is already there.
 3. Back pops the current destination's stack.
-4. Back at the root of Peers, Map, or Settings selects Conversations.
-5. Back at the root of Conversations leaves the app.
+4. Back at the root of Peers, Map, or Settings selects Chats.
+5. Back at the root of Chats leaves the app.
 
 Back is predictive throughout: the system's back gesture previews the screen
 underneath before it is committed, and previews leaving the app at the
-Conversations root. A screen that would lose unsaved input on back (a
+Chats root. A screen that would lose unsaved input on back (a
 full-screen editor with changes) asks before discarding instead of taking part
 in the preview.
 
@@ -98,7 +106,7 @@ pages pushed above it. It hides on screens whose bottom edge belongs to their
 own input or controls:
 
 - conversation threads, where the composer owns the bottom edge;
-- full-screen dialogs (editors such as the manual path editor and channel
+- full-screen dialogs (editors such as the manual path editor and group
   creation);
 - the QR scanner; and
 - onboarding, Storage unavailable, and the two identity screens, which replace
@@ -120,7 +128,7 @@ and selecting a rail destination closes these pages first, through their
 guards.
 
 From 840 dp wide and 480 dp tall, the short forms open in a dialog surface
-instead: Join channel, New channel, a device's Wi-Fi network, Regions for
+instead: Join group, New group, a device's Wi-Fi network, Regions for
 this place, and Choose a radio. The surface is at most 640 dp wide and 90% of
 the window tall, over a scrim on the content area only; tapping the scrim
 does nothing.
@@ -131,11 +139,11 @@ the content area, under a dialog's scrim when one is open.
 
 ### Panes on tablets and foldables
 
-Conversations, Peers, and Settings use `ListDetailPaneScaffold`:
+Chats, Peers, and Settings use `ListDetailPaneScaffold`:
 
 | Destination | List pane | Detail pane |
 |---|---|---|
-| Conversations | Conversation list | The open conversation |
+| Chats | Conversation list | The open conversation |
 | Peers | Peers list | The open peer page, and what it pushes |
 | Settings | Settings overview | The open settings page, and what it pushes |
 
@@ -247,10 +255,10 @@ Each global action from the guidelines has one place:
 
 | Action | Where |
 |---|---|
-| Scan a UMSH QR code | **Scan** (`qr_code_scanner`) in the top app bar of the Conversations and Peers roots, and the scan button in the Add peer and Join channel fields |
-| Import a pasted or opened `umsh:` URI | Deep link, the Add peer page, and Join channel |
-| Share your public identity | Your identity in Settings, and the Add peer flow |
-| Create or join a channel | Settings, and the new-chat action in Conversations |
+| Scan a UMSH QR code | **Scan** (`qr_code_scanner`) in the top app bar of the Chats and Peers roots, Add peer's **Scan code** tile, and the scan button in the Enter address and Join group fields |
+| Import a pasted or opened `umsh:` URI | Deep link, Add peer's **Enter address** page, and Join group |
+| Share your public identity | Your identity in Settings, and Add peer's **My code** tile |
+| Create or join a group | Settings, and the new-chat action in Chats |
 | Find observed nodes | **Discover** in Peers, and on a peer page |
 | Inspect and change the radio | The radio control |
 | Understand why sending is unavailable | The problem banner, and the blocked Send button |
@@ -259,10 +267,10 @@ Each global action from the guidelines has one place:
 ### QR scanner
 
 The scanner is one shared action with one flow, reachable from both
-Conversations and Peers:
+Chats and Peers:
 
-1. **Scan**, or the scan button in the Add peer or Join channel field, opens
-   the scanner as an app-level full-screen page above the shell. It asks for
+1. **Scan**, Add peer's **Scan code** tile, or the scan button in the Enter
+   address or Join group field, opens the scanner as an app-level full-screen page above the shell. It asks for
    the camera permission the first time it opens.
 2. The scanner accepts only `umsh:` codes. Any other code is reported as not a
    UMSH code, and the scanner keeps running.
@@ -271,9 +279,13 @@ Conversations and Peers:
    - A node code opens the import preview as a bottom sheet over that
      screen. A node already saved, or the companion radio, opens its peer
      page instead, and this phone's own code opens Your identity.
-   - A channel code opens the channel preview as a bottom sheet over that
-     screen; scanned from the Join channel field, it fills the field and
+   - A group code opens the group preview as a bottom sheet over that
+     screen; scanned from the Join group field, it fills the field and
      previews there.
+   - From Add peer's **Scan code** tile, no sheet opens over the radar. A
+     new node or a group code opens Enter address, which previews it at
+     once, and this phone's own code shows **That's your own code** and
+     stays on Add peer.
 
    An unsaved node's code is previewed even though an opened node link is
    not (see Deep links), because the user has not yet seen what the code
@@ -282,8 +294,7 @@ Conversations and Peers:
    the conversation from the screen the scan started from. Dismissing it
    returns there.
 
-The iOS app has no in-app scanner yet; when it gets one, it takes the same
-place.
+The iOS app's scanner is reached from Add Peer's **Scan Code** tile.
 
 ## Deep links
 
@@ -291,11 +302,12 @@ The app handles the `umsh` scheme through an intent filter, routed as the iOS
 app routes `onOpenURL`. Links are held until launch has loaded the store.
 
 1. `umsh:gs:` and `umsh:gk:`, and the deprecated `umsh:cs:` and `umsh:ck:`,
-   are channels. Settings › Channels is selected, and Join channel opens over
+   are groups. Settings › Groups is selected, and Join group opens over
    it with the link's preview.
 2. Any other `umsh:` link is looked up as a node.
-   1. A link that does not parse opens Add peer as a sheet over whatever was
-      showing (`add-peer.svg` 5), which says what is wrong with it.
+   1. A link that does not parse opens a sheet titled Add peer over whatever
+      was showing (`add-peer.svg` 5): Enter address's field and **Preview**,
+      saying what is wrong with it.
    2. A link to this phone's own identity selects Settings at Your identity.
    3. Any other node opens its peer page as an app-level page above whatever
       was showing, without the import preview. Close and Back return to where
@@ -306,7 +318,7 @@ app routes `onOpenURL`. Links are held until launch has loaded the store.
 
 ### Notification taps
 
-1. A message notification selects Conversations and opens that conversation
+1. A message notification selects Chats and opens that conversation
    above the list.
 2. A notification about a node that sends text messages does the same, opening
    an empty conversation if there is none.

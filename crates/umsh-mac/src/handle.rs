@@ -1,14 +1,14 @@
 use core::future::poll_fn;
 
 use rand::Rng;
-use umsh_core::{ChannelKey, PublicKey};
+use umsh_core::{GroupKey, PublicKey};
 use umsh_hal::{Clock, CounterStore};
 use umsh_sync::AsyncRefCell;
 
 use crate::{
-    AddPeerError, CapacityError, DEFAULT_ACKS, DEFAULT_CHANNELS, DEFAULT_DUP, DEFAULT_FRAME,
-    DEFAULT_IDENTITIES, DEFAULT_PEERS, DEFAULT_ROUTE_HOLDS, DEFAULT_RX_STRANGERS, DEFAULT_TX,
-    Platform,
+    AddPeerError, CapacityError, DEFAULT_ACKS, DEFAULT_DUP, DEFAULT_FRAME, DEFAULT_GROUPS,
+    DEFAULT_IDENTITIES, DEFAULT_PEERS, DEFAULT_RETIRED, DEFAULT_ROUTE_HOLDS, DEFAULT_RX_STRANGERS,
+    DEFAULT_TX, Platform,
     coordinator::{CounterPersistenceError, LocalIdentityId, Mac, MacError, SendError},
     peers::{PeerHolder, PeerId},
     send::{SendOptions, SendReceipt},
@@ -25,16 +25,17 @@ pub struct MacHandle<
     P: Platform,
     const IDENTITIES: usize = DEFAULT_IDENTITIES,
     const PEERS: usize = DEFAULT_PEERS,
-    const CHANNELS: usize = DEFAULT_CHANNELS,
+    const GROUPS: usize = DEFAULT_GROUPS,
     const ACKS: usize = DEFAULT_ACKS,
     const TX: usize = DEFAULT_TX,
     const FRAME: usize = DEFAULT_FRAME,
     const DUP: usize = DEFAULT_DUP,
     const HOLDS: usize = DEFAULT_ROUTE_HOLDS,
     const RX_STRANGERS: usize = DEFAULT_RX_STRANGERS,
+    const RETIRED: usize = DEFAULT_RETIRED,
 > {
     mac: &'a AsyncRefCell<
-        Mac<P, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS>,
+        Mac<P, IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS, RETIRED>,
     >,
 }
 
@@ -43,15 +44,29 @@ impl<
     P: Platform,
     const IDENTITIES: usize,
     const PEERS: usize,
-    const CHANNELS: usize,
+    const GROUPS: usize,
     const ACKS: usize,
     const TX: usize,
     const FRAME: usize,
     const DUP: usize,
     const HOLDS: usize,
     const RX_STRANGERS: usize,
+    const RETIRED: usize,
 > Copy
-    for MacHandle<'a, P, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS>
+    for MacHandle<
+        'a,
+        P,
+        IDENTITIES,
+        PEERS,
+        GROUPS,
+        ACKS,
+        TX,
+        FRAME,
+        DUP,
+        HOLDS,
+        RX_STRANGERS,
+        RETIRED,
+    >
 {
 }
 
@@ -60,15 +75,29 @@ impl<
     P: Platform,
     const IDENTITIES: usize,
     const PEERS: usize,
-    const CHANNELS: usize,
+    const GROUPS: usize,
     const ACKS: usize,
     const TX: usize,
     const FRAME: usize,
     const DUP: usize,
     const HOLDS: usize,
     const RX_STRANGERS: usize,
+    const RETIRED: usize,
 > Clone
-    for MacHandle<'a, P, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS>
+    for MacHandle<
+        'a,
+        P,
+        IDENTITIES,
+        PEERS,
+        GROUPS,
+        ACKS,
+        TX,
+        FRAME,
+        DUP,
+        HOLDS,
+        RX_STRANGERS,
+        RETIRED,
+    >
 {
     fn clone(&self) -> Self {
         *self
@@ -80,19 +109,20 @@ impl<
     P: Platform,
     const IDENTITIES: usize,
     const PEERS: usize,
-    const CHANNELS: usize,
+    const GROUPS: usize,
     const ACKS: usize,
     const TX: usize,
     const FRAME: usize,
     const DUP: usize,
     const HOLDS: usize,
     const RX_STRANGERS: usize,
-> MacHandle<'a, P, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS>
+    const RETIRED: usize,
+> MacHandle<'a, P, IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS, RETIRED>
 {
     /// Creates a cloneable handle backed by shared coordinator state.
     pub fn new(
         mac: &'a AsyncRefCell<
-            Mac<P, IDENTITIES, PEERS, CHANNELS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS>,
+            Mac<P, IDENTITIES, PEERS, GROUPS, ACKS, TX, FRAME, DUP, HOLDS, RX_STRANGERS, RETIRED>,
         >,
     ) -> Self {
         Self { mac }
@@ -243,22 +273,22 @@ impl<
             .is_ok()
     }
 
-    /// Adds or updates a shared channel and derives its multicast keys.
-    pub async fn add_channel(&self, key: ChannelKey) -> Result<(), CapacityError> {
-        self.mac.borrow_mut().await.add_channel(key)
+    /// Adds or updates a group and derives its multicast keys.
+    pub async fn add_group(&self, key: GroupKey) -> Result<(), CapacityError> {
+        self.mac.borrow_mut().await.add_group(key)
     }
 
-    /// Removes a previously added channel by its exact key. Returns
-    /// whether a channel was removed.
-    pub async fn remove_channel(&self, key: &ChannelKey) -> bool {
-        self.mac.borrow_mut().await.remove_channel(key)
+    /// Removes a previously added group by its exact key. Returns
+    /// whether a group was removed.
+    pub async fn remove_group(&self, key: &GroupKey) -> bool {
+        self.mac.borrow_mut().await.remove_group(key)
     }
 
-    /// Adds or updates a named channel using the coordinator's channel-key derivation.
+    /// Adds or updates a public group using the coordinator's group-key derivation.
     ///
     /// The name is canonicalized (ASCII lowercase fold) before derivation.
-    pub async fn add_named_channel(&self, name: &str) -> Result<(), crate::AddChannelError> {
-        self.mac.borrow_mut().await.add_named_channel(name)
+    pub async fn add_public_group(&self, name: &str) -> Result<(), crate::AddGroupError> {
+        self.mac.borrow_mut().await.add_public_group(name)
     }
 
     /// Return whether inbound secure packets carrying a full source key may auto-register peers.
@@ -428,45 +458,58 @@ impl<
     pub async fn send_multicast(
         &self,
         from: LocalIdentityId,
-        channel: &ChannelKey,
+        group: &GroupKey,
         payload: &[u8],
         options: &SendOptions,
     ) -> Result<SendReceipt, SendError> {
         self.mac
             .borrow_mut()
             .await
-            .send_multicast(from, channel, payload, options)
+            .send_multicast(from, group, payload, options)
             .await
     }
 
     /// Enqueues a unicast frame for transmission.
-    pub async fn send_unicast(
+    ///
+    /// Hands back the shared path's future rather than awaiting it: an
+    /// `async fn` would add a state machine.
+    pub fn send_unicast(
         &self,
         from: LocalIdentityId,
         dst: &PublicKey,
         payload: &[u8],
         options: &SendOptions,
-    ) -> Result<Option<SendReceipt>, SendError> {
-        self.mac
-            .borrow_mut()
-            .await
-            .send_unicast(from, dst, payload, options)
-            .await
+    ) -> impl Future<Output = Result<Option<SendReceipt>, SendError>> {
+        self.send_secured_unicast(from, dst, None, payload, options)
     }
 
-    /// Enqueues a blind-unicast frame for transmission.
-    pub async fn send_blind_unicast(
+    /// Enqueues a group-unicast frame for transmission.
+    ///
+    /// Hands back the shared path's future, as [`Self::send_unicast`] does.
+    pub fn send_group_unicast(
         &self,
         from: LocalIdentityId,
         dst: &PublicKey,
-        channel: &ChannelKey,
+        group: &GroupKey,
+        payload: &[u8],
+        options: &SendOptions,
+    ) -> impl Future<Output = Result<Option<SendReceipt>, SendError>> {
+        self.send_secured_unicast(from, dst, Some(group), payload, options)
+    }
+
+    /// Enqueues a unicast, or a group unicast through `group`.
+    async fn send_secured_unicast(
+        &self,
+        from: LocalIdentityId,
+        dst: &PublicKey,
+        group: Option<&GroupKey>,
         payload: &[u8],
         options: &SendOptions,
     ) -> Result<Option<SendReceipt>, SendError> {
         self.mac
             .borrow_mut()
             .await
-            .send_blind_unicast(from, dst, channel, payload, options)
+            .send_secured_unicast(from, dst, group, payload, options)
             .await
     }
 
@@ -586,16 +629,18 @@ impl<
     }
 
     #[cfg(feature = "software-crypto")]
-    /// Registers an ephemeral software identity with the shared coordinator.
+    /// Registers a forward-secret session's key with `peer`; see
+    /// [`Mac::register_ephemeral`].
     pub async fn register_ephemeral(
         &self,
         parent: LocalIdentityId,
         identity: umsh_crypto::software::SoftwareIdentity,
+        peer: crate::PfsSessionPeer,
     ) -> Result<LocalIdentityId, CapacityError> {
         self.mac
             .borrow_mut()
             .await
-            .register_ephemeral(parent, identity)
+            .register_ephemeral(parent, identity, peer)
     }
 
     #[cfg(feature = "software-crypto")]
@@ -637,6 +682,23 @@ impl<
     #[cfg(feature = "payload-admission")]
     pub async fn set_payload_admission(&self, admits: Option<fn(u8) -> bool>) {
         self.mac.borrow_mut().await.set_payload_admission(admits);
+    }
+
+    /// Decline new acknowledgment-requested frames from senders
+    /// `admission` refuses; see [`Mac::set_sender_admission`].
+    #[cfg(feature = "sender-admission")]
+    pub async fn set_sender_admission(
+        &self,
+        admission: Option<&'static dyn crate::SenderAdmission>,
+    ) {
+        self.mac.borrow_mut().await.set_sender_admission(admission);
+    }
+
+    /// Take acknowledgment-requested MAC commands from `sender` for the next
+    /// `for_ms`; see [`Mac::solicit`].
+    #[cfg(feature = "sender-admission")]
+    pub async fn solicit(&self, sender: PublicKey, for_ms: u64) {
+        self.mac.borrow_mut().await.solicit(sender, for_ms);
     }
 
     /// Cancel a pending ACK-requested send, stopping retransmissions.
@@ -692,11 +754,23 @@ impl<
             .is_some_and(|(_, peer)| peer.holds.by_application())
     }
 
-    /// Invoke `f` with the key of every channel registered in the MAC.
-    pub async fn for_each_channel(&self, f: &mut dyn FnMut(&umsh_core::ChannelKey)) {
+    /// Whether an acknowledgment from `key` has completed a send of ours
+    /// ([`PeerInfo::acknowledged`](crate::PeerInfo::acknowledged)): proof
+    /// the peer holds a key for us.
+    pub async fn is_acknowledged_peer(&self, key: &PublicKey) -> bool {
+        self.mac
+            .borrow()
+            .await
+            .peer_registry()
+            .lookup_by_key(key)
+            .is_some_and(|(_, peer)| peer.acknowledged)
+    }
+
+    /// Invoke `f` with the key of every group registered in the MAC.
+    pub async fn for_each_group(&self, f: &mut dyn FnMut(&umsh_core::GroupKey)) {
         let mac = self.mac.borrow().await;
-        for channel in mac.channels().iter() {
-            f(&channel.channel_key);
+        for group in mac.groups().iter() {
+            f(&group.group_key);
         }
     }
 
@@ -741,7 +815,7 @@ impl<
 
     /// The retired addresses watched: addresses this MAC holds no key
     /// for, but whose traffic it still recognizes.
-    pub async fn retired_addresses(&self) -> heapless::Vec<crate::RetiredAddress, IDENTITIES> {
+    pub async fn retired_addresses(&self) -> heapless::Vec<crate::RetiredAddress, RETIRED> {
         self.mac
             .borrow()
             .await

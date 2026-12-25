@@ -62,7 +62,7 @@ payload—it never solicits anything—and an administrator that receives
 a Response matching no outstanding exchange of its own discards it, both
 with accounting.
 
-Node Management payloads travel only in unicast and blind unicast packets:
+Node Management payloads travel only in unicast and group unicast packets:
 Requests are addressed to the device identity, and Responses return to the
 requesting node on the carriage the Request arrived on (see
 [Response Carriage](payload-format.md#response-carriage)), using whatever
@@ -165,7 +165,11 @@ Commands that initiate a reset—`CMD_RST`, `CMD_RESTORE` in its reset
 form, [`CMD_REBOOT`](ulcp-core.md#cmd-reboot), and `CMD_FACTORY_RESET`—
 are answered by **no** response payload. Delivery of such a command is
 confirmed by requesting a MAC acknowledgment, and its completion by a
-later exchange reading `PROP_LAST_STATUS` for the reset code.
+later exchange reading [`PROP_RESET_REASON`](ulcp-core.md#prop-reset-reason)
+and [`PROP_UPTIME`](ulcp-core.md#prop-uptime): the reset code, and an
+uptime shorter than the time since the command was sent.
+`PROP_LAST_STATUS` holds the reset code only until the device's first
+operation after the reset, which another host may already have sent.
 
 A device that restarts is unreachable for as long as it takes to come
 back, and a repeater that restarts takes its stretch of the network with
@@ -322,7 +326,7 @@ The contract:
 ## Authorization {#authorization}
 
 A device executes a Node Management request only when the packet arrived
-by unicast or blind unicast, its source is authenticated by the MAC layer,
+by unicast or group unicast, its source is authenticated by the MAC layer,
 and the source's public key is listed in
 [`PROP_DEV_ADMINS`](#prop-dev-admins), with one exception below for the
 host. Everything else it drops, with accounting and without a response:
@@ -359,6 +363,9 @@ operation exists, and the binding is what refused it—to:
   enroll a host, or let anyone in range enroll one, and exceed this
   binding. Reading them is permitted.
 
+[Limits](ulcp-device.md#limits) never apply to an administrator, who may
+write `PROP_LIMITS` and `PROP_LIMITS_PIN` at any level.
+
 A request authenticated as the identity in
 [`PROP_HOST_KEY`](ulcp-host.md#prop-host-key) is executed whether or not
 that identity is listed, for one operation: setting `PROP_HOST_KEY` to
@@ -372,7 +379,7 @@ in `PROP_DEV_ADMINS`.
 For everything else this binding meets the transport requirement of
 [Provisioning Security](ulcp-core.md#provisioning-security): every
 executed request already arrives authenticated and encrypted from a listed
-administrator, so device-domain key material—channel keys, peer entries
+administrator, so device-domain key material—group keys, peer entries
 —may be provisioned remotely. The read-back rules are unchanged:
 key-bearing properties report their digest forms, never secrets.
 

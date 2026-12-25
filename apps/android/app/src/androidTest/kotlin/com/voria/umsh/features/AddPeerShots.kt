@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
 import com.voria.umsh.app.AppRoot
@@ -83,7 +84,11 @@ class AddPeerShots {
         compose.waitUntil(TIMEOUT) { !present(Tags.IMPORT_SHEET) }
     }
 
-    /** Boards 1–4: Add peer from the Peers list, a bad link, a signed preview, an unsigned one. */
+    /**
+     * Boards 1–4: Add peer from the Peers list and its Enter address, a bad
+     * link, a signed preview, an unsigned one. The radar's own states are
+     * [ExchangeShots]'.
+     */
     @Test
     fun addPeer() {
         start()
@@ -94,6 +99,9 @@ class AddPeerShots {
         compose.onNodeWithTag(Tags.PEERS_ADD).performClick()
         waitFor(Tags.ADD_PEER)
         shot("add-peer-1")
+        compose.onNodeWithTag(Tags.ADD_PEER_ENTER_ADDRESS).performScrollTo().performClick()
+        waitFor(Tags.ADD_PEER_FIELD)
+        shot("add-peer-1-enter-address")
 
         enter("umsh:x:Mx4eTq8VbN3k")
         waitFor(Tags.ADD_PEER_PROBLEM)
@@ -109,14 +117,14 @@ class AddPeerShots {
         shot("add-peer-4")
         closeSheet()
 
-        // A failed signature, for the record, and a channel link's preview sheet (P3j).
+        // A failed signature, for the record, and a group link's preview sheet (P3j).
         enter(ImportFixtures.tamperedLink(0x53))
         waitFor(Tags.IMPORT_SIGNATURE)
         shot("add-peer-4-invalid")
         closeSheet()
         enter("umsh:gs:ridge-runners")
-        waitFor(Tags.CHANNEL_PREVIEW_NAME)
-        shot("add-peer-2-channel")
+        waitFor(Tags.GROUP_PREVIEW_NAME)
+        shot("add-peer-2-group")
     }
 
     /** `conversation-list.svg` 6, New chat; then board 2, the empty list's New message. */
@@ -131,7 +139,7 @@ class AddPeerShots {
         compose.waitUntil(TIMEOUT) { !present(Tags.NEW_CHAT_SHEET) }
 
         runBlocking { for (conversation in runtime.appState.value!!.conversations) runtime.deleteConversation(conversation.address).await() }
-        waitFor(Tags.CONVERSATIONS_EMPTY_CHANNEL_CHAT)
+        waitFor(Tags.CONVERSATIONS_EMPTY_GROUP_CHAT)
         shot("conversation-list-2")
     }
 

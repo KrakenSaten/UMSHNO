@@ -109,16 +109,18 @@ val WarningDark = WarningColors(container = Color(0xFF3A2A0E), onContainer = Col
 /**
  * Colors never taken from the theme (`design-language.svg` board 3): the
  * same under dynamic color, and in both appearances apart from the two
- * standard channels, which follow iOS's system blue and red.
+ * standard groups, which follow iOS's system blue and red.
  */
 @Immutable
 data class FixedColors(
-    val publicChannel: Color,
-    val emergencyChannel: Color,
+    val publicGroup: Color,
+    val emergencyGroup: Color,
     /** The dot beside a companion radio's Connected (`radio-detail.svg`). */
     val connected: Color,
     /** Text and marks that call for attention without being an error: a ping's "No reply" (`ping-route.svg` 3). */
     val caution: Color,
+    /** A ping's way back: its rail, stops and hops (`two-way-ping.svg`); the way out is the theme's primary. */
+    val pingBack: Color,
 ) {
     /** A sent bubble, the send button and the composer's cursor, by who can read the message. */
     fun sent(security: MessageSecurity): Color = when (security) {
@@ -143,10 +145,10 @@ data class FixedColors(
 
 /** Who can read a message: decides a sent bubble's color. */
 enum class MessageSecurity {
-    /** A direct message or a private channel. */
+    /** A direct message or a private group. */
     Encrypted,
 
-    /** A channel anyone can read. */
+    /** A group anyone can read. */
     Open,
 
     /** Sent under a forward-secret session. */
@@ -154,16 +156,18 @@ enum class MessageSecurity {
 }
 
 val FixedLight = FixedColors(
-    publicChannel = Color(0xFF007AFF),
-    emergencyChannel = Color(0xFFFF3B30),
+    publicGroup = Color(0xFF007AFF),
+    emergencyGroup = Color(0xFFFF3B30),
     connected = Color(0xFF1E7B45),
     caution = Color(0xFF8A5A00),
+    pingBack = Color(0xFF00796B),
 )
 val FixedDark = FixedColors(
-    publicChannel = Color(0xFF0A84FF),
-    emergencyChannel = Color(0xFFFF453A),
+    publicGroup = Color(0xFF0A84FF),
+    emergencyGroup = Color(0xFFFF453A),
     connected = Color(0xFF5BC57F),
     caution = Color(0xFFF5B544),
+    pingBack = Color(0xFF4FD1C0),
 )
 
 val LocalWarningColors = staticCompositionLocalOf { WarningLight }

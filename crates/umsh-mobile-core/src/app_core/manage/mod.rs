@@ -25,21 +25,22 @@ mod wifi;
 pub use draft::{
     draft_add_meshcore_region, draft_add_repeater_region, draft_adopt_preset, draft_adopt_regions,
     draft_choice_lists, draft_clear_position, draft_place, draft_place_from_phone,
-    draft_set_precision,
+    draft_set_precision, limits_pin_acceptable,
 };
 pub(in crate::app_core) use engine::{Registry, Retired};
 pub use records::{
     MobileAnnouncementReach, MobileApplyOutcome, MobileApplyResult, MobileApplyWarning,
     MobileBluetoothDraft, MobileBridgeDraft, MobileCategoryReadingRecord, MobileChoiceField,
-    MobileChoiceList, MobileDraftChoiceRecord, MobileDraftDetails, MobileDraftKind,
-    MobileDraftReviewRecord, MobileFieldProblem, MobileFieldProblemRecord, MobileGnssDraft,
-    MobileHeardNetworkRecord, MobileIdentityDraft, MobileIntegerField, MobileKeyEntryRecord,
-    MobileKeyTable, MobileKeyTableRecord, MobileManagedDeviceRecord, MobileManagementDraft,
-    MobileManagementLink, MobileManagementOutcome, MobileManagementProblem, MobileMeshCoreDraft,
-    MobileNetworkDraft, MobileOfferedCategoryRecord, MobileOptionalIntegerField,
-    MobilePositionField, MobilePropertyRefusalRecord, MobilePropertyState,
-    MobilePropertyStateRecord, MobilePropertyValueRecord, MobileRadioDraft, MobileRefusal,
-    MobileRefusalReason, MobileRegionEntryProblem, MobileRepeaterDraft, MobileTemperatureNames,
+    MobileChoiceList, MobileCompanionHostRecord, MobileDeviceLimitsDraft, MobileDraftChoiceRecord,
+    MobileDraftDetails, MobileDraftKind, MobileDraftReviewRecord, MobileFieldProblem,
+    MobileFieldProblemRecord, MobileGnssDraft, MobileHeardNetworkRecord, MobileIdentityDraft,
+    MobileIntegerField, MobileKeyEntryRecord, MobileKeyTable, MobileKeyTableRecord,
+    MobileManagedDeviceRecord, MobileManagementDraft, MobileManagementLink,
+    MobileManagementOutcome, MobileManagementProblem, MobileMeshCoreDraft, MobileNetworkDraft,
+    MobileOfferedCategoryRecord, MobileOptionalIntegerField, MobilePositionField,
+    MobilePropertyRefusalRecord, MobilePropertyState, MobilePropertyStateRecord,
+    MobilePropertyValueRecord, MobileRadioDraft, MobileRefusal, MobileRefusalReason,
+    MobileRegionEntryProblem, MobileRepeaterDraft, MobileTemperatureNames,
     MobileTemperatureRowRecord, MobileTemperatureSummaryRecord, MobileTemperatureValue,
     MobileTextField, MobileTextListField, MobileTimeDraft, MobileToggleField, MobileWifiDraft,
     MobileWifiEntryCheckRecord, MobileWifiEntryProblem, MobileWifiJoinPlanRecord,
@@ -190,9 +191,10 @@ impl MobileManagedDevice {
     /// Bring one of the device's key tables to `desired`: what `desired`
     /// changes in the table as it reads now is made to the table as it
     /// reads when the command's turn comes, so edits queued behind one
-    /// another all take. This phone's own administrator entry and the last
-    /// administrator are never taken out (`Failed { InvalidRequest }`,
-    /// nothing sent).
+    /// another all take. Across the mesh, this phone's own administrator
+    /// entry and the last administrator are never taken out
+    /// (`Failed { InvalidRequest }`, nothing sent); over a local link both
+    /// can be.
     pub async fn set_keys(
         &self,
         table: MobileKeyTable,
@@ -296,6 +298,26 @@ impl MobileManagedDevice {
     ) -> Result<MobileManagementOutcome, MobileAppError> {
         self.on_engine(
             |worker, engine| async move { engine.clear_bluetooth_pairings(&worker).await },
+        )
+        .await
+    }
+
+    /// Set the PIN that lifts the device's limits at its own interface;
+    /// empty removes it. `InvalidRequest`, with nothing sent, for a PIN
+    /// [`limits_pin_acceptable`] refuses or a device that does not offer
+    /// Limits. The PIN is never logged, cached or read back.
+    pub async fn set_limits_pin(
+        &self,
+        pin: String,
+    ) -> Result<MobileManagementOutcome, MobileAppError> {
+        self.open()?;
+        if !limits_pin_acceptable(pin.clone())
+            || draft::not_offered(&self.published.record(), UlcpManageCategory::Limits)
+        {
+            return Err(MobileAppError::InvalidRequest);
+        }
+        self.on_engine(
+            move |worker, engine| async move { engine.set_limits_pin(&worker, pin).await },
         )
         .await
     }

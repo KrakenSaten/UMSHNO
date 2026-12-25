@@ -23,13 +23,15 @@ use umsh_core::PublicKey;
 
 use crate::ParseError;
 use crate::codec;
+use crate::gaps::Gaps;
 use crate::model::{
     ConversationKey, FRAGMENT_BODY_MAX, FRAGMENT_COUNT_MAX, Fragment, MessageSequence, MessageType,
     REASSEMBLED_BODY_MAX, Regarding, SenderScope, TextMessage,
 };
+use crate::requests::{Standing, UNACCEPTED_SLOTS, UNACCEPTED_STREAMS};
 use crate::validate::{self, Envelope, TextProfile, ValidateError, Validated};
 
-use fragment::{FragmentPlan, InsertOutcome, Manual, ReassemblyPool, RenderSentinels, empty_slot};
+use fragment::{FragmentPlan, InsertOutcome, Manual, ReassemblyPool, empty_slot};
 use repair::{CoalesceRing, JitterSource, PendingLookup};
 use sequence::{
     InboundStream, MessageHandle, OutboundStream, PendingRepair, RECENT_SENDS, SerialClass,
@@ -52,7 +54,7 @@ pub struct EngineConfig {
     /// that is larger), so an actively delivering message is never repaired
     /// mid-flight. Platforms should set this to several frame airtimes.
     pub fragment_grace_ms: u64,
-    /// Maximum extra randomized delay for channel-group repair requests.
+    /// Maximum extra randomized delay for group repair requests.
     pub group_jitter_ms: u64,
     /// Largest forward gap repaired automatically (spec bound: 8).
     pub max_auto_repair_gap: u8,
@@ -62,11 +64,11 @@ pub struct EngineConfig {
     pub max_requests_per_tick: u8,
     /// Maximum automatic request attempts per missing frame.
     pub max_repair_attempts: u8,
-    /// How recently this node must have sent in a channel group to repair
+    /// How recently this node must have sent in a Group Chat to repair
     /// that group's gaps on its own (spec: 60 s). Past that, a gap waits
     /// for the user to ask for it.
     pub group_active_window_ms: u64,
-    /// Automatic request attempts per missing frame in a channel group,
+    /// Automatic request attempts per missing frame in a Group Chat,
     /// where every member saw the same loss.
     pub max_group_repair_attempts: u8,
     /// How long after assigning an ID this node still answers resend
@@ -81,7 +83,6 @@ pub struct EngineConfig {
     /// Latency after the first fragment of an incomplete message before the
     /// host is notified anyway (the sooner of this deadline and completion).
     pub fragment_notify_ms: u64,
-    pub sentinels: RenderSentinels,
 }
 
 impl Default for EngineConfig {
@@ -101,7 +102,6 @@ impl Default for EngineConfig {
             request_retry_ms: 8_000,
             coalesce_window_ms: 10_000,
             fragment_notify_ms: 30_000,
-            sentinels: RenderSentinels::default(),
         }
     }
 }
@@ -111,11 +111,11 @@ impl Default for EngineConfig {
 pub enum Destination {
     /// Unicast to an authenticated peer.
     Peer(PublicKey),
-    /// Multicast to a channel.
-    Channel(umsh_core::ChannelTag),
-    /// Blind-unicast to a peer over a channel key.
-    ChannelPeer {
-        channel: umsh_core::ChannelTag,
+    /// Multicast to a group.
+    Group(umsh_core::ShortGroupId),
+    /// Group-unicast to a peer over a group key.
+    GroupPeer {
+        group: umsh_core::ShortGroupId,
         peer: PublicKey,
     },
 }
@@ -196,7 +196,16 @@ pub enum CompletionStatus {
         count: u8,
         /// No further repair will occur; the render is final.
         finalized: bool,
+        /// Where the body is missing the rest of itself. Empty when the
+        /// body had no room.
+        gaps: Gaps,
     },
+}
+
+/// A slot as rendered into the arena.
+struct Rendered {
+    body: BodyRef,
+    status: CompletionStatus,
 }
 
 /// An idempotent transcript mutation.
@@ -262,6 +271,10 @@ pub enum MutationKind {
         conversation: ConversationKey,
         original: ResolvedRef,
     },
+    /// Redraw the slot this handle holds for a missing message. It never
+    /// makes a record: the user may have cleared the slot away since, or
+    /// the store made room, and it then stays gone.
+    Placeholder { presence: Presence },
 }
 
 /// What became of one of our frames.
@@ -292,7 +305,7 @@ pub enum RepairRefused {
 pub struct PartialMessage<'a> {
     pub conversation: ConversationKey,
     pub sender: SenderScope,
-    /// The sender's full key, which a channel group's request is sent to.
+    /// The sender's full key, which a Group Chat's request is sent to.
     pub sender_key: Option<PublicKey>,
     pub message_id: u8,
     /// The epoch it was stored with: this session's, or a stale one.
@@ -304,8 +317,8 @@ pub struct PartialMessage<'a> {
     pub age_ms: u64,
     /// The newest wire ID stored from the same sender in the conversation.
     pub newest_id: Option<u8>,
-    /// The body shown now.
-    pub shown: &'a str,
+    /// The text shown before its first gap ([`Gaps::lead`]).
+    pub lead: &'a str,
 }
 
 /// Why [`Engine::request_missing`] asked for nothing.
@@ -444,6 +457,9 @@ pub enum Diagnostic {
     },
     /// A stream table was full and its least-recently-active entry evicted.
     StreamEvicted,
+    /// An unaccepted sender's message was dropped: every stream it could
+    /// have taken belongs to an accepted sender.
+    UnacceptedStreamRefused,
     /// Presentation options were duplicated; first occurrences were kept.
     RepeatedPresentationOptions {
         mask: u16,
@@ -522,10 +538,9 @@ pub enum Output {
         payload: heapless::Vec<u8, MAX_FRAME>,
     },
     /// Delete every archived fragment stored under this message ID (the
-    /// unfragmented entry included). Emitted before an edit's replacement
-    /// [`Output::StoreArchive`]s—so stale fragments of a differently
-    /// fragmented original can never be served—and on delete, where the
-    /// retracted content must no longer be resendable at all.
+    /// unfragmented entry included). Precedes the first transmission of
+    /// each newly allocated ID and any replacement [`Output::StoreArchive`]s.
+    /// A deletion leaves no replacement for the original.
     DeleteArchive {
         conversation: ConversationKey,
         message_id: u8,
@@ -552,6 +567,7 @@ pub enum ArchiveResult<'a> {
 pub struct StreamCheckpoint {
     pub conversation: ConversationKey,
     pub next_id: u8,
+    /// Local generation of `next_id`, incremented when that ID wraps.
     pub epoch: u16,
 }
 
@@ -598,10 +614,9 @@ pub enum ComposeRef {
     /// A message composed by this engine instance.
     Handle(MessageHandle),
     /// A persisted original from an earlier process: the wire ID and epoch
-    /// recorded when it was composed. Valid only while the outbound stream
-    /// is still in that epoch—a Sequence Reset invalidates older wire IDs
-    /// as reference targets—and while the ID is within the recently
-    /// allocated serial half-space.
+    /// recorded when it was composed. The most recent assignment must
+    /// belong to that epoch and lie within the allocated serial half-space.
+    /// IDs just before rollover still belong to the preceding epoch.
     Wire { message_id: u8, epoch: u16 },
 }
 
@@ -611,7 +626,7 @@ pub enum ComposeRef {
 /// target is usually a message someone else sent, and usually one this
 /// process did not witness arrive: reacting to a message read yesterday is
 /// the ordinary case, not the exotic one. The wire form therefore carries the
-/// direction and—for channel groups, where the ID alone is meaningless—
+/// direction and—for Group Chats, where the ID alone is meaningless—
 /// the target sender's hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegardingRef {
@@ -627,7 +642,7 @@ pub enum RegardingRef {
     Wire {
         message_id: u8,
         direction: Direction,
-        /// The target sender's hint. Required for inbound channel-group
+        /// The target sender's hint. Required for inbound Group Chat
         /// targets, whose wire IDs are only meaningful per member.
         sender_hint: Option<umsh_core::NodeHint>,
         epoch: Option<u16>,
@@ -644,9 +659,9 @@ fn regarding_sender(
         Direction::Outbound => Some(SenderScope::Local),
         Direction::Inbound => match conversation {
             ConversationKey::Direct { peer }
-            | ConversationKey::ChannelDirect { peer, .. }
+            | ConversationKey::GroupDirect { peer, .. }
             | ConversationKey::Room { room: peer } => Some(SenderScope::Peer(peer)),
-            ConversationKey::ChannelGroup { .. } => sender_hint.map(SenderScope::ClaimedMember),
+            ConversationKey::GroupChat { .. } => sender_hint.map(SenderScope::ClaimedMember),
         },
     }
 }
@@ -709,6 +724,9 @@ pub struct Engine<P: TextProfile, const SLOTS: usize = 4, const PAGES: usize = 2
     /// are dropped rather than shown as a message of their own.
     ended_refetches: Deque<EndedRefetch, 8>,
     lost_outputs: u32,
+    /// A change of standing has yet to restore the unaccepted senders'
+    /// shares (see [`Engine::set_standing`]).
+    restanding: bool,
 }
 
 /// The message and fragment a frame carries, for word of it to be
@@ -767,6 +785,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             saw_transmit_report: false,
             ended_refetches: Deque::new(),
             lost_outputs: 0,
+            restanding: false,
         }
     }
 
@@ -803,6 +822,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             saw_transmit_report,
             ended_refetches,
             lost_outputs,
+            restanding,
         } = self;
         *profile_now = profile;
         *config_now = config;
@@ -826,6 +846,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         *saw_transmit_report = false;
         ended_refetches.clear();
         *lost_outputs = 0;
+        *restanding = false;
     }
 
     /// Drain the next output. The render arena resets when this returns
@@ -913,7 +934,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
     /// edits, so a plain message may have a few bytes more.
     pub fn max_body_len(&self, conversation: &ConversationKey, budget: usize) -> usize {
         let (sender_handle, regarding) = match conversation {
-            ConversationKey::ChannelGroup { .. } => (
+            ConversationKey::GroupChat { .. } => (
                 (!self.local_handle.is_empty()).then_some(self.local_handle.as_str()),
                 Regarding::Multicast {
                     message_id: u8::MAX,
@@ -1002,41 +1023,25 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     stream
                         .refs
                         .lookup_handle(handle)
+                        .filter(|&id| stream.can_reference(id, None))
                         .ok_or(ComposeError::UnknownOriginal)?,
                 )
             }
             Some(ComposeRef::Wire { message_id, epoch }) => {
                 let stream = self.outbound.get(&conversation).expect("just ensured");
-                if stream.epoch != epoch || stream.announce_reset {
-                    // The original predates a Sequence Reset (or the stream
-                    // lost continuity and will announce one); receivers have
-                    // discarded its wire ID as a reference target.
-                    return Err(ComposeError::UnknownOriginal);
-                }
-                // Best-effort recency guard: the ID must lie in the already
-                // allocated serial half-space. Receivers only retain refs
-                // for recent messages, so anything older dangles anyway.
-                let delta = stream.next_id.wrapping_sub(message_id);
-                if delta == 0 || delta > 128 {
+                if !stream.can_reference(message_id, Some(epoch)) {
                     return Err(ComposeError::UnknownOriginal);
                 }
                 Some(message_id)
             }
         };
 
-        let stream = self.outbound.get_mut(&conversation).expect("just ensured");
-        stream.last_active_ms = now_ms;
-        let message_id = stream.allocate(now_ms);
-        let announce_reset = core::mem::take(&mut stream.announce_reset);
-        let next_id = stream.next_id;
+        let stream = self.outbound.get(&conversation).expect("just ensured");
+        let message_id = stream.next_id;
+        let announce_reset = stream.announce_reset;
+        // ID 255 belongs to the generation before the checkpoint wraps.
         let epoch = stream.epoch;
-
-        // Commit the checkpoint advancement before any frame is released.
-        self.push_output(Output::StoreCheckpoint {
-            conversation,
-            next_id,
-            epoch,
-        });
+        let previous_edit = editing.and_then(|original| stream.latest_edit(original));
 
         let message_type = if status_type {
             MessageType::Status
@@ -1049,7 +1054,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         //
         // Copied out rather than borrowed: encoding needs `&mut self`.
         let handle_bytes: heapless::String<24> = match conversation {
-            ConversationKey::ChannelGroup { .. } => self.local_handle.clone(),
+            ConversationKey::GroupChat { .. } => self.local_handle.clone(),
             _ => heapless::String::new(),
         };
         let sender_handle = (!handle_bytes.is_empty()).then(|| handle_bytes.as_str());
@@ -1062,32 +1067,21 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             editing,
             bg_color: None,
             text_color: None,
-            channel_group_resend: false,
+            group_resend: false,
             extensions: Default::default(),
             body: body.as_bytes(),
         };
 
         let handle = self.alloc_handle();
-        self.encode_and_queue(
-            conversation,
-            handle,
-            &template,
-            body.as_bytes(),
-            message_id,
-            budget,
-        )?;
+        self.encode_and_queue(conversation, handle, &template, message_id, budget, now_ms)?;
 
         // Record the mapping only for original messages; edit IDs must not
         // become reference targets. They do get remembered as aliases, so a
         // peer that references the edit still reaches the original.
         let stream = self.outbound.get_mut(&conversation).expect("present");
-        let mut superseded_edits: heapless::Vec<u8, 8> = heapless::Vec::new();
         match editing {
             None => stream.refs.record(message_id, handle),
             Some(original_id) => {
-                // An earlier edit of the same message is superseded by this
-                // one; its own archived frame must not be served either.
-                superseded_edits = stream.edit_refs.edits_of(original_id);
                 stream.edit_refs.record(message_id, original_id);
             }
         }
@@ -1099,16 +1093,10 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         // delete goes first so stale fragments of a differently fragmented
         // original can never be served alongside the replacement.
         if let Some(original_id) = editing {
-            for edit_id in superseded_edits {
-                self.push_output(Output::DeleteArchive {
-                    conversation,
-                    message_id: edit_id,
-                });
+            if let Some(edit_id) = previous_edit {
+                self.retire_archive(conversation, edit_id);
             }
-            self.push_output(Output::DeleteArchive {
-                conversation,
-                message_id: original_id,
-            });
+            self.retire_archive(conversation, original_id);
             if !body.is_empty() {
                 self.archive_replacement(conversation, original_id, body.as_bytes(), budget);
             }
@@ -1172,11 +1160,33 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
     /// `sender_full_key` resolves a claimed multicast member to a full public
     /// key when the platform knows it; it is required for that sender's
     /// streams to be repairable.
+    ///
+    /// The sender is taken as accepted; see [`Engine::receive_with_standing`].
     pub fn receive(
         &mut self,
         envelope: &Envelope,
         sender_full_key: Option<PublicKey>,
         payload: &[u8],
+        now_ms: u64,
+    ) -> Result<(), ReceiveError> {
+        self.receive_with_standing(
+            envelope,
+            sender_full_key,
+            payload,
+            Standing::Accepted,
+            now_ms,
+        )
+    }
+
+    /// [`Engine::receive`] from a sender of the given `standing` (see
+    /// [`crate::requests`]). It is recorded on the conversation's stream,
+    /// which [`Engine::set_standing`] also updates.
+    pub fn receive_with_standing(
+        &mut self,
+        envelope: &Envelope,
+        sender_full_key: Option<PublicKey>,
+        payload: &[u8],
+        standing: Standing,
         now_ms: u64,
     ) -> Result<(), ReceiveError> {
         let (message, info) = codec::parse_with_info(payload).map_err(|error| {
@@ -1215,12 +1225,12 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 if let Some(reason) = content.undisplayable {
                     self.push_output(Output::Diagnostic(Diagnostic::NotDisplayed { reason }));
                 }
-                self.receive_content(envelope, sender_full_key, &content, now_ms);
+                self.receive_content(envelope, sender_full_key, &content, standing, now_ms);
             }
             Validated::ResendRequest {
                 sequence,
-                channel_group,
-            } => self.receive_resend_request(envelope, sequence, channel_group, now_ms),
+                group_resend,
+            } => self.receive_resend_request(envelope, sequence, group_resend, now_ms),
             Validated::Unavailable { sequence } => {
                 self.receive_unavailable(envelope, sequence, now_ms)
             }
@@ -1420,7 +1430,10 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 .map(|&(_, next_id, epoch)| (next_id, epoch, true))?,
         };
         let behind = usize::from(next_id.wrapping_sub(message_id));
-        if !continues || current != epoch || !(1..=sequence::REF_WINDOW).contains(&behind) {
+        if !continues
+            || sequence::assigned_epoch(next_id, current, message_id) != epoch
+            || !(1..=sequence::REF_WINDOW).contains(&behind)
+        {
             return None;
         }
         self.ensure_outbound(conversation, now_ms);
@@ -1481,16 +1494,11 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 continue;
             }
             // Not yet notified, so the next tick tries again.
-            let Some(body) = self.try_render_to_arena(index, false) else {
+            let Some(Rendered { body, status }) = self.try_render_to_arena(index, false) else {
                 break;
             };
             let slot = self.pool.slots[index].as_mut().expect("occupied");
             slot.notified = true;
-            let status = CompletionStatus::Partial {
-                present: slot.present,
-                count: slot.count,
-                finalized: false,
-            };
             let handle = slot.handle;
             self.emit_mutation(
                 handle,
@@ -1513,13 +1521,17 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         envelope: &Envelope,
         sender_full_key: Option<PublicKey>,
         content: &validate::ContentMessage<'_>,
+        standing: Standing,
         now_ms: u64,
     ) {
         let key = StreamKey {
             conversation: envelope.conversation,
             sender: envelope.sender,
         };
-        self.ensure_inbound(key, now_ms);
+        if !self.ensure_inbound(key, standing, now_ms) {
+            self.push_output(Output::Diagnostic(Diagnostic::UnacceptedStreamRefused));
+            return;
+        }
         let stream = self.inbound.get_mut(&key).expect("just ensured");
         stream.last_active_ms = now_ms;
 
@@ -1621,6 +1633,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         match stream.baseline {
             None => {
                 stream.baseline = Some(id);
+                stream.refs.retire(id);
                 stream.seen.insert(id);
             }
             Some(baseline) => match classify(baseline, id) {
@@ -1636,17 +1649,29 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     let gap = delta - 1;
                     let collided = stream.collided;
                     let epoch = stream.epoch;
+                    let unaccepted = stream.unaccepted;
+                    // Before the gap's placeholders are recorded.
+                    let outdated = stream.advance(baseline, delta);
+                    stream.seen.insert(id);
+                    for repair in outdated {
+                        if let Some(handle) = repair.handle {
+                            self.flip_placeholder_unavailable(key, repair.message_id, handle);
+                        }
+                    }
                     let can_repair = gap > 0
                         && gap <= self.config.max_auto_repair_gap
                         && !collided
                         && content.sequence.is_some();
                     if can_repair {
-                        let group =
-                            matches!(envelope.conversation, ConversationKey::ChannelGroup { .. });
+                        let group_chat =
+                            matches!(envelope.conversation, ConversationKey::GroupChat { .. });
                         // A group gap is repaired on its own only by a member
                         // that spoke lately, and later the longer ago that
-                        // was; anyone else holds it for the user.
-                        let delay = if group {
+                        // was; anyone else holds it for the user. So is
+                        // every gap of an unaccepted sender's.
+                        let delay = if unaccepted {
+                            None
+                        } else if group_chat {
                             self.group_repair_delay(&envelope.conversation, now_ms)
                         } else {
                             Some(0)
@@ -1662,7 +1687,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                             }
                             let missing = baseline.wrapping_add(step);
                             let deadline = delay.map(|delay| {
-                                let jitter = if group {
+                                let jitter = if group_chat {
                                     self.jitter.jitter_ms(self.config.group_jitter_ms)
                                 } else {
                                     0
@@ -1693,10 +1718,6 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                             });
                         }
                     }
-                    let stream = self.inbound.get_mut(&key).expect("present");
-                    stream.seen.advance(baseline, delta);
-                    stream.baseline = Some(id);
-                    stream.seen.insert(id);
                 }
                 SerialClass::Ambiguous => {
                     // Re-baseline without backfill or epoch change; any
@@ -1707,6 +1728,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                         .filter_map(|pending| pending.handle.map(|h| (pending.message_id, h)))
                         .collect();
                     stream.seen.clear();
+                    stream.refs.clear();
+                    stream.edit_refs.clear();
                     stream.pending.clear();
                     stream.baseline = Some(id);
                     stream.seen.insert(id);
@@ -1740,6 +1763,18 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             .pending
             .iter()
             .any(|pending| pending.message_id == id && pending.attempts > 0);
+        // It fills the slot held for it, which may have left the ring of
+        // recent references since.
+        let held = stream
+            .pending
+            .iter()
+            .find(|pending| pending.message_id == id && pending.fragment.is_none())
+            .and_then(|pending| pending.handle);
+        if let Some(handle) = held
+            && stream.refs.lookup(id).is_none()
+        {
+            stream.refs.record(id, handle);
+        }
         stream.cancel_pending(id, fragment_index);
         if was_repairing && sequence.fragment.is_none() {
             self.push_output(Output::Event(Event::RepairFinished {
@@ -1856,7 +1891,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             // carries that slot's current content, so fill (or, for a delete,
             // remove) the placeholder instead of spinning until the repair of
             // superseded content exhausts.
-            if self.fill_gap_with_edit(envelope, key, original_id, content.body) {
+            if self.fill_gap_with_edit(envelope, key, original_id, content.body, now_ms) {
                 return;
             }
             // The edit supersedes the original outright, resolved or not. A
@@ -1866,7 +1901,6 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             if let Some(stream) = self.inbound.get_mut(&key) {
                 stream.seen.insert(original_id);
             }
-            self.supersede_refetch(key, original_id, now_ms);
             // Edits and deletes target the sender's own stream.
             let original = self
                 .inbound
@@ -1899,6 +1933,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     body: body_ref,
                 }
             };
+            self.supersede(key, original_id, now_ms);
             self.emit_mutation(handle, kind);
             return;
         }
@@ -1965,18 +2000,31 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 let mut slot = empty_slot(key, epoch, id, fragment.count, handle, now_ms);
                 slot.late = placeholder.is_some();
                 slot.deadline_ms = now_ms + self.config.reassembly_ttl_ms;
-                let group = matches!(key.conversation, ConversationKey::ChannelGroup { .. });
-                let jitter = if group {
+                let group_chat = matches!(key.conversation, ConversationKey::GroupChat { .. });
+                let jitter = if group_chat {
                     self.jitter.jitter_ms(self.config.group_jitter_ms)
                 } else {
                     0
                 };
                 slot.repair_at_ms = now_ms + self.config.fragment_grace_ms + jitter;
+                let unaccepted = self
+                    .inbound
+                    .get(&key)
+                    .is_some_and(|stream| stream.unaccepted);
+                slot.unaccepted = unaccepted;
+                // Unaccepted senders share a capped part of the pool, and
+                // make room only among themselves.
+                if unaccepted
+                    && self.pool.unaccepted_slots() >= UNACCEPTED_SLOTS
+                    && let Some(oldest) = self.pool.victim_slot(None, false, true)
+                {
+                    self.finalize_slot(oldest, now_ms, RepairOutcome::Expired, true);
+                }
                 match self.pool.open_slot(slot.clone()) {
                     Some(index) => index,
                     None => {
                         // Evict an assembly to make room.
-                        if let Some(oldest) = self.pool.victim_slot(None, false) {
+                        if let Some(oldest) = self.pool.victim_slot(None, false, unaccepted) {
                             self.finalize_slot(oldest, now_ms, RepairOutcome::Expired, true);
                         }
                         match self.pool.open_slot(slot) {
@@ -2022,10 +2070,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 fragment: fragment.index,
             }));
             let slot = self.pool.slots[slot_index].as_mut().expect("occupied");
-            let bit = 1u16 << fragment.index;
-            if slot.present & bit == 0 {
-                slot.unavailable |= bit;
-            }
+            slot.disclaim(Some(fragment.index));
             self.publish_slot(envelope, content, slot_index, now_ms);
             if self.pool.slots[slot_index]
                 .as_ref()
@@ -2042,11 +2087,12 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             .insert_fragment(slot_index, fragment.index, content.body);
         if outcome == InsertOutcome::NoSpace {
             // Free pages by evicting another slot, then retry. A re-fetch
-            // takes room only from another re-fetch.
-            let refetch = self.pool.slots[slot_index]
+            // takes room only from another re-fetch, and an unaccepted
+            // sender's slot only from another unaccepted sender's.
+            let (refetch, unaccepted) = self.pool.slots[slot_index]
                 .as_ref()
-                .is_some_and(|slot| slot.is_refetch());
-            let oldest = self.pool.victim_slot(Some(slot_index), refetch);
+                .map_or((false, false), |slot| (slot.is_refetch(), slot.unaccepted));
+            let oldest = self.pool.victim_slot(Some(slot_index), refetch, unaccepted);
             if let Some(oldest) = oldest {
                 self.finalize_slot(oldest, now_ms, RepairOutcome::Expired, true);
                 outcome = self
@@ -2094,8 +2140,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         // it on air and delays the frames behind it—the repair timer must
         // only fire once arrivals actually stall.
         {
-            let group = matches!(key.conversation, ConversationKey::ChannelGroup { .. });
-            let jitter = if group {
+            let group_chat = matches!(key.conversation, ConversationKey::GroupChat { .. });
+            let jitter = if group_chat {
                 self.jitter.jitter_ms(self.config.group_jitter_ms)
             } else {
                 0
@@ -2182,7 +2228,6 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             if let Some(stream) = self.inbound.get_mut(&key) {
                 stream.seen.insert(original_id);
             }
-            self.supersede_refetch(key, original_id, now_ms);
             let original = self
                 .inbound
                 .get(&key)
@@ -2197,8 +2242,9 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             // As with an unfragmented edit, one the arena cannot hold is
             // dropped, reported by `arena_store`'s diagnostic, rather than
             // read as empty, which would delete the original.
-            let Some(body_ref) = self.render_to_arena(slot_index, true) else {
-                self.pool.close_slot(slot_index);
+            let rendered = self.render_to_arena(slot_index, true);
+            self.pool.close_slot(slot_index);
+            let Some(Rendered { body: body_ref, .. }) = rendered else {
                 return;
             };
             // A reassembly that reused a gap placeholder turned out to be an
@@ -2224,8 +2270,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 let len = (body_ref.len as usize).min(scratch.len());
                 let start = body_ref.offset as usize;
                 scratch[..len].copy_from_slice(&self.arena[start..start + len]);
-                if self.fill_gap_with_edit(envelope, key, original_id, &scratch[..len]) {
-                    self.pool.close_slot(slot_index);
+                if self.fill_gap_with_edit(envelope, key, original_id, &scratch[..len], now_ms) {
                     return;
                 }
             }
@@ -2243,8 +2288,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     body: body_ref,
                 }
             };
+            self.supersede(key, original_id, now_ms);
             self.emit_mutation(edit_handle, kind);
-            self.pool.close_slot(slot_index);
             return;
         }
         if is_edit {
@@ -2252,25 +2297,16 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             return;
         }
 
-        let status = if complete {
-            CompletionStatus::Complete
-        } else {
-            CompletionStatus::Partial {
-                present,
-                count,
-                finalized: false,
-            }
-        };
-        let body_ref = if announced && !complete {
+        let rendered = if announced && !complete {
             // A progress update is skipped when the arena is short: the next
             // one or the final render carries what changed.
             self.try_render_to_arena(slot_index, false)
         } else {
-            self.render_to_arena(slot_index, complete)
+            self.render_to_arena(slot_index, false)
         };
         // Notify exactly once, when the message becomes complete (the notify
         // deadline in `tick` covers messages that stall incomplete).
-        let notify = complete && !notified && (body_ref.is_some() || !announced);
+        let notify = complete && !notified && (rendered.is_some() || !announced);
         if notify && let Some(slot) = self.pool.slots[slot_index].as_mut() {
             slot.notified = true;
         }
@@ -2278,7 +2314,19 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         if !announced {
             // Out of room even once progress renders have given way, a
             // message not yet shown is shown empty rather than not at all.
-            let body_ref = body_ref.unwrap_or(BodyRef { offset: 0, len: 0 });
+            let Rendered { body, status } = rendered.unwrap_or(Rendered {
+                body: BodyRef { offset: 0, len: 0 },
+                status: if complete {
+                    CompletionStatus::Complete
+                } else {
+                    CompletionStatus::Partial {
+                        present,
+                        count,
+                        finalized: false,
+                        gaps: Gaps::default(),
+                    }
+                },
+            });
             let slot = self.pool.slots[slot_index].as_mut().expect("occupied");
             slot.announced = true;
             let meta = slot.meta;
@@ -2304,7 +2352,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     regarding,
                     bg_color: content.bg_color,
                     text_color: content.text_color,
-                    body: body_ref,
+                    body,
                     status,
                     presence: Presence::Present,
                     late,
@@ -2315,12 +2363,12 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             if let Some(stream) = self.inbound.get_mut(&key) {
                 stream.refs.record(id, handle);
             }
-        } else if let Some(body_ref) = body_ref {
+        } else if let Some(Rendered { body, status }) = rendered {
             // One the arena cannot hold leaves the body already shown.
             self.emit_mutation(
                 handle,
                 MutationKind::UpdateBody {
-                    body: body_ref,
+                    body,
                     status,
                     late: false,
                     notify,
@@ -2421,7 +2469,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         &mut self,
         envelope: &Envelope,
         sequence: MessageSequence,
-        channel_group: bool,
+        group_resend: bool,
         now_ms: u64,
     ) {
         // The requester must be an individually attributable peer.
@@ -2430,11 +2478,9 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             return;
         };
         // Select the archive stream from the arrival path and flag.
-        let conversation = if channel_group {
+        let conversation = if group_resend {
             match envelope.conversation {
-                ConversationKey::ChannelDirect { channel, .. } => {
-                    ConversationKey::ChannelGroup { channel }
-                }
+                ConversationKey::GroupDirect { group, .. } => ConversationKey::GroupChat { group },
                 _ => {
                     self.push_output(Output::Diagnostic(Diagnostic::UnattributableResend));
                     return;
@@ -2537,19 +2583,21 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         let id = sequence.message_id;
         let fragment = sequence.fragment.map(|fragment| fragment.index);
 
-        // A fragment the sender cannot give is not asked for again; the
-        // re-fetch goes on for the rest. A message it cannot give at all
-        // ends the re-fetch with whatever it gathered.
+        // A fragment the sender cannot give is not asked for again, and the
+        // re-fetch goes on for the rest. It ends once no more can come, or
+        // once it can no longer gather all that is shown already.
         if let Some(slot_index) = self.refetch_slot(&key, id) {
             if let Some(stream) = self.inbound.get_mut(&key) {
                 stream.cancel_pending(id, fragment);
             }
-            if let Some(fragment) = fragment {
-                let slot = self.pool.slots[slot_index].as_mut().expect("occupied");
-                slot.repair_exhausted |= 1u16.checked_shl(u32::from(fragment)).unwrap_or(0);
-                return;
+            let slot = self.pool.slots[slot_index].as_mut().expect("occupied");
+            slot.disclaim(fragment);
+            let hopeless = slot
+                .manual
+                .is_some_and(|manual| manual.floor & slot.unavailable != 0);
+            if slot.is_settled() || hopeless {
+                self.end_refetch(slot_index, false, MissingOutcome::Unavailable, now_ms);
             }
-            self.end_refetch(slot_index, false, MissingOutcome::Unavailable, now_ms);
             return;
         }
 
@@ -2593,31 +2641,22 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     if index >= slot.count {
                         return;
                     }
-                    let bit = 1u16 << index;
-                    if slot.present & bit == 0 {
-                        slot.unavailable |= bit;
-                    }
-                    let settled = {
-                        let slot = self.pool.slots[slot_index].as_ref().expect("occupied");
-                        slot.is_settled()
-                    };
-                    if settled {
+                    slot.disclaim(fragment);
+                    if slot.is_settled() {
                         self.finalize_slot(slot_index, now_ms, RepairOutcome::Unavailable, false);
                     } else if self.pool.slots[slot_index]
                         .as_ref()
                         .is_some_and(|slot| slot.announced)
-                        && let Some(body) = self.try_render_to_arena(slot_index, false)
+                        && let Some(Rendered { body, status }) =
+                            self.try_render_to_arena(slot_index, false)
                     {
                         // Out of room, the progress update is skipped: the
                         // partial body already shown stays, and the next
                         // update or the final render carries what changed.
-                        let slot = self.pool.slots[slot_index].as_ref().expect("occupied");
-                        let status = CompletionStatus::Partial {
-                            present: slot.present,
-                            count: slot.count,
-                            finalized: false,
-                        };
-                        let handle = slot.handle;
+                        let handle = self.pool.slots[slot_index]
+                            .as_ref()
+                            .expect("occupied")
+                            .handle;
                         self.emit_mutation(
                             handle,
                             MutationKind::UpdateBody {
@@ -2630,6 +2669,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     }
                 }
                 None => {
+                    let slot = self.pool.slots[slot_index].as_mut().expect("occupied");
+                    slot.disclaim(None);
                     self.finalize_slot(slot_index, now_ms, RepairOutcome::Unavailable, false);
                 }
             }
@@ -2676,8 +2717,10 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             let id = slot.message_id;
             // What a person asked for goes now, once per fragment.
             let manual = slot.manual.is_some();
+            // An unaccepted sender's missing fragments wait for the user.
             let deadline = match key.conversation {
-                ConversationKey::ChannelGroup { .. } if !manual => self
+                _ if slot.unaccepted && !manual => None,
+                ConversationKey::GroupChat { .. } if !manual => self
                     .group_repair_delay(&key.conversation, now_ms)
                     .map(|delay| now_ms + delay),
                 _ => Some(now_ms),
@@ -2735,7 +2778,9 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         let mut budget = self.config.max_requests_per_tick;
         let keys: heapless::Vec<StreamKey, 16> = self.inbound.keys().copied().collect();
         for key in keys {
-            if budget == 0 {
+            // Each stream has a few things to say at most. Those there is no
+            // room for wait for the next tick.
+            if budget == 0 || self.outputs.capacity() - self.outputs.len() < 4 {
                 break;
             }
             let Some(stream) = self.inbound.get(&key) else {
@@ -2755,13 +2800,17 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 continue;
             };
             let pending = stream.pending[position];
-            let group = matches!(key.conversation, ConversationKey::ChannelGroup { .. });
+            let group_chat = matches!(key.conversation, ConversationKey::GroupChat { .. });
 
-            // A group repair whose requests went unanswered goes back to
-            // waiting for the user, a retry interval after the last one so
-            // that its answer had time to come.
-            if group && !pending.manual && pending.attempts >= pending.budget {
-                self.idle_repair(key, position);
+            // A repair whose requests went unanswered ends a retry interval
+            // after the last one, so that its answer had time to come: a
+            // group's goes back to waiting for the user, any other is lost.
+            if !pending.manual && pending.attempts >= pending.budget {
+                if group_chat {
+                    self.idle_repair(key, position);
+                } else {
+                    self.exhaust_repair(key, position);
+                }
                 continue;
             }
 
@@ -2769,11 +2818,11 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             let destination = match key.conversation {
                 ConversationKey::Direct { peer } => Destination::Peer(peer),
                 ConversationKey::Room { room } => Destination::Peer(room),
-                ConversationKey::ChannelDirect { channel, peer } => {
-                    Destination::ChannelPeer { channel, peer }
+                ConversationKey::GroupDirect { group, peer } => {
+                    Destination::GroupPeer { group, peer }
                 }
-                ConversationKey::ChannelGroup { channel } => match stream.sender_key {
-                    Some(peer) => Destination::ChannelPeer { channel, peer },
+                ConversationKey::GroupChat { group } => match stream.sender_key {
+                    Some(peer) => Destination::GroupPeer { group, peer },
                     None => {
                         // Unaddressable: give up on this frame, and on the
                         // rest of its message, as no request can be sent;
@@ -2803,8 +2852,6 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     }
                 },
             };
-            let channel_group = group;
-
             // A fragment request needs the slot's fragment count.
             let sequence = match pending.fragment {
                 None => MessageSequence::unfragmented(pending.message_id),
@@ -2830,7 +2877,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             let request = TextMessage {
                 message_type: MessageType::ResendRequest,
                 sequence: Some(sequence),
-                channel_group_resend: channel_group,
+                group_resend: group_chat,
                 ..TextMessage::basic("")
             };
             let mut buffer = [0u8; MAX_FRAME];
@@ -2868,7 +2915,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 }
                 continue;
             }
-            let retry_jitter = if group {
+            let retry_jitter = if group_chat {
                 self.jitter.jitter_ms(self.config.group_jitter_ms)
             } else {
                 0
@@ -2877,33 +2924,45 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             stream.last_request_ms = now_ms;
             let entry = &mut stream.pending[position];
             entry.attempts += 1;
-            if !group && entry.attempts >= entry.budget {
-                let message_id = entry.message_id;
-                let fragment = entry.fragment;
-                let placeholder = entry.handle;
-                stream.pending.remove(position);
-                if let Some(fragment) = fragment
-                    && let Some(slot_index) = self.pool.find_slot(&key, stream.epoch, message_id)
-                    && let Some(slot) = self.pool.slots[slot_index].as_mut()
-                {
-                    slot.repair_exhausted |= 1u16 << fragment;
-                }
-                self.push_output(Output::Event(Event::RepairFinished {
-                    conversation: key.conversation,
-                    sender: key.sender,
-                    message_id,
-                    outcome: RepairOutcome::Exhausted,
-                }));
-                // A whole-message gap that exhausted its repair budget: turn
-                // its reserved slot into a permanent loss marker.
-                if fragment.is_none()
-                    && let Some(handle) = placeholder
-                {
-                    self.flip_placeholder_unavailable(key, message_id, handle);
-                }
-            } else {
-                entry.deadline_ms = Some(now_ms + retry_ms + retry_jitter);
+            entry.deadline_ms = Some(now_ms + retry_ms + retry_jitter);
+            // A fragment need not wait for the last answer: its reassembly
+            // takes it whenever it comes, and the next one missing can be
+            // asked for meanwhile.
+            if !group_chat && entry.fragment.is_some() && entry.attempts >= entry.budget {
+                self.exhaust_repair(key, position);
             }
+        }
+    }
+
+    /// Give up on a repair whose requests went unanswered: ask no more for
+    /// its fragment, or turn the slot held for its message into a permanent
+    /// loss marker.
+    fn exhaust_repair(&mut self, key: StreamKey, position: usize) {
+        let Some(stream) = self.inbound.get_mut(&key) else {
+            return;
+        };
+        let PendingRepair {
+            message_id,
+            fragment,
+            handle,
+            ..
+        } = stream.pending.remove(position);
+        if let Some(fragment) = fragment
+            && let Some(slot_index) = self.pool.find_slot(&key, stream.epoch, message_id)
+            && let Some(slot) = self.pool.slots[slot_index].as_mut()
+        {
+            slot.repair_exhausted |= 1u16 << fragment;
+        }
+        self.push_output(Output::Event(Event::RepairFinished {
+            conversation: key.conversation,
+            sender: key.sender,
+            message_id,
+            outcome: RepairOutcome::Exhausted,
+        }));
+        if fragment.is_none()
+            && let Some(handle) = handle
+        {
+            self.flip_placeholder_unavailable(key, message_id, handle);
         }
     }
 
@@ -3024,15 +3083,25 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 slot_index
             }
             MissingTarget::Refetch => {
+                // A person asked for it: the stream keeps the standing it
+                // has, or is taken as accepted until told otherwise.
+                let standing = match self.inbound.get(&key) {
+                    Some(stream) if stream.unaccepted => Standing::Unaccepted,
+                    _ => Standing::Accepted,
+                };
+                if !self.ensure_inbound(key, standing, now_ms) {
+                    return Err(MissingRefused::Busy);
+                }
                 let handle = handle.unwrap_or_else(|| self.alloc_handle());
-                self.ensure_inbound(key, now_ms);
                 let stream = self.inbound.get_mut(&key).expect("just ensured");
+                let unaccepted = stream.unaccepted;
                 stream.sender_key = stream.sender_key.or(partial.sender_key);
                 // Kept from eviction while its answers are awaited.
                 stream.last_active_ms = now_ms;
                 let epoch = stream.epoch;
                 // Replies and reactions to it resolve to its wire ID.
                 stream.refs.record(partial.message_id, handle);
+                stream.seen.insert(partial.message_id);
                 self.forget_refetch_ended(&key, partial.message_id);
                 let mut slot = empty_slot(
                     key,
@@ -3045,6 +3114,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 slot.have_meta = true;
                 slot.announced = true;
                 slot.notified = true;
+                slot.unaccepted = unaccepted;
                 slot.deadline_ms = now_ms + 2 * self.config.request_retry_ms;
                 // A stream's epoch and IDs start over when it is made
                 // again, so nothing tells this is still the message asked
@@ -3052,7 +3122,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 slot.manual = Some(Manual {
                     floor: partial.present,
                     refetch: true,
-                    verify: shown_lead(partial.shown, &self.config.sentinels),
+                    verify: lead_to_verify(partial.lead),
                 });
                 self.pool.open_slot(slot).ok_or(MissingRefused::Busy)?
             }
@@ -3098,9 +3168,9 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         }
         // Every answer to a group's request reaches the whole group, so one
         // message is asked for there at a time.
-        let group = matches!(partial.conversation, ConversationKey::ChannelGroup { .. });
+        let group_chat = matches!(partial.conversation, ConversationKey::GroupChat { .. });
         let asking_here = |except: Option<MessageHandle>| {
-            group
+            group_chat
                 && self.pool.slots.iter().flatten().any(|slot| {
                     slot.manual.is_some()
                         && slot.stream.conversation == partial.conversation
@@ -3186,8 +3256,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         if stream.is_some_and(|stream| stream.collided) {
             return Err(MissingRefused::Collided);
         }
-        let group = matches!(partial.conversation, ConversationKey::ChannelGroup { .. });
-        if group
+        let group_chat = matches!(partial.conversation, ConversationKey::GroupChat { .. });
+        if group_chat
             && partial
                 .sender_key
                 .or(stream.and_then(|stream| stream.sender_key))
@@ -3245,10 +3315,11 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
     ) -> MissingOutcome {
         let slot = self.pool.slots[slot_index].as_ref().expect("occupied");
         let manual = slot.manual.expect("a re-fetch");
-        let (present, count, handle) = (slot.present, slot.count, slot.handle);
+        let (present, handle) = (slot.present, slot.handle);
         let improves = whole || (present & manual.floor == manual.floor && present != manual.floor);
         let mut outcome = unimproved;
-        if improves && let Some(body) = self.render_to_arena(slot_index, true) {
+        if improves && let Some(Rendered { body, status }) = self.render_to_arena(slot_index, true)
+        {
             let start = usize::from(body.offset);
             let rendered = &self.arena[start..start + usize::from(body.len)];
             let agrees = manual.verify.is_none_or(|(len, hash)| {
@@ -3257,15 +3328,6 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     .is_some_and(|lead| fnv1a(lead) == hash)
             });
             if agrees {
-                let status = if whole {
-                    CompletionStatus::Complete
-                } else {
-                    CompletionStatus::Partial {
-                        present,
-                        count,
-                        finalized: true,
-                    }
-                };
                 self.emit_mutation(
                     handle,
                     MutationKind::UpdateBody {
@@ -3342,48 +3404,52 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         })
     }
 
-    /// End the re-fetch of `id` on `key`'s stream, if one is open, without
-    /// showing it: an edit or a delete replaced the message.
-    fn supersede_refetch(&mut self, key: StreamKey, id: u8, now_ms: u64) {
-        let Some(slot_index) = self.refetch_slot(&key, id) else {
+    /// An edit or a delete replaced message `id` of `key`'s stream: end its
+    /// reassembly, if one is open, without showing what it gathered.
+    fn supersede(&mut self, key: StreamKey, id: u8, now_ms: u64) {
+        let Some(slot) = self
+            .inbound
+            .get(&key)
+            .and_then(|stream| self.pool.find_slot(&key, stream.epoch, id))
+            .and_then(|slot_index| self.pool.close_slot(slot_index))
+        else {
             return;
         };
-        let slot = self.pool.close_slot(slot_index).expect("occupied");
         if let Some(stream) = self.inbound.get_mut(&key) {
             stream.cancel_pending(id, None);
         }
-        self.note_refetch_ended(key, id, false, now_ms);
-        self.push_output(Output::Event(Event::MissingRequestFinished {
-            handle: slot.handle,
-            outcome: MissingOutcome::NoImprovement,
-        }));
-    }
-
-    /// Drop every reassembly of `key`'s stream, ending any a person asked
-    /// for.
-    fn drop_stream_slots(&mut self, key: &StreamKey, now_ms: u64) {
-        let asked: heapless::Vec<(MessageHandle, u8, bool), SLOTS> = self
-            .pool
-            .slots
-            .iter()
-            .flatten()
-            .filter(|slot| slot.stream == *key && slot.manual.is_some())
-            .map(|slot| (slot.handle, slot.message_id, slot.is_refetch()))
-            .collect();
-        self.pool.drop_stream(key);
-        for (handle, message_id, refetch) in asked {
-            // Answers already asked for still come.
-            if refetch {
-                self.note_refetch_ended(*key, message_id, false, now_ms);
-            }
+        if slot.is_refetch() {
+            self.note_refetch_ended(key, id, false, now_ms);
+        }
+        if slot.manual.is_some() {
             self.push_output(Output::Event(Event::MissingRequestFinished {
-                handle,
-                outcome: MissingOutcome::Evicted,
+                handle: slot.handle,
+                outcome: MissingOutcome::NoImprovement,
             }));
         }
     }
 
-    /// When a channel-group repair may go out without the user: the time
+    /// End every reassembly of `key`'s stream, whose sequence is no longer
+    /// followed.
+    fn drop_stream_slots(&mut self, key: &StreamKey, now_ms: u64) {
+        for index in 0..SLOTS {
+            let room = self.arena_has_room_for_a_render();
+            let Some(slot) = self.pool.slots[index]
+                .as_mut()
+                .filter(|slot| slot.stream == *key)
+            else {
+                continue;
+            };
+            if slot.announced && !room {
+                // Its final render waits for the next tick.
+                slot.deadline_ms = now_ms;
+            } else {
+                self.finalize_slot(index, now_ms, RepairOutcome::Expired, true);
+            }
+        }
+    }
+
+    /// When a group repair may go out without the user: the time
     /// since this node last sent in the conversation, to be added to the
     /// usual grace, or `None` when that was too long ago (or never) and the
     /// gap waits for the user.
@@ -3396,7 +3462,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
     /// Automatic request attempts for one missing frame of `conversation`.
     fn repair_budget(&self, conversation: &ConversationKey) -> u8 {
         match conversation {
-            ConversationKey::ChannelGroup { .. } => self.config.max_group_repair_attempts,
+            ConversationKey::GroupChat { .. } => self.config.max_group_repair_attempts,
             _ => self.config.max_repair_attempts,
         }
     }
@@ -3414,6 +3480,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             return;
         };
         let key = slot.stream;
+        let epoch = slot.epoch;
         let id = slot.message_id;
         let announced = slot.announced;
         let handle = slot.handle;
@@ -3438,24 +3505,24 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     outcome: MissingOutcome::Evicted,
                 }));
             } else {
-                self.end_refetch(slot_index, false, MissingOutcome::NoImprovement, now_ms);
+                let unimproved = match outcome {
+                    RepairOutcome::Unavailable => MissingOutcome::Unavailable,
+                    _ => MissingOutcome::NoImprovement,
+                };
+                self.end_refetch(slot_index, false, unimproved, now_ms);
             }
             return;
         }
         let present = slot.present;
+        // The gap this reassembly took over, when it has shown nothing.
+        let placeholder = (slot.late && !announced).then_some(handle);
 
         // Out of room even once progress renders have given way, the body
         // already shown stays rather than being replaced with an empty one.
         if announced
             && !complete
-            && let Some(body) = self.render_to_arena(slot_index, true)
+            && let Some(Rendered { body, status }) = self.render_to_arena(slot_index, true)
         {
-            let slot = self.pool.slots[slot_index].as_ref().expect("occupied");
-            let status = CompletionStatus::Partial {
-                present: slot.present,
-                count: slot.count,
-                finalized: true,
-            };
             self.emit_mutation(
                 handle,
                 MutationKind::UpdateBody {
@@ -3473,8 +3540,14 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             }));
         }
         if let Some(stream) = self.inbound.get_mut(&key) {
-            stream.cancel_pending(id, None);
+            // After a Sequence Reset the ID names another message.
+            if stream.epoch == epoch {
+                stream.cancel_pending(id, None);
+            }
             stream.last_active_ms = now_ms;
+        }
+        if let Some(placeholder) = placeholder {
+            self.flip_placeholder_unavailable(key, id, placeholder);
         }
         self.push_output(Output::Event(Event::RepairFinished {
             conversation: key.conversation,
@@ -3503,15 +3576,54 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
     // Outbound encoding
     // ------------------------------------------------------------------
 
+    /// Ignore replies to outstanding lookups of the retired content.
+    fn retire_archive(&mut self, conversation: ConversationKey, message_id: u8) {
+        self.lookups.retain(|lookup| {
+            lookup.conversation != conversation || lookup.sequence.message_id != message_id
+        });
+        self.push_output(Output::DeleteArchive {
+            conversation,
+            message_id,
+        });
+    }
+
+    /// Commit once the first frame fits, before releasing any fragments.
+    fn commit_send(
+        &mut self,
+        conversation: ConversationKey,
+        message_id: u8,
+        editing: Option<u8>,
+        now_ms: u64,
+    ) {
+        let stream = self.outbound.get_mut(&conversation).expect("present");
+        debug_assert_eq!(message_id, stream.next_id);
+        stream.allocate(now_ms, editing);
+        let (next_id, epoch) = (stream.next_id, stream.epoch);
+
+        // A pending lookup must not outlive the record of what it edited.
+        let window = self.config.resend_window_ms;
+        self.lookups.retain(|lookup| {
+            lookup.conversation != conversation
+                || stream.sent_recently(lookup.sequence.message_id, now_ms, window)
+        });
+        self.push_output(Output::StoreCheckpoint {
+            conversation,
+            next_id,
+            epoch,
+        });
+        self.retire_archive(conversation, message_id);
+    }
+
     fn encode_and_queue(
         &mut self,
         conversation: ConversationKey,
         handle: MessageHandle,
         template: &TextMessage<'_>,
-        body: &[u8],
         message_id: u8,
         budget: usize,
+        now_ms: u64,
     ) -> Result<(), ComposeError> {
+        let body = template.body;
         let destination = destination_for(&conversation);
         let mut buffer = [0u8; MAX_FRAME];
         let Some(plan) = FrameRoom::of(template, budget)
@@ -3519,14 +3631,13 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             .plan(body.len())
             .map_err(|_| ComposeError::TooLarge)?
         else {
-            let mut message = *template;
-            message.body = body;
-            let len = codec::encode(&message, &mut buffer).map_err(ComposeError::Encode)?;
+            let len = codec::encode(template, &mut buffer).map_err(ComposeError::Encode)?;
             // The plan sizes bodies only: a message with none, such as a
             // delete, can still have options that outgrow the budget.
             if len > budget {
                 return Err(ComposeError::TooLarge);
             }
+            self.commit_send(conversation, message_id, template.editing, now_ms);
             let mut frame = heapless::Vec::new();
             let _ = frame.extend_from_slice(&buffer[..len]);
             self.queue_transmit(
@@ -3567,6 +3678,9 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             let len = codec::encode(&message, &mut buffer).map_err(ComposeError::Encode)?;
             if len > budget {
                 return Err(ComposeError::TooLarge);
+            }
+            if index == 0 {
+                self.commit_send(conversation, message_id, template.editing, now_ms);
             }
             let mut frame = heapless::Vec::new();
             let _ = frame.extend_from_slice(&buffer[..len]);
@@ -3709,6 +3823,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         let multicast = conversation.uses_multicast_references();
         if let Some(stream) = self.outbound.get(&conversation)
             && let Some(id) = stream.refs.lookup_handle(handle)
+            && stream.can_reference(id, None)
         {
             return Some(if multicast {
                 Regarding::Multicast {
@@ -3774,14 +3889,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                     .outbound
                     .get(&conversation)
                     .ok_or(ComposeError::UnknownRegarding)?;
-                // A reference that predates a Sequence Reset names an ID the
-                // receiver has already discarded as a target.
-                if stream.announce_reset || epoch.is_some_and(|epoch| stream.epoch != epoch) {
-                    return Err(ComposeError::UnknownRegarding);
-                }
-                // The ID must lie in the already allocated serial half-space.
-                let delta = stream.next_id.wrapping_sub(message_id);
-                if delta == 0 || delta > 128 {
+                if !stream.can_reference(message_id, epoch) {
                     return Err(ComposeError::UnknownRegarding);
                 }
             }
@@ -4007,6 +4115,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
             if let Some(stream) = self.outbound.remove(&oldest)
                 && !stream.announce_reset
             {
+                self.lookups.retain(|lookup| lookup.conversation != oldest);
                 self.stash_checkpoint(oldest, stream.next_id, stream.epoch);
             }
             self.push_output(Output::Diagnostic(Diagnostic::StreamEvicted));
@@ -4044,22 +4153,192 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         let _ = self.cold_checkpoints.push((conversation, next_id, epoch));
     }
 
-    fn ensure_inbound(&mut self, key: StreamKey, now_ms: u64) {
+    /// Make sure `key` has an inbound stream of the given standing,
+    /// evicting another to make room. Unaccepted senders hold at most
+    /// [`UNACCEPTED_STREAMS`] streams and evict only among themselves, so
+    /// `false` means an unaccepted sender found every stream accepted.
+    fn ensure_inbound(&mut self, key: StreamKey, standing: Standing, now_ms: u64) -> bool {
+        let unaccepted = !standing.is_accepted();
         if self.inbound.contains_key(&key) {
-            return;
+            self.restand(key, unaccepted, now_ms);
+            return true;
+        }
+        if unaccepted && self.unaccepted_streams() >= UNACCEPTED_STREAMS {
+            self.evict_stream(Some(key), true, now_ms);
         }
         if self.inbound.len() == self.inbound.capacity()
-            && let Some(oldest) = self
-                .inbound
-                .iter()
-                .min_by_key(|(_, stream)| stream.last_active_ms)
-                .map(|(key, _)| *key)
+            && !self.evict_stream(None, unaccepted, now_ms)
         {
-            self.drop_stream_slots(&oldest, now_ms);
-            self.inbound.remove(&oldest);
-            self.push_output(Output::Diagnostic(Diagnostic::StreamEvicted));
+            return false;
         }
-        let _ = self.inbound.insert(key, InboundStream::new(now_ms));
+        let mut stream = InboundStream::new(now_ms);
+        stream.unaccepted = unaccepted;
+        let _ = self.inbound.insert(key, stream);
+        true
+    }
+
+    fn unaccepted_streams(&self) -> usize {
+        self.inbound
+            .values()
+            .filter(|stream| stream.unaccepted)
+            .count()
+    }
+
+    /// Evict the least recently active stream, an unaccepted sender's
+    /// first, other than `keep`; `unaccepted_only` limits it to those.
+    /// Whether one was.
+    fn evict_stream(
+        &mut self,
+        keep: Option<StreamKey>,
+        unaccepted_only: bool,
+        now_ms: u64,
+    ) -> bool {
+        let Some(oldest) = self
+            .inbound
+            .iter()
+            .filter(|(key, _)| Some(**key) != keep)
+            .filter(|(_, stream)| !unaccepted_only || stream.unaccepted)
+            .min_by_key(|(_, stream)| (!stream.unaccepted, stream.last_active_ms))
+            .map(|(key, _)| *key)
+        else {
+            return false;
+        };
+        self.drop_stream_slots(&oldest, now_ms);
+        // Nothing will repair its gaps any more.
+        let pending = (self.inbound.get_mut(&oldest))
+            .map(|stream| core::mem::take(&mut stream.pending))
+            .unwrap_or_default();
+        for repair in pending {
+            if let Some(handle) = repair.handle {
+                self.flip_placeholder_unavailable(oldest, repair.message_id, handle);
+            }
+        }
+        self.inbound.remove(&oldest);
+        self.push_output(Output::Diagnostic(Diagnostic::StreamEvicted));
+        true
+    }
+
+    /// Give up on one inbound stream: what is missing of it is lost, and
+    /// what came in part stays as it is. For a host about to
+    /// [`reset`](Self::reset), which would forget the repairs and leave
+    /// their slots waiting. Returns `false` once there is none left; drain
+    /// the outputs after each.
+    pub fn abandon_stream(&mut self, now_ms: u64) -> bool {
+        self.evict_stream(None, false, now_ms)
+    }
+
+    /// Update the standing of the senders' streams (see
+    /// [`crate::requests`]). A stream that loses its standing stops
+    /// repairing on its own—its gaps wait for the user—and the capped
+    /// shares are restored by evicting the oldest unaccepted streams and
+    /// reassemblies. One that gains it keeps any held gaps for the user.
+    ///
+    /// Returns whether that is all done. Many streams can have more to say
+    /// than the output queue holds: on `false`, drain it and call again.
+    #[must_use]
+    pub fn set_standing(
+        &mut self,
+        classify: impl Fn(&ConversationKey) -> Standing,
+        now_ms: u64,
+    ) -> bool {
+        let keys: heapless::Vec<StreamKey, 16> = self.inbound.keys().copied().collect();
+        for key in keys {
+            if !self.has_room_to_restand() {
+                return false;
+            }
+            let unaccepted = !classify(&key.conversation).is_accepted();
+            self.restanding |= self.give_standing(key, unaccepted);
+        }
+        // Only a change takes anything: what is over its share otherwise is
+        // there because the user asked for it.
+        while self.restanding {
+            if !self.has_room_to_restand() {
+                return false;
+            }
+            self.restanding = self.trim_unaccepted(None, now_ms);
+        }
+        true
+    }
+
+    /// Whether the output queue has room for one step of
+    /// [`Self::set_standing`]: two outputs for each repair a stream holds,
+    /// or, as one is evicted, one for each and three for each reassembly.
+    fn has_room_to_restand(&self) -> bool {
+        self.outputs.capacity() - self.outputs.len() >= 24
+    }
+
+    /// Give one stream, and its reassemblies, the standing `unaccepted`,
+    /// and restore the capped shares.
+    fn restand(&mut self, key: StreamKey, unaccepted: bool, now_ms: u64) {
+        if self.give_standing(key, unaccepted) {
+            while self.trim_unaccepted(Some(key), now_ms) {}
+        }
+    }
+
+    /// Evict one stream other than `keep`, or one reassembly, of the
+    /// unaccepted senders', if they hold more than their share. Returns
+    /// whether it did.
+    fn trim_unaccepted(&mut self, keep: Option<StreamKey>, now_ms: u64) -> bool {
+        if self.unaccepted_streams() > UNACCEPTED_STREAMS && self.evict_stream(keep, true, now_ms) {
+            return true;
+        }
+        if self.pool.unaccepted_slots() > UNACCEPTED_SLOTS
+            && let Some(oldest) = self.pool.victim_slot(None, false, true)
+        {
+            self.finalize_slot(oldest, now_ms, RepairOutcome::Expired, true);
+            return true;
+        }
+        false
+    }
+
+    /// Give one stream, and its reassemblies, the standing `unaccepted`.
+    /// Returns whether it just became so.
+    fn give_standing(&mut self, key: StreamKey, unaccepted: bool) -> bool {
+        let Some(stream) = self.inbound.get_mut(&key) else {
+            return false;
+        };
+        if stream.unaccepted == unaccepted {
+            return false;
+        }
+        stream.unaccepted = unaccepted;
+        for slot in self.pool.slots.iter_mut().flatten() {
+            if slot.stream == key {
+                slot.unaccepted = unaccepted;
+            }
+        }
+        if !unaccepted {
+            return false;
+        }
+        // Automatic repair stops; what a person asked for goes on.
+        let mut held: heapless::Vec<(u8, Option<MessageHandle>, bool), 8> = heapless::Vec::new();
+        let stream = self.inbound.get_mut(&key).expect("present");
+        for entry in stream.pending.iter_mut() {
+            if entry.manual || entry.deadline_ms.is_none() {
+                continue;
+            }
+            let started = entry.attempts > 0;
+            entry.deadline_ms = None;
+            entry.attempts = 0;
+            let _ = held.push((
+                entry.message_id,
+                entry.handle.filter(|_| entry.fragment.is_none()),
+                started,
+            ));
+        }
+        for (message_id, placeholder, started) in held {
+            if started {
+                self.push_output(Output::Event(Event::RepairFinished {
+                    conversation: key.conversation,
+                    sender: key.sender,
+                    message_id,
+                    outcome: RepairOutcome::Exhausted,
+                }));
+            }
+            if let Some(handle) = placeholder {
+                self.set_placeholder(key, message_id, handle, Presence::GapIdle);
+            }
+        }
+        true
     }
 
     fn alloc_handle(&mut self) -> MessageHandle {
@@ -4119,6 +4398,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         key: StreamKey,
         original_id: u8,
         body: &[u8],
+        now_ms: u64,
     ) -> bool {
         let Some(placeholder) = self.inbound.get(&key).and_then(|stream| {
             stream
@@ -4126,10 +4406,18 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
                 .iter()
                 .find(|pending| pending.message_id == original_id && pending.fragment.is_none())
                 .and_then(|pending| pending.handle)
+                .or_else(|| {
+                    // Or a reassembly took the gap over, and has shown
+                    // nothing in its place.
+                    let index = self.pool.find_slot(&key, stream.epoch, original_id)?;
+                    let slot = self.pool.slots[index].as_ref()?;
+                    (slot.late && !slot.announced).then_some(slot.handle)
+                })
         }) else {
             return false;
         };
 
+        self.supersede(key, original_id, now_ms);
         if let Some(stream) = self.inbound.get_mut(&key) {
             stream.cancel_pending(original_id, None);
             stream.seen.insert(original_id);
@@ -4212,33 +4500,7 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         handle: MessageHandle,
         presence: Presence,
     ) {
-        let epoch = self
-            .inbound
-            .get(&key)
-            .map(|stream| stream.epoch)
-            .unwrap_or(0);
-        self.emit_mutation(
-            handle,
-            MutationKind::Insert {
-                conversation: key.conversation,
-                sender: key.sender,
-                direction: Direction::Inbound,
-                message_type: MessageType::Basic,
-                wire_id: Some(id),
-                epoch,
-                client_token: None,
-                sender_handle: None,
-                regarding: None,
-                bg_color: None,
-                text_color: None,
-                body: BodyRef { offset: 0, len: 0 },
-                status: CompletionStatus::Complete,
-                presence,
-                late: false,
-                notify: false,
-                unknown_original: false,
-            },
-        );
+        self.emit_mutation(handle, MutationKind::Placeholder { presence });
         if presence == Presence::Unavailable
             && let Some(stream) = self.inbound.get_mut(&key)
         {
@@ -4407,40 +4669,42 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         self.arena_store_lossy(bytes)
     }
 
-    /// Render a slot into the arena, returning the body reference, or `None`
-    /// when the arena is out of room.
-    fn try_render_to_arena(&mut self, slot_index: usize, final_render: bool) -> Option<BodyRef> {
-        self.render_slot_to_arena(slot_index, final_render, false)
+    /// Render a slot into the arena, with its status: `finalized` when no
+    /// more of it will come. `None` when the arena is out of room.
+    fn try_render_to_arena(&mut self, slot_index: usize, finalized: bool) -> Option<Rendered> {
+        self.render_slot_to_arena(slot_index, finalized, false)
     }
 
     /// Render a slot into the arena for a mutation that must be emitted:
     /// progress renders give way to it first. `None` only when the arena
     /// holds nothing that can.
-    fn render_to_arena(&mut self, slot_index: usize, final_render: bool) -> Option<BodyRef> {
-        self.render_slot_to_arena(slot_index, final_render, true)
+    fn render_to_arena(&mut self, slot_index: usize, finalized: bool) -> Option<Rendered> {
+        self.render_slot_to_arena(slot_index, finalized, true)
     }
 
     fn render_slot_to_arena(
         &mut self,
         slot_index: usize,
-        final_render: bool,
+        finalized: bool,
         reclaim: bool,
-    ) -> Option<BodyRef> {
+    ) -> Option<Rendered> {
         let mut scratch = [0u8; REASSEMBLED_BODY_MAX + 64];
-        let result = fragment::render_slot(
-            &self.pool,
-            slot_index,
-            &self.config.sentinels,
-            final_render,
-            &mut scratch,
-        );
+        let result = fragment::render_slot(&self.pool, slot_index, &mut scratch);
+        let slot = self.pool.slots[slot_index].as_ref().expect("occupied");
+        let status = if result.complete {
+            CompletionStatus::Complete
+        } else {
+            CompletionStatus::Partial {
+                present: slot.present,
+                count: slot.count,
+                finalized,
+                gaps: result.gaps,
+            }
+        };
         if result.complete && result.had_invalid {
             // The spec validates UTF-8 only once every fragment is present;
             // a complete body that fails is rendered lossily and reported.
-            let message_id = self.pool.slots[slot_index]
-                .as_ref()
-                .expect("occupied")
-                .message_id;
+            let message_id = slot.message_id;
             self.push_output(Output::Diagnostic(Diagnostic::ReassembledInvalidUtf8 {
                 message_id,
             }));
@@ -4449,7 +4713,8 @@ impl<P: TextProfile, const SLOTS: usize, const PAGES: usize> Engine<P, SLOTS, PA
         if reclaim {
             self.reclaim_arena(text.len());
         }
-        self.arena_store(text)
+        let body = self.arena_store(text)?;
+        Some(Rendered { body, status })
     }
 }
 
@@ -4470,7 +4735,7 @@ fn for_each_body(output: &mut Output, mut f: impl FnMut(&mut BodyRef)) {
             f(body);
         }
         MutationKind::UpdateBody { body, .. } | MutationKind::Edit { body, .. } => f(body),
-        MutationKind::Delete { .. } => {}
+        MutationKind::Delete { .. } | MutationKind::Placeholder { .. } => {}
     }
 }
 
@@ -4541,9 +4806,9 @@ pub fn destination_for(conversation: &ConversationKey) -> Destination {
     match conversation {
         ConversationKey::Direct { peer } => Destination::Peer(*peer),
         ConversationKey::Room { room } => Destination::Peer(*room),
-        ConversationKey::ChannelGroup { channel } => Destination::Channel(*channel),
-        ConversationKey::ChannelDirect { channel, peer } => Destination::ChannelPeer {
-            channel: *channel,
+        ConversationKey::GroupChat { group } => Destination::Group(*group),
+        ConversationKey::GroupDirect { group, peer } => Destination::GroupPeer {
+            group: *group,
             peer: *peer,
         },
     }
@@ -4570,16 +4835,10 @@ enum MissingTarget {
     Refetch,
 }
 
-/// The length and hash of the text a shown body begins with, before its
-/// first sentinel: what a re-fetch of it must begin with too.
-fn shown_lead(shown: &str, sentinels: &RenderSentinels) -> Option<(u16, u32)> {
-    let end = [sentinels.pending, sentinels.missing, sentinels.unavailable]
-        .iter()
-        .filter(|sentinel| !sentinel.is_empty())
-        .filter_map(|sentinel| shown.find(sentinel))
-        .min()
-        .unwrap_or(shown.len());
-    let lead = &shown.as_bytes()[..end];
+/// The length and hash of the text a shown body begins with: what a
+/// re-fetch of it must begin with too.
+fn lead_to_verify(lead: &str) -> Option<(u16, u32)> {
+    let lead = lead.as_bytes();
     (!lead.is_empty()).then(|| (u16::try_from(lead.len()).unwrap_or(u16::MAX), fnv1a(lead)))
 }
 

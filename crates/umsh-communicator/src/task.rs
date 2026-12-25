@@ -18,16 +18,17 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::signal::Signal;
 use umsh_core::options::HopSignal;
-use umsh_core::{ChannelKey, NodeHint, PayloadType, PublicKey, RepeaterHint};
+use umsh_core::{GroupKey, NodeHint, PayloadType, PublicKey, RepeaterHint};
 use umsh_mac::{CachedRoute, SendOptions};
 use umsh_node::{
-    IdentityUpdate, LocalNode, MacBackend, NodeIdentityPayload, SendProgressTicket, Subscription,
-    identity_is_trustworthy,
+    IdentityUpdate, LocalNode, MacBackend, NodeCapabilities, NodeIdentityPayload, NodeRole,
+    PfsEndReason, PfsFailure, SendProgressTicket, Subscription, identity_is_trustworthy,
 };
 use umsh_text::node_adapter::{
-    Inbound, InboundText, RxSummary, WellKnownChannels, inbound_text, payload_budget, transmit,
+    Inbound, InboundText, RxSummary, WellKnownGroups, inbound_text, payload_budget, transmit,
 };
 use umsh_ulcp_admin::LocalPort;
+use umsh_ux_communicator::model::{DiscoverFilter, MAX_PATH};
 
 use crate::node::CommunicatorNode;
 use crate::store::ChatStore;
@@ -62,9 +63,10 @@ pub enum Arrival {
     /// A peer answered a ping. `signal` is what each repeater the answer
     /// came by measured, the nearest first, when there is one for each.
     /// `truncated` says the answer's trace lost its farthest hops in
-    /// transit, so `rx.route_hints` names only the nearest. `flooded`
-    /// says it got through only as a Route Retry, once the route it was
-    /// first sent along had failed.
+    /// transit, so `rx.route_hints` names only the nearest. `retried`
+    /// says only a Route Retry was answered, and `flooded` that the retry
+    /// answered was the flooded one. `forward` is the way out, when the
+    /// peer answered with a Route Report.
     Pong {
         peer: PublicKey,
         round_trip_ms: u64,
@@ -72,9 +74,14 @@ pub enum Arrival {
         signal: Vec<HopSignal>,
         truncated: bool,
         flooded: bool,
+        forward: Option<WayTrace>,
+        retried: bool,
     },
     /// A ping went unanswered, or could not be sent.
     PingTimeout { peer: PublicKey },
+    /// Discover nearby could not ask: the ask whose wait ends at
+    /// `ready_at_ms` gives it back.
+    Undiscovered { ready_at_ms: u64 },
     /// The route the device node holds to a peer, how long ago a send on it
     /// was last acknowledged, and whether it is a route chosen by hand and
     /// held against learned ones. `changed` when it is read back after the
@@ -88,6 +95,9 @@ pub enum Arrival {
     },
     /// A session with forward secrecy began, ended, or could not be had.
     Secrecy { peer: PublicKey, change: Secrecy },
+    /// The session with forward secrecy the device node holds with a peer,
+    /// as read for its page.
+    SecrecyRead { peer: PublicKey, read: SecrecyRead },
     /// A page of the repeaters `repeater` reports hearing: the body of its
     /// Peer Repeaters Response, read by the chats.
     Neighbors {
@@ -124,6 +134,85 @@ pub const NEIGHBORS_CURSOR: usize = 8;
 
 /// Where the next page of a listing starts, as its repeater wrote it.
 pub type NeighborsCursor = umsh_ux_communicator::heapless::Vec<u8, NEIGHBORS_CURSOR, u8>;
+
+/// One way a ping crossed, as its trace told it: the repeaters nearest
+/// this device first, cut to the most a path shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WayTrace {
+    /// Radio links it crossed, counting the last one. `None` when it was
+    /// source-routed without a complete trace.
+    pub hop_count: Option<u8>,
+    pub hints: heapless::Vec<RepeaterHint, MAX_PATH>,
+    /// How each repeater in `hints` heard the hop into it, entry for entry,
+    /// or empty.
+    pub signal: heapless::Vec<HopSignal, MAX_PATH>,
+    /// Whether it lost the hops at its sender's end, in transit or here.
+    pub truncated: bool,
+    /// How the last hop's receiver heard it.
+    pub rssi_dbm: Option<i16>,
+    pub snr_centibels: Option<i16>,
+}
+
+impl WayTrace {
+    /// A way whose sender is nearest `hints`' first entry when
+    /// `sender_first`, else their last: past `MAX_PATH`, the sender's end
+    /// is cut and counts as lost. A signal is kept only entry for entry.
+    pub fn new(
+        hop_count: Option<u8>,
+        hints: &[RepeaterHint],
+        signal: &[HopSignal],
+        truncated: bool,
+        sender_first: bool,
+        last: (Option<i16>, Option<i16>),
+    ) -> Self {
+        fn kept<T: Copy>(all: &[T], sender_first: bool) -> heapless::Vec<T, MAX_PATH> {
+            let start = if sender_first {
+                all.len().saturating_sub(MAX_PATH)
+            } else {
+                0
+            };
+            all.iter().skip(start).take(MAX_PATH).copied().collect()
+        }
+        let cut = hints.len() > MAX_PATH;
+        Self {
+            hop_count,
+            hints: kept(hints, sender_first),
+            signal: if signal.len() == hints.len() {
+                kept(signal, sender_first)
+            } else {
+                heapless::Vec::new()
+            },
+            truncated: truncated || cut,
+            rssi_dbm: last.0,
+            snr_centibels: last.1,
+        }
+    }
+
+    /// The way out, from the Route Report a ping was answered with. A
+    /// report cut in transit keeps the repeaters nearest the peer.
+    pub fn out(leg: &umsh_node::ForwardLeg) -> Self {
+        Self::new(
+            leg.hop_count,
+            &leg.route_hints,
+            &leg.trace_signal,
+            leg.trace_truncated,
+            true,
+            (leg.rssi_dbm, leg.snr_centibels),
+        )
+    }
+
+    /// As the layout reads it.
+    pub fn leg(&self) -> umsh_node::ping_path::LegTrace<'_> {
+        umsh_node::ping_path::LegTrace {
+            hop_count: self.hop_count,
+            hints: &self.hints,
+            signal: &self.signal,
+            truncated: self.truncated,
+            last_rssi_dbm: self.rssi_dbm,
+            last_snr_centibels: self.snr_centibels,
+        }
+    }
+}
 
 /// How a repeater is asked what it hears.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,16 +264,32 @@ impl Learned {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Secrecy {
     Established,
-    Ended,
-    Failed,
+    Ended(PfsEndReason),
+    Failed(PfsFailure),
+}
+
+/// The session with forward secrecy the device node holds with a peer, at
+/// the moment it was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SecrecyRead {
+    /// Asked for, or answered and waiting for the peer to confirm it.
+    pub starting: bool,
+    /// Established, with this long left, in milliseconds.
+    pub active_ms: Option<u64>,
+    /// Whether this device asked for the one held or asked for.
+    pub requested_here: bool,
+    /// A session lost to a restart or ended here and not yet acknowledged:
+    /// how long it has left, in milliseconds.
+    pub retired: Option<u64>,
 }
 
 /// What the chats ask of the device node besides sending their frames.
 pub enum Command {
-    /// Ping a peer.
+    /// Ping a peer, asking how the ping went out when `report`.
     Ping {
         peer: PublicKey,
         options: SendOptions,
+        report: bool,
     },
     /// Begin a session with forward secrecy with a peer.
     StartSecrecy {
@@ -207,8 +312,25 @@ pub enum Command {
         hint: RepeaterHint,
         route: Vec<RepeaterHint>,
     },
+    /// Ask the nodes whose hint starts with a repeater hint for their
+    /// identity, of those in earshot of `repeater`: by way of the route the
+    /// device node holds to it, then `repeater` itself. Nothing goes when
+    /// that route names no repeaters to steer by.
+    AskPastRepeater {
+        hint: RepeaterHint,
+        repeater: PublicKey,
+    },
+    /// Ask the nodes in direct range that `filter` admits for their
+    /// identities. `ready_at_ms` names the ask, should it not go.
+    Discover {
+        filter: DiscoverFilter,
+        ready_at_ms: u64,
+    },
     /// Read the route the device node holds to a peer.
     ReadRoute { peer: PublicKey },
+    /// Read the session with forward secrecy the device node holds with a
+    /// peer.
+    ReadSecrecy { peer: PublicKey },
     /// Have the device node forget its route to a peer, then read the one
     /// it holds after. A held route is let go with it.
     ResetRoute { peer: PublicKey },
@@ -233,9 +355,9 @@ pub enum Command {
         cursor: Option<NeighborsCursor>,
         way: AskWay,
     },
-    /// Ask a channel for the identity of whoever holds a hint.
-    AskChannel {
-        channel: ChannelKey,
+    /// Ask a group for the identity of whoever holds a hint.
+    AskGroup {
+        group: GroupKey,
         hint: NodeHint,
         options: SendOptions,
     },
@@ -243,11 +365,12 @@ pub enum Command {
     #[cfg(feature = "software-crypto")]
     OpenMeet,
     /// Send a contact-exchange frame from the session key: to `to`, or as a
-    /// broadcast.
+    /// broadcast. `last` marks the session's last frame to `to`.
     #[cfg(feature = "software-crypto")]
     SendMeet {
         to: Option<PublicKey>,
         frame: Vec<u8>,
+        last: bool,
     },
     /// Give back the contact-exchange session key.
     #[cfg(feature = "software-crypto")]
@@ -258,9 +381,26 @@ pub enum Command {
 // variant, so a variant that outgrows these grows them all. Raise a bound
 // only on purpose; something large travels in parts or behind a pointer.
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<Arrival>() <= 208 && size_of::<Command>() <= 104);
+const _: () = assert!(size_of::<Arrival>() <= 208 && size_of::<Command>() <= 112);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Arrival>() <= 264 && size_of::<Command>() <= 120);
+const _: () = assert!(size_of::<Arrival>() <= 264 && size_of::<Command>() <= 128);
+
+/// What an Identity Request asks of the nodes Discover nearby asks under
+/// `filter`. Bridges forward too, so repeaters are asked by what they do.
+fn identity_filter(filter: DiscoverFilter) -> umsh_node::IdentityFilter<'static> {
+    let (role, capabilities) = match filter {
+        DiscoverFilter::All => (None, None),
+        DiscoverFilter::Repeaters => (None, Some(NodeCapabilities::REPEATER)),
+        DiscoverFilter::ChatDevices => (Some(NodeRole::Chat), None),
+        DiscoverFilter::Trackers => (Some(NodeRole::Tracker), None),
+        DiscoverFilter::Sensors => (Some(NodeRole::Sensor), None),
+    };
+    umsh_node::IdentityFilter {
+        role,
+        capabilities,
+        ..Default::default()
+    }
+}
 
 /// What a full [`Inbox`] has dropped since boot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -353,7 +493,7 @@ impl<R: RawMutex> Default for Inbox<R> {
 /// answers to pings and their timeouts, the course of sessions with
 /// forward secrecy, and contact-exchange frames. It
 /// wakes the inbox on word of a frame sent. The
-/// channel rules for `public` and `EMERGENCY` are applied here: a frame
+/// group rules for `public` and `EMERGENCY` are applied here: a frame
 /// they refuse is left for any other listener.
 ///
 /// The subscriptions end when they are dropped.
@@ -361,7 +501,7 @@ pub fn listen<M, R>(
     node: &LocalNode<M>,
     inbox: &'static Inbox<R>,
     local_key: PublicKey,
-    well_known: WellKnownChannels,
+    well_known: WellKnownGroups,
 ) -> Vec<Subscription>
 where
     M: MacBackend + 'static,
@@ -374,7 +514,7 @@ where
                     inbox.push(Arrival::Text(text));
                     true
                 }
-                // Our own channel message, relayed back: the message is
+                // Our own group message, relayed back: the message is
                 // already kept.
                 Some(Inbound::Echo { .. }) => true,
                 Some(Inbound::Refused(_)) | None => false,
@@ -411,11 +551,14 @@ where
                     source_authenticated: true,
                     sender_authenticated: true,
                     forward_secret: false,
+                    ack_requested: false,
                     buffered_age_s: 0,
                 },
                 signal: pong.trace_signal.clone(),
                 truncated: pong.trace_truncated,
-                flooded: pong.via_route_retry,
+                flooded: pong.flooded,
+                forward: pong.forward.as_ref().map(WayTrace::out),
+                retried: pong.via_route_retry,
             });
         }),
         node.on_ping_timeout(move |peer| inbox.push(Arrival::PingTimeout { peer })),
@@ -442,8 +585,8 @@ where
         let secrecy = move |peer, change| inbox.push(Arrival::Secrecy { peer, change });
         subscriptions.extend([
             node.on_pfs_established(move |peer| secrecy(peer, Secrecy::Established)),
-            node.on_pfs_ended(move |peer| secrecy(peer, Secrecy::Ended)),
-            node.on_pfs_failed(move |peer, _| secrecy(peer, Secrecy::Failed)),
+            node.on_pfs_ended(move |peer, why| secrecy(peer, Secrecy::Ended(why))),
+            node.on_pfs_failed(move |peer, why| secrecy(peer, Secrecy::Failed(why))),
             // Contact exchange is Add peer's alone.
             node.on_receive(move |packet| {
                 if packet.payload_type() != PayloadType::Meet {
@@ -509,16 +652,16 @@ where
             let records = mesh.pfs_session_records(node.clock().wall()).await;
             node.keep_forward_secrecy_records(&umsh_node::PfsSessionRecord::encode_all(&records));
         }
-        // What a frame carries changes with the channels held and with how
+        // What a frame carries changes with the groups held and with how
         // the device node is set up, so it is measured again on each tick
-        // and whenever a channel's key arrives.
+        // and whenever a group's key arrives.
         let mut measure = false;
-        // A channel joined elsewhere is listed by its tag; its key is the
-        // device node's.
-        if node.misses_channel_keys() {
+        // A group joined elsewhere is listed by its short group ID; its key
+        // is the device node's.
+        if node.misses_group_keys() {
             let mut keys = Vec::new();
-            mesh.for_each_channel(&mut |key| keys.push(*key)).await;
-            node.learn_channel_keys(&keys);
+            mesh.for_each_group(&mut |key| keys.push(*key)).await;
+            node.learn_group_keys(&keys);
             measure = true;
         }
         node.service();
@@ -566,8 +709,16 @@ async fn execute<P: LocalPort, S: ChatStore, M: MacBackend>(
     command: Command,
 ) -> Option<Arrival> {
     match command {
-        Command::Ping { peer, options } => {
+        Command::Ping {
+            peer,
+            options,
+            report,
+        } => {
             let sent = match mesh.peer(peer).await {
+                Ok(connection) if report => connection
+                    .ping_with_report(PING_PADDING, &options)
+                    .await
+                    .is_ok(),
                 Ok(connection) => connection.ping(PING_PADDING, &options).await.is_ok(),
                 Err(_) => false,
             };
@@ -580,25 +731,31 @@ async fn execute<P: LocalPort, S: ChatStore, M: MacBackend>(
         {
             // Straight to the chats, never as an arrival: a ticket stays on
             // the task that sent its frame.
-            Some(ticket) => node.secrecy_asked(peer, ticket),
-            None => {
+            Ok(ticket) => node.secrecy_asked(peer, ticket),
+            Err(why) => {
                 return Some(Arrival::Secrecy {
                     peer,
-                    change: Secrecy::Failed,
+                    change: Secrecy::Failed(why),
                 });
             }
         },
+        Command::ReadSecrecy { peer } => {
+            return Some(Arrival::SecrecyRead {
+                peer,
+                read: read_secrecy(mesh, &peer).await,
+            });
+        }
         Command::EndSecrecy { peer, options } => end_secrecy(mesh, &peer, &options).await,
         Command::AskPeer { peer, options } => {
             if let Ok(connection) = mesh.peer(peer).await {
                 _ = connection.request_identity(&options).await;
             }
         }
-        Command::AskChannel {
-            channel,
+        Command::AskGroup {
+            group,
             hint,
             options,
-        } => ask_channel(mesh, &channel, &hint, &options).await,
+        } => ask_group(mesh, &group, &hint, &options).await,
         Command::AskNeighbors {
             repeater,
             nonce,
@@ -634,6 +791,28 @@ async fn execute<P: LocalPort, S: ChatStore, M: MacBackend>(
             };
             _ = mesh.request_identities(&filter, &route).await;
         }
+        Command::AskPastRepeater { hint, repeater } => {
+            if let Some(route) = route_past(mesh, &repeater).await {
+                let filter = umsh_node::IdentityFilter {
+                    hint_prefix: Some(&hint.0),
+                    ..Default::default()
+                };
+                _ = mesh.request_identities(&filter, &route).await;
+            }
+        }
+        Command::Discover {
+            filter,
+            ready_at_ms,
+        } => {
+            // No route: only those in direct range hear it.
+            if mesh
+                .request_identities(&identity_filter(filter), &[])
+                .await
+                .is_err()
+            {
+                return Some(Arrival::Undiscovered { ready_at_ms });
+            }
+        }
         Command::ReadRoute { peer } => return Some(read_route(mesh, peer, false).await),
         Command::ResetRoute { peer } => {
             mesh.clear_peer_route(&peer).await;
@@ -668,7 +847,9 @@ async fn execute<P: LocalPort, S: ChatStore, M: MacBackend>(
         // One that cannot go is as good as lost on the air: the exchange
         // times out.
         #[cfg(feature = "software-crypto")]
-        Command::SendMeet { to, frame } => _ = mesh.send_meet(to.as_ref(), &frame).await,
+        Command::SendMeet { to, frame, last } => {
+            _ = mesh.send_meet(to.as_ref(), &frame, last).await
+        }
         #[cfg(feature = "software-crypto")]
         Command::CloseMeet => mesh.close_meet().await,
     }
@@ -719,6 +900,28 @@ async fn own_neighbors<M: MacBackend>(
     })
 }
 
+/// The route an ask goes down to be heard by the nodes in earshot of
+/// `repeater`: the repeaters the device node's next send to it would take,
+/// then `repeater` itself, which forwards the ask one hop on. `None` when
+/// that route names no repeaters to steer by, a flood past direct range or
+/// none at all, or has no room for one more.
+async fn route_past<M: MacBackend>(
+    mesh: &LocalNode<M>,
+    repeater: &PublicKey,
+) -> Option<Vec<RepeaterHint>> {
+    let mut route: Vec<RepeaterHint> = match mesh.peer_route_status(repeater).await?.route? {
+        // A flood that spent no budget came straight off its transmitter.
+        CachedRoute::Direct | CachedRoute::Flood { flood_hops: 0, .. } => Vec::new(),
+        CachedRoute::Source(hints) => hints.iter().copied().collect(),
+        CachedRoute::Flood { .. } => return None,
+    };
+    if route.len() >= CachedRoute::MAX_HINTS {
+        return None;
+    }
+    route.push(repeater.repeater_hint());
+    Some(route)
+}
+
 /// The route the device node holds to `peer`, read back after a change to
 /// it when `changed`.
 async fn read_route<M: MacBackend>(mesh: &LocalNode<M>, peer: PublicKey, changed: bool) -> Arrival {
@@ -740,18 +943,42 @@ async fn read_route<M: MacBackend>(mesh: &LocalNode<M>, peer: PublicKey, changed
 }
 
 /// Asks `peer` for a session with forward secrecy. Returns the request's
-/// ticket, or `None` when it did not go.
+/// ticket, or why it did not go.
 #[cfg(feature = "software-crypto")]
 async fn start_secrecy<M: MacBackend>(
     mesh: &LocalNode<M>,
     peer: &PublicKey,
     options: &SendOptions,
-) -> Option<SendProgressTicket> {
-    let connection = mesh.peer(*peer).await.ok()?;
+) -> Result<SendProgressTicket, PfsFailure> {
+    let connection = mesh
+        .peer(*peer)
+        .await
+        .map_err(|error| error.pfs_failure())?;
     connection
         .request_pfs(umsh_node::DEFAULT_PFS_SESSION_MINUTES, options)
         .await
-        .ok()
+        .map_err(|error| error.pfs_failure())
+}
+
+#[cfg(feature = "software-crypto")]
+async fn read_secrecy<M: MacBackend>(mesh: &LocalNode<M>, peer: &PublicKey) -> SecrecyRead {
+    use umsh_node::PfsPhase;
+    let view = mesh.pfs_view(peer).await;
+    let (starting, active_ms, requested_here) = match view.phase {
+        PfsPhase::None => (false, None, false),
+        PfsPhase::Requested => (true, None, true),
+        PfsPhase::Answered => (true, None, false),
+        PfsPhase::Active {
+            remaining_ms,
+            requested_here,
+        } => (false, Some(remaining_ms), requested_here),
+    };
+    SecrecyRead {
+        starting,
+        active_ms,
+        requested_here,
+        retired: view.retired.map(|retired| retired.remaining_ms),
+    }
 }
 
 #[cfg(feature = "software-crypto")]
@@ -767,8 +994,13 @@ async fn start_secrecy<M: MacBackend>(
     _mesh: &LocalNode<M>,
     _peer: &PublicKey,
     _options: &SendOptions,
-) -> Option<SendProgressTicket> {
-    None
+) -> Result<SendProgressTicket, PfsFailure> {
+    Err(PfsFailure::Other)
+}
+
+#[cfg(not(feature = "software-crypto"))]
+async fn read_secrecy<M: MacBackend>(_mesh: &LocalNode<M>, _peer: &PublicKey) -> SecrecyRead {
+    SecrecyRead::default()
 }
 
 #[cfg(not(feature = "software-crypto"))]
@@ -780,22 +1012,22 @@ async fn end_secrecy<M: MacBackend>(
 }
 
 #[cfg(feature = "software-crypto")]
-async fn ask_channel<M: MacBackend>(
+async fn ask_group<M: MacBackend>(
     mesh: &LocalNode<M>,
-    channel: &ChannelKey,
+    group: &GroupKey,
     hint: &NodeHint,
     options: &SendOptions,
 ) {
-    if let Some(bound) = mesh.bound_channel(&umsh_node::Channel::private(*channel, "")) {
+    if let Some(bound) = mesh.bound_group(&umsh_node::Group::private(*group, "")) {
         _ = bound.request_identity(hint, options).await;
     }
 }
 
-/// Channels are sealed by the software crypto back end alone.
+/// Groups are sealed by the software crypto back end alone.
 #[cfg(not(feature = "software-crypto"))]
-async fn ask_channel<M: MacBackend>(
+async fn ask_group<M: MacBackend>(
     _mesh: &LocalNode<M>,
-    _channel: &ChannelKey,
+    _group: &GroupKey,
     _hint: &NodeHint,
     _options: &SendOptions,
 ) {
@@ -826,5 +1058,33 @@ mod tests {
             held += 1;
         }
         assert_eq!(held, INBOX_FRAMES);
+    }
+
+    /// Each Discover nearby choice asks the nodes it names, and never by
+    /// hint: one that names nobody asks everyone in range.
+    #[test]
+    fn each_discover_choice_asks_whom_it_names() {
+        let asked = |filter| {
+            let asked = identity_filter(filter);
+            assert_eq!(asked.hint_prefix, None);
+            (asked.role, asked.capabilities)
+        };
+        assert_eq!(asked(DiscoverFilter::All), (None, None));
+        assert_eq!(
+            asked(DiscoverFilter::Repeaters),
+            (None, Some(NodeCapabilities::REPEATER))
+        );
+        assert_eq!(
+            asked(DiscoverFilter::ChatDevices),
+            (Some(NodeRole::Chat), None)
+        );
+        assert_eq!(
+            asked(DiscoverFilter::Trackers),
+            (Some(NodeRole::Tracker), None)
+        );
+        assert_eq!(
+            asked(DiscoverFilter::Sensors),
+            (Some(NodeRole::Sensor), None)
+        );
     }
 }

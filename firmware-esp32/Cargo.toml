@@ -38,7 +38,7 @@ repository = "https://github.com/KrakenSaten/UMSHNO"
 [patch.crates-io]
 lora-phy        = { git = "https://github.com/darconeous/lora-rs.git", rev = "0a97a66d2c634f43db07cc6b045d51497204e772" }
 lora-modulation = { git = "https://github.com/darconeous/lora-rs.git", rev = "0a97a66d2c634f43db07cc6b045d51497204e772" }
-trouble-host    = { git = "https://github.com/KrakenSaten/trouble.git", rev = "993cc5132b3a6eb5ef815ee4c21ca5451fd9da2f" }
+trouble-host    = { git = "https://github.com/darconeous/trouble.git", rev = "bd44f6ec51ed022546338ebbe0293267e453b68b" }
 
 # The whole esp-hal family is pinned to a single repo rev instead of the
 # crates.io releases. This revision includes BLE modem sleep (#6376),
@@ -56,14 +56,14 @@ trouble-host    = { git = "https://github.com/KrakenSaten/trouble.git", rev = "9
 # Return to upstream once it includes these fixes, then crates.io
 # once compatible releases include these changes.
 # Family members must stay on the SAME rev (they share in-repo path deps).
-esp-hal                = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-rtos               = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-radio              = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-alloc              = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-println            = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-bootloader-esp-idf = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-storage            = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
-esp-phy                = { git = "https://github.com/darconeous/esp-hal.git", rev = "6477a7b71ef861fcf1da69c98c79a715d9679f32" }
+esp-hal                = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-rtos               = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-radio              = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-alloc              = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-println            = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-bootloader-esp-idf = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-storage            = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
+esp-phy                = { git = "https://github.com/darconeous/esp-hal.git", rev = "ec2b0160f903467e0f17e118372e15f9fe02de7b" }
 
 # Xtensa needs optimization even in dev builds; unoptimized images are too
 # slow to meet radio/BLE timing and blow past IRAM budgets.

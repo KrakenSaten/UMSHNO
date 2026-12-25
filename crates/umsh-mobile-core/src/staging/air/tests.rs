@@ -95,7 +95,7 @@ impl Phone {
         .await
         .unwrap();
         // The staged phone's store, seeded as staging seeds it, so the
-        // staged channels are joined.
+        // staged groups are joined.
         let store = MobileAppStore::open(":memory:".to_owned()).unwrap();
         store
             .upsert_identity(PHONE_OWNER.to_owned(), address, 0)
@@ -124,12 +124,13 @@ impl Phone {
             .await
             .unwrap();
         session
-            .register_channels(
-                channel_keys()
+            .register_groups(
+                group_keys()
                     .into_iter()
-                    .map(|key| MobileChannelRegistrationRecord {
+                    .map(|key| MobileGroupRegistrationRecord {
                         key,
                         max_flood_hops: None,
+                        region_code: None,
                     })
                     .collect(),
             )
@@ -341,13 +342,13 @@ async fn a_burst_of_direct_messages_goes_out_without_stalling() {
 }
 
 #[tokio::test]
-async fn a_lost_channel_message_leaves_a_gap() {
+async fn a_lost_group_message_leaves_a_gap() {
     let phone = Phone::tethered().await;
-    // The radio hands its host only the channels the host lists, as the
+    // The radio hands its host only the groups the host lists, as the
     // app has it list its joined ones.
     phone
         .driver
-        .reconcile_host_channel_keys(channel_keys())
+        .reconcile_host_group_keys(group_keys())
         .await
         .unwrap();
     phone
@@ -355,10 +356,10 @@ async fn a_lost_channel_message_leaves_a_gap() {
         .peer_says_losing_one("First".to_owned(), "Lost".to_owned(), "Last".to_owned())
         .await
         .unwrap();
-    let channel = channel_address();
-    phone.hears(&channel, "Last").await;
+    let group = group_address();
+    phone.hears(&group, "Last").await;
     let heard: Vec<String> = phone
-        .bodies(&channel)
+        .bodies(&group)
         .into_iter()
         .map(|(_, body)| body)
         .collect();
@@ -406,9 +407,10 @@ async fn a_reset_starts_the_peers_over() {
     // An old session ending late may recreate its directory, but never
     // what was in it.
     assert!(!marker.exists(), "the old generation was removed");
-    // The peers stand again, knowing the phone, and speak. The phone, which
-    // kept its identity, rightly refuses their restarted counters: a reset
-    // is for a phone that starts over too.
+    // The peers stand again, knowing the phone, and speak. The new
+    // generation's counter store is empty, so each takes a fresh random
+    // counter, which the phone, having kept its identity and its baselines,
+    // may refuse until it resynchronizes with that peer.
     phone.knows_the_phone().await;
     phone
         .air
@@ -470,6 +472,21 @@ async fn a_peer_behind_a_repeater_is_reached_in_two_hops() {
         1,
         "the repeater says how it heard"
     );
+    // Sam has sent nothing yet, so it holds no counter reservation to seal
+    // a Route Report with: it answers with a bare ack, and reserves.
+    assert_eq!(reply.forward, None);
+    // Its next answer is a report, which says the ping went out by way of
+    // Glen as well.
+    let reply = phone.ping(SAM, None, Duration::from_secs(20)).await;
+    let forward = reply.forward.expect("Sam reports the way out");
+    assert_eq!(forward.hop_count, Some(2));
+    assert_eq!(forward.route_hints, vec![repeater_hint(GLEN)]);
+    assert_eq!(
+        forward.trace_signal.len(),
+        1,
+        "the repeater says how it heard"
+    );
+    assert!(forward.rssi_dbm.is_some(), "Sam says how it heard");
 }
 
 #[tokio::test]
@@ -477,15 +494,15 @@ async fn a_flood_from_the_phone_is_echoed_by_both_repeaters() {
     let phone = Phone::tethered().await;
     phone
         .driver
-        .reconcile_host_channel_keys(channel_keys())
+        .reconcile_host_group_keys(group_keys())
         .await
         .unwrap();
-    let channel = channel_address();
+    let group = group_address();
     let body = "Anyone on the ridge?";
     phone
         .session
         .send_chat(
-            channel.clone(),
+            group.clone(),
             MobileChatSendRequest::Text {
                 body: body.to_owned(),
             },
@@ -497,7 +514,7 @@ async fn a_flood_from_the_phone_is_echoed_by_both_repeaters() {
     eventually("both repeaters echo the flood", || async {
         let page = phone
             .store
-            .chat_message_page_newest(PHONE_OWNER.to_owned(), channel.clone(), 50)
+            .chat_message_page_newest(PHONE_OWNER.to_owned(), group.clone(), 50)
             .ok()?;
         let message = page
             .messages
@@ -566,7 +583,16 @@ async fn the_managed_repeater_is_read_written_and_saved() {
 
     let read = phone
         .session
-        .begin_management_fetch(tallac.clone(), vec![prop::DEV_KEY, prop::DEV_NAME], true)
+        .begin_management_fetch(
+            tallac.clone(),
+            vec![
+                prop::DEV_KEY,
+                prop::DEV_NAME,
+                prop::HOST_KEY,
+                prop::BLE_LINK,
+            ],
+            true,
+        )
         .unwrap();
     let read = phone.managed(read, limit).await;
     assert_eq!(read.outcome, MobileMeshManagementOutcome::Replied);
@@ -578,6 +604,16 @@ async fn the_managed_repeater_is_read_written_and_saved() {
     assert_eq!(
         answered(&read, prop::DEV_NAME).as_deref(),
         Some(NODES[MANAGED].name.as_bytes())
+    );
+    assert_eq!(
+        answered(&read, prop::HOST_KEY),
+        Some(public_identity_bytes(address_of(MANAGED_HOST_SEED)).unwrap()),
+        "it is Jules's companion radio"
+    );
+    assert_eq!(
+        answered(&read, prop::BLE_LINK),
+        Some(vec![0]),
+        "who is not connected to it"
     );
 
     let written = phone
@@ -650,8 +686,13 @@ async fn a_reset_rebuilds_the_repeaters() {
         },
     )
     .await;
+    // The new generation's counter store is empty, so the repeater takes a
+    // fresh random counter, which the phone, having kept its baseline, may
+    // refuse until it resynchronizes. A Route Report that arrives before
+    // that resync has run is refused, and the ping is sent again: it may be
+    // answered late, but it is answered.
     let reply = phone
-        .ping(MANAGED_SEED, None, Duration::from_secs(20))
+        .ping(MANAGED_SEED, None, Duration::from_secs(60))
         .await;
     assert_eq!(reply.outcome, MobileMeshPingOutcome::Reply);
 }
@@ -771,4 +812,60 @@ async fn an_administered_device_needs_a_staged_link_and_a_well_formed_key() {
         .err(),
         Some(MobileStagingAirError::InvalidHostKey)
     );
+}
+
+/// Both staged Meet peers ask the phone: their asks wait on its rows
+/// while it stays idle. Asking the first back begins the exchange, which
+/// the peer carries through, and drops the other ask.
+#[tokio::test]
+async fn two_staged_peers_ask_the_phone() {
+    use crate::meet::MobileMeetExchange;
+
+    let phone = Phone::tethered().await;
+    phone.session.open_meet(0xFE00).await.unwrap();
+    phone.air.peer_opens_add_peer(true).await.unwrap();
+    phone.air.second_peer_opens_add_peer(true).await.unwrap();
+
+    let latest = std::cell::RefCell::new(None);
+    // The phone's newest meet state once `done` holds of it, passing the
+    // session key's address on to the radio as the app does.
+    let until = |what: &'static str, done: fn(&MobileMeetStateRecord) -> bool| {
+        let (phone, latest) = (&phone, &latest);
+        eventually_within(what, Duration::from_secs(30), move || async move {
+            let update = phone.session.poll_update();
+            if let Some(hints) = update.local_destination_hints {
+                phone
+                    .driver
+                    .reconcile_host_destination_hints(hints)
+                    .await
+                    .unwrap();
+            }
+            if let Some(state) = update.meet {
+                *latest.borrow_mut() = Some(state);
+            }
+            latest.borrow().clone().filter(done)
+        })
+    };
+
+    let asked = until("both peers ask", |state| state.askers.len() == 2).await;
+    assert_eq!(asked.exchange, MobileMeetExchange::Idle);
+    assert!(asked.devices.iter().all(|device| device.asks));
+
+    assert!(
+        phone
+            .session
+            .ask_to_exchange(asked.askers[0])
+            .await
+            .unwrap()
+    );
+    until("the code shows", |state| {
+        matches!(state.exchange, MobileMeetExchange::Comparing { .. })
+    })
+    .await;
+    phone.session.confirm_code(true).await.unwrap();
+    let done = until("contacts cross", |state| {
+        matches!(state.exchange, MobileMeetExchange::Exchanged { .. })
+    })
+    .await;
+    assert!(done.askers.is_empty());
 }

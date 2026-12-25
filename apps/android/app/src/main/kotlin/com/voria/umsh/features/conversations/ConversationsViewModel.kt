@@ -5,9 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.voria.umsh.app.AppRuntime
 import com.voria.umsh.core.MobileAppLifecycle
 import com.voria.umsh.designsystem.ListEnvironment
-import com.voria.umsh.features.channels.ChannelLists
+import com.voria.umsh.features.groups.GroupLists
 import com.voria.umsh.models.AppStateSnapshot
-import com.voria.umsh.models.ChannelSummary
+import com.voria.umsh.models.GroupSummary
 import com.voria.umsh.models.PeerSummary
 import com.voria.umsh.services.mobilecore.AppLog
 import kotlin.coroutines.cancellation.CancellationException
@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -92,6 +93,11 @@ class ConversationsViewModel(private val runtime: AppRuntime, environment: ListE
             content(state, lifecycle, identity.advertisedName, env)
         }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), initialContent())
 
+    /** How many message requests wait: the row above the list shows while there are any. */
+    val requestCount: StateFlow<Int> =
+        runtime.appState.map { it?.requests?.size ?: 0 }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), runtime.appState.value?.requests?.size ?: 0)
+
     /** What the query found; null while it is blank. */
     val results: StateFlow<SearchResults?> =
         combine(runtime.appState, content, _query, this.environment) { state, content, query, env ->
@@ -116,21 +122,21 @@ class ConversationsViewModel(private val runtime: AppRuntime, environment: ListE
         _newChatShown.value = shown
     }
 
-    private val _channelChatShown = MutableStateFlow(false)
+    private val _groupChatShown = MutableStateFlow(false)
 
-    /** New channel chat's sheet is open: kept across a rotation, not after process death. */
-    val channelChatShown: StateFlow<Boolean> = _channelChatShown.asStateFlow()
+    /** New group chat's sheet is open: kept across a rotation, not after process death. */
+    val groupChatShown: StateFlow<Boolean> = _groupChatShown.asStateFlow()
 
-    fun showChannelChat(shown: Boolean) {
-        _channelChatShown.value = shown
+    fun showGroupChat(shown: Boolean) {
+        _groupChatShown.value = shown
         if (shown) _newChatShown.value = false
     }
 
-    /** New channel chat's rows: joined channels with no conversation, by title (`new-channel-chat.svg`). */
-    val chooserChannels: StateFlow<List<ChannelSummary>> =
+    /** New group chat's rows: joined groups with no conversation, by title (`new-group-chat.svg`). */
+    val chooserGroups: StateFlow<List<GroupSummary>> =
         combine(runtime.appState, this.environment) { state, env ->
-            ChannelLists.withoutConversation(state?.channels.orEmpty())
-                .sortedWith(compareBy<ChannelSummary, String>(env.collation) { env.names.channel(it) }.thenBy { it.id })
+            GroupLists.withoutConversation(state?.groups.orEmpty())
+                .sortedWith(compareBy<GroupSummary, String>(env.collation) { env.names.group(it) }.thenBy { it.id })
         }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     fun setSearching(open: Boolean) {
@@ -162,13 +168,13 @@ class ConversationsViewModel(private val runtime: AppRuntime, environment: ListE
     /** A saved or discovered peer: its conversation, started the first time. */
     fun open(peer: PeerSummary) = perform({ runtime.startConversation(peer.address) }, ListFailure::NotOpened, ::opened)
 
-    /** A joined channel: its chat, started the first time. */
-    fun open(channel: ChannelSummary) =
-        perform({ runtime.openChannelConversation(channel.id) }, ListFailure::NotOpened, ::opened)
+    /** A joined group: its chat, started the first time. */
+    fun open(group: GroupSummary) =
+        perform({ runtime.openGroupConversation(group.id) }, ListFailure::NotOpened, ::opened)
 
     private fun opened(address: String) {
         setSearching(false)
-        _channelChatShown.value = false
+        _groupChatShown.value = false
         _opened.trySend(address)
     }
 

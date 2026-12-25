@@ -11,9 +11,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -57,21 +55,24 @@ import com.voria.umsh.designsystem.EmptyState
 import com.voria.umsh.designsystem.FailureDialog
 import com.voria.umsh.designsystem.UmshScaffold
 import com.voria.umsh.designsystem.UmshTopAppBar
-import com.voria.umsh.features.channels.ChannelChatChooser
+import com.voria.umsh.features.groups.GroupChatChooser
 import com.voria.umsh.features.peers.AddPeerExit
 import com.voria.umsh.features.scanner.ScanAction
 import com.voria.umsh.features.scanner.ScannedCode
 import com.voria.umsh.features.scanner.ScannedCodePreview
 import com.voria.umsh.designsystem.rememberListEnvironment
 import com.voria.umsh.designsystem.userIsolated
+import com.voria.umsh.designsystem.UmshBottomSheet
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.CenteredScrolling
 
 /**
  * The Conversations root (`conversation-list.svg`): every conversation,
  * newest activity first, with Search in the top app bar. A swipe toward
  * the start, or the row's TalkBack action, asks before deleting a direct
- * conversation or leaving a channel's chat. New chat opens its sheet
+ * conversation or leaving a group's chat. New chat opens its sheet
  * (board 6), whose New message is Add peer above this list ([onNewMessage],
- * D11) and whose New channel chat opens its own sheet (`new-channel-chat.svg`).
+ * D11) and whose New group chat opens its own sheet (`new-group-chat.svg`).
  * Scan opens the QR scanner ([onScan]; absent without a camera); a code
  * it reads comes back as [scanned], previewed over the list
  * ([onScannedExit] takes the way out).
@@ -86,10 +87,12 @@ fun ConversationsScreen(
     current: Boolean,
     selected: String?,
     onOpen: (String) -> Unit,
+    /** The Requests row: message requests, above the list. */
+    onOpenRequests: () -> Unit,
     onNewMessage: () -> Unit,
     reselects: Int,
-    /** New channel chat's Join a channel…: Join channel, whose join opens the conversation. */
-    onJoinChannel: () -> Unit = {},
+    /** New group chat's Join a group…: Join group, whose join opens the conversation. */
+    onJoinGroup: () -> Unit = {},
     onScan: (() -> Unit)? = null,
     scanned: ScannedCode? = null,
     onScannedExit: (AddPeerExit) -> Unit = {},
@@ -105,6 +108,7 @@ fun ConversationsScreen(
     val pending by viewModel.pendingRemoval.collectAsStateWithLifecycle()
     val failure by viewModel.failure.collectAsStateWithLifecycle()
     val now by runtime.now.collectAsStateWithLifecycle()
+    val requestCount by viewModel.requestCount.collectAsStateWithLifecycle()
 
     val open by rememberUpdatedState(onOpen)
     LaunchedEffect(viewModel) { viewModel.opened.collect { open(it) } }
@@ -112,8 +116,8 @@ fun ConversationsScreen(
     val list = rememberLazyListState()
     ScrollToTopOnReselect(reselects, list)
     val newChat by viewModel.newChatShown.collectAsStateWithLifecycle()
-    val channelChat by viewModel.channelChatShown.collectAsStateWithLifecycle()
-    val chooserChannels by viewModel.chooserChannels.collectAsStateWithLifecycle()
+    val groupChat by viewModel.groupChatShown.collectAsStateWithLifecycle()
+    val chooserGroups by viewModel.chooserGroups.collectAsStateWithLifecycle()
 
     Box(Modifier.fillMaxSize()) {
         UmshScaffold(
@@ -144,7 +148,10 @@ fun ConversationsScreen(
         ) { padding ->
             when (val shown = content) {
                 ConversationsContent.Loading -> Loading(Modifier.padding(padding))
-                ConversationsContent.Empty -> Empty(Modifier.padding(padding), onNewMessage, onChannelChat = { viewModel.showChannelChat(true) })
+                ConversationsContent.Empty -> Column(Modifier.padding(padding)) {
+                    if (requestCount > 0) RequestsRow(requestCount, onOpenRequests)
+                    Empty(Modifier.weight(1f), onNewMessage, onGroupChat = { viewModel.showGroupChat(true) })
+                }
                 is ConversationsContent.Rows -> LazyColumn(
                     state = list,
                     // The last row clears the New chat button.
@@ -156,6 +163,9 @@ fun ConversationsScreen(
                     ),
                     modifier = Modifier.fillMaxSize().testTag(Tags.CONVERSATION_LIST),
                 ) {
+                    if (requestCount > 0) {
+                        item(key = REQUESTS_ROW_KEY) { RequestsRow(requestCount, onOpenRequests) }
+                    }
                     items(shown.rows, key = { it.address }) { row ->
                         SwipeToRemove(row.removal, onRemove = { viewModel.askToRemove(row.removal) }) {
                             ConversationRowItem(
@@ -185,7 +195,7 @@ fun ConversationsScreen(
                     onOpen(address)
                 },
                 onOpenPeer = viewModel::open,
-                onOpenChannel = viewModel::open,
+                onOpenGroup = viewModel::open,
             )
         }
     }
@@ -196,19 +206,19 @@ fun ConversationsScreen(
                 viewModel.showNewChat(false)
                 onNewMessage()
             },
-            onChannelChat = { viewModel.showChannelChat(true) },
+            onGroupChat = { viewModel.showGroupChat(true) },
             onDismiss = { viewModel.showNewChat(false) },
         )
     }
-    if (channelChat) {
-        ChannelChatChooser(
-            chooserChannels,
+    if (groupChat) {
+        GroupChatChooser(
+            chooserGroups,
             onOpen = viewModel::open,
             onJoin = {
-                viewModel.showChannelChat(false)
-                onJoinChannel()
+                viewModel.showGroupChat(false)
+                onJoinGroup()
             },
-            onDismiss = { viewModel.showChannelChat(false) },
+            onDismiss = { viewModel.showGroupChat(false) },
         )
     }
     ScannedCodePreview(scanned, onScannedExit)
@@ -225,7 +235,7 @@ fun ConversationsScreen(
     }
 }
 
-/** Board 8 (delete a direct conversation) and board 9 (leave a channel's chat). */
+/** Board 8 (delete a direct conversation) and board 9 (leave a group's chat). */
 @Composable
 private fun RemovalDialog(removal: Removal, onConfirm: () -> Unit, onDismiss: () -> Unit) = when (removal) {
     is Removal.Delete -> ConfirmDialog(
@@ -236,7 +246,7 @@ private fun RemovalDialog(removal: Removal, onConfirm: () -> Unit, onDismiss: ()
         onDismiss = onDismiss,
     )
     is Removal.Leave -> ConfirmDialog(
-        title = stringResource(R.string.leave_chat_title, userIsolated(removal.channelTitle)),
+        title = stringResource(R.string.leave_chat_title, userIsolated(removal.groupTitle)),
         body = stringResource(R.string.leave_chat_body),
         confirm = stringResource(R.string.leave_chat_confirm),
         onConfirm = onConfirm,
@@ -262,14 +272,13 @@ private fun Loading(modifier: Modifier) {
     }
 }
 
-/** Board 2: the two ways in, New message and Channel chat. */
+/** The Requests row's key among the conversations': never an address. */
+private const val REQUESTS_ROW_KEY = "umsh.requests"
+
+/** Board 2: the two ways in, New message and Group chat. */
 @Composable
-private fun Empty(modifier: Modifier, onNewMessage: () -> Unit, onChannelChat: () -> Unit) {
-    Column(
-        modifier.fillMaxSize().padding(horizontal = 24.dp).testTag(Tags.CONVERSATIONS_EMPTY),
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+private fun Empty(modifier: Modifier, onNewMessage: () -> Unit, onGroupChat: () -> Unit) {
+    CenteredScrolling(modifier.padding(horizontal = 24.dp).testTag(Tags.CONVERSATIONS_EMPTY), spacing = 12.dp) {
         Icon(
             painterResource(R.drawable.ic_forum_outlined),
             contentDescription = null,
@@ -297,8 +306,8 @@ private fun Empty(modifier: Modifier, onNewMessage: () -> Unit, onChannelChat: (
             Button(onClick = onNewMessage, modifier = Modifier.testTag(Tags.CONVERSATIONS_EMPTY_NEW_MESSAGE)) {
                 Text(stringResource(R.string.new_message))
             }
-            FilledTonalButton(onClick = onChannelChat, modifier = Modifier.testTag(Tags.CONVERSATIONS_EMPTY_CHANNEL_CHAT)) {
-                Text(stringResource(R.string.channel_chat))
+            FilledTonalButton(onClick = onGroupChat, modifier = Modifier.testTag(Tags.CONVERSATIONS_EMPTY_GROUP_CHAT)) {
+                Text(stringResource(R.string.group_chat))
             }
         }
     }
@@ -306,20 +315,20 @@ private fun Empty(modifier: Modifier, onNewMessage: () -> Unit, onChannelChat: (
 
 /**
  * New chat (board 6): the ways into a conversation. New message finds or
- * adds a peer (Add peer); New channel chat picks a joined channel, or
- * joins one (`new-channel-chat.svg`), in a sheet that replaces this one.
+ * adds a peer (Add peer); New group chat picks a joined group, or
+ * joins one (`new-group-chat.svg`), in a sheet that replaces this one.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NewChatSheet(onNewMessage: () -> Unit, onChannelChat: () -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag(Tags.NEW_CHAT_SHEET)) {
+private fun NewChatSheet(onNewMessage: () -> Unit, onGroupChat: () -> Unit, onDismiss: () -> Unit) {
+    UmshBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag(Tags.NEW_CHAT_SHEET)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
             Text(
                 stringResource(R.string.new_chat),
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp).semantics { heading() },
             )
-            ListItem(
+            ReflowingRow(
                 headlineContent = { Text(stringResource(R.string.new_message)) },
                 supportingContent = { Text(stringResource(R.string.new_message_detail)) },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
@@ -328,14 +337,14 @@ private fun NewChatSheet(onNewMessage: () -> Unit, onChannelChat: () -> Unit, on
                     .padding(horizontal = 8.dp)
                     .testTag(Tags.NEW_CHAT_MESSAGE),
             )
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.new_channel_chat)) },
-                supportingContent = { Text(stringResource(R.string.new_channel_chat_detail)) },
+            ReflowingRow(
+                headlineContent = { Text(stringResource(R.string.new_group_chat)) },
+                supportingContent = { Text(stringResource(R.string.new_group_chat_detail)) },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier
-                    .clickable(role = Role.Button, onClick = onChannelChat)
+                    .clickable(role = Role.Button, onClick = onGroupChat)
                     .padding(horizontal = 8.dp)
-                    .testTag(Tags.NEW_CHAT_CHANNEL),
+                    .testTag(Tags.NEW_CHAT_GROUP),
             )
         }
     }

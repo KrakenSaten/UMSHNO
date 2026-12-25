@@ -5,23 +5,24 @@
 
 use core::cell::{Cell, RefCell, RefMut};
 
-use crate::avatar::{AvatarStyle, BuiltinChannel, PeerShape};
+use crate::avatar::{AvatarStyle, BuiltinGroup, PeerShape};
 use crate::board::Board;
 use crate::map::World;
 use crate::model::{
-    About, BatteryReading, Bluetooth, BluetoothReading, Card, ChannelAccess, ChannelChats,
-    ChannelEntry, Charge, ChatId, ChatKind, ChatSummary, Chats, ClockSettings, ClockSource,
-    Contact, ContactUri, Delivery, Details, Direction, EventQueue, Exchange, ExchangeEnd, Filters,
-    Fix, Forwarding, GaugeReading, Gnss, GnssReading, Heard, HintRead, Invite, KeyboardFirmware,
-    KeyboardSettings, KnownRepeater, LearnedRoute, Leg, Links, Listed, Listing, ListingAsk,
-    MAX_CHATS, MAX_HEARD, MAX_HINT_READS, MAX_KNOWN, MAX_NEARBY_NETWORKS, MAX_PATH, MAX_PLACED,
-    MAX_SAVED_NETWORKS, MESSAGE_LEN, ManualRoute, MeetState, Member, Message, MessageId,
-    NearbyDevice, NearbyId, NearbyNetwork, Neighbor, Node, NodeEvent, Parts, PeerDetail, PeerEntry,
-    PeerId, PeerRoute, PeerSummary, PingReply, PingView, PlaceId, PlaceSource, Placed, Presence,
-    Profile, Quote, RadioSettings, Reacted, Reaction, Reactions, Reactor, Repeater, Revisable,
-    RouteKind, Rule, SavedNetwork, Sender, Setting, ShareUri, Shareable, Signal, Ssid, State,
-    Statistics, StatusStrip, TRANSMIT_POWER, Via, WifiReading, WifiSecurity, WifiStatus, age,
-    meters_between, route_text, word_match,
+    About, AskEnd, BatteryReading, Bluetooth, BluetoothReading, Card, Charge, ChatId, ChatKind,
+    ChatSummary, Chats, ClockSettings, ClockSource, Contact, ContactUri, Delivery, Details,
+    Direction, DiscoverFilter, EventQueue, Exchange, ExchangeEnd, Filters, Fix, Forwarding, Gaps,
+    GaugeReading, Gnss, GnssReading, GroupAccess, GroupChats, GroupEntry, Heard, HintRead, Invite,
+    KeyboardFirmware, KeyboardSettings, KnownRepeater, LearnedRoute, Leg, Links, Listed, Listing,
+    ListingAsk, MAX_CHATS, MAX_HEARD, MAX_HINT_READS, MAX_KNOWN, MAX_NEARBY, MAX_NEARBY_NETWORKS,
+    MAX_PATH, MAX_PLACED, MAX_SAVED_NETWORKS, MESSAGE_LEN, ManualRoute, MeetState, Member, Message,
+    MessageId, NearbyDevice, NearbyId, NearbyNetwork, Neighbor, Node, NodeEvent, Parts, PeerDetail,
+    PeerEntry, PeerId, PeerRoute, PeerSummary, PingReply, PingView, PlaceId, PlaceSource, Placed,
+    Presence, Profile, Quote, RadioSettings, Reacted, Reaction, Reactions, Reactor, Repeater,
+    RestartCause, Revisable, RouteKind, Rule, SavedNetwork, SecrecyOutcome, SecrecyStatus,
+    SecrecyView, Sender, Setting, ShareUri, Shareable, Signal, Ssid, State, Statistics,
+    StatusStrip, TRANSMIT_POWER, Via, WifiReading, WifiSecurity, WifiStatus, age, meters_between,
+    route_text, word_match,
 };
 use crate::models;
 use crate::picker::RecentText;
@@ -60,7 +61,7 @@ const DIRECT_SIGNAL: Signal = Signal { rssi: -97, snr: 65 };
 /// How long after an arrival, when arrivals are paced, the next comes.
 const ARRIVAL_SPACING: u64 = 40_000;
 
-/// A channel member as the channel shows them: a name the mockup gives
+/// A group member as the group shows them: a name the mockup gives
 /// them, or their hint when nothing better is known.
 fn member(name: &str) -> Sender {
     let (color, hint, shape, _) = member_traits(name);
@@ -70,7 +71,7 @@ fn member(name: &str) -> Sender {
     }
 }
 
-/// The channel member `name`'s color, hint, shape, and address. Those with
+/// The group member `name`'s color, hint, shape, and address. Those with
 /// names have made their identity known; the one shown by their hint has
 /// not.
 fn member_traits(name: &str) -> ([u8; 3], &'static str, PeerShape, Option<&'static str>) {
@@ -107,7 +108,7 @@ fn member_traits(name: &str) -> ([u8; 3], &'static str, PeerShape, Option<&'stat
 const UNIDENTIFIED: &str = "Member 4Fz*";
 const IDENTIFIED: (&str, &str) = ("Robin Hale", "4FzRC8jVNGDYhYCXKWyHDHzm8MakqsCxtGBGDpQdZDtk");
 
-/// What is known of the channel member `name`, who is `identified` when
+/// What is known of the group member `name`, who is `identified` when
 /// their identity has arrived.
 fn member_card(name: &str, identified: bool) -> Member {
     let (color, hint, shape, address) = member_traits(name);
@@ -151,6 +152,8 @@ struct ChatRow {
     draft: Option<SharedText>,
     /// The longest message it takes, when less than a message.
     limit: Option<usize>,
+    /// A stranger's, not taken up: listed under Requests.
+    request: bool,
 }
 
 /// How long before the fixture starts the mockup's chats were last
@@ -183,12 +186,13 @@ fn mockup_chats(heap: TextHeap) -> [ChatRow; 7] {
             .then(|| SharedText::new(heap, draft))
             .flatten(),
         limit: None,
+        request: false,
     };
     let peer = |hops| ChatKind::Peer {
         hops: Some(hops),
         manual: false,
     };
-    let channel = |access| ChatKind::Channel { access };
+    let group = |access| ChatKind::Group { access };
     [
         row(
             1,
@@ -201,9 +205,9 @@ fn mockup_chats(heap: TextHeap) -> [ChatRow; 7] {
         ),
         row(
             2,
-            AvatarStyle::channel(None, "Trail Crew", [203, 24, 112]),
+            AvatarStyle::group(None, "Trail Crew", [203, 24, 112]),
             "Trail Crew",
-            channel(ChannelAccess::Private),
+            group(GroupAccess::Private),
             true,
             false,
             "",
@@ -219,9 +223,9 @@ fn mockup_chats(heap: TextHeap) -> [ChatRow; 7] {
         ),
         row(
             4,
-            AvatarStyle::channel(Some(BuiltinChannel::Public), "Public", [0, 0, 0]),
+            AvatarStyle::group(Some(BuiltinGroup::Public), "Public", [0, 0, 0]),
             "Public",
-            channel(ChannelAccess::Named),
+            group(GroupAccess::Public),
             false,
             true,
             "",
@@ -237,9 +241,9 @@ fn mockup_chats(heap: TextHeap) -> [ChatRow; 7] {
         ),
         row(
             6,
-            AvatarStyle::channel(Some(BuiltinChannel::Emergency), "EMERGENCY", [0, 0, 0]),
+            AvatarStyle::group(Some(BuiltinGroup::Emergency), "EMERGENCY", [0, 0, 0]),
             "EMERGENCY",
-            channel(ChannelAccess::Clear),
+            group(GroupAccess::Clear),
             false,
             false,
             "",
@@ -269,7 +273,7 @@ enum From {
     Me,
     /// The peer of a peer chat.
     Peer,
-    /// A member of a channel.
+    /// A member of a group.
     Member(&'static str),
 }
 
@@ -301,7 +305,7 @@ fn messages(chat: ChatId) -> &'static [(From, &'static str)] {
             (From::Member("Ranger Station"), "Copy. Crew on the way."),
         ],
         5 => &[
-            (From::Me, "Which channel is base camp on?"),
+            (From::Me, "Which group is base camp in?"),
             (From::Peer, "This one:"),
             // An invitation, and nothing besides.
             (From::Peer, ""),
@@ -316,7 +320,8 @@ fn messages(chat: ChatId) -> &'static [(From, &'static str)] {
         ],
         STATES => &[
             (From::Me, "Leaving at 7"),
-            (From::Peer, "Stove is lit"),
+            // Still arriving.
+            (From::Peer, "Stove is lit. Kettle is…"),
             (From::Peer, "Coffee in ten"),
             // Taken back.
             (From::Peer, ""),
@@ -326,8 +331,13 @@ fn messages(chat: ChatId) -> &'static [(From, &'static str)] {
             // Not to come.
             (From::Peer, ""),
             (From::Me, "How is the trail past the creek?"),
-            (From::Peer, "Washed out past the second crossing"),
-            (From::Peer, "Snow starts above the hut, so bring boots"),
+            // Its middle no longer to be had from Sam.
+            (
+                From::Peer,
+                "Washed out past the second crossing. Go around by…before dark, it is marked",
+            ),
+            // Its end missing, to be asked for.
+            (From::Peer, "Snow starts above the hut, so bring…"),
             // Missing, to be asked for.
             (From::Peer, ""),
         ],
@@ -335,7 +345,7 @@ fn messages(chat: ChatId) -> &'static [(From, &'static str)] {
     }
 }
 
-/// The channel a message of the fixture's invites to, and its link, which
+/// The group a message of the fixture's invites to, and its link, which
 /// is the whole of what the message says.
 fn invite(heap: TextHeap, chat: ChatId, index: usize) -> Option<(Invite, ShareUri)> {
     if chat != 5 || index != 2 {
@@ -345,7 +355,7 @@ fn invite(heap: TextHeap, chat: ChatId, index: usize) -> Option<(Invite, ShareUr
         name: SharedText::new(heap, "Base Camp")?,
         builtin: None,
         tint: [46, 125, 196],
-        access: ChannelAccess::Private,
+        access: GroupAccess::Private,
         key: umsh_core::base58::decode(JOINED_KEY.as_bytes()).ok()?,
     };
     Some((invite, private_uri(JOINED_KEY, "Base Camp")?))
@@ -775,6 +785,7 @@ fn condition(chat: ChatId, index: usize) -> Condition {
     };
     if chat == STATES {
         match index {
+            1 => condition.parts = Some(parts(chat, index, true, false)),
             2 => condition.edited = true,
             3 => condition.deleted = true,
             4 => condition.presence = Presence::PendingRepair,
@@ -782,18 +793,32 @@ fn condition(chat: ChatId, index: usize) -> Condition {
             6 => condition.presence = Presence::Unavailable,
             10 => condition.presence = Presence::Missing,
             7 => condition.forward_secret = true,
-            8 => condition.reply = Some(7),
-            9 => {
-                condition.parts = Some(Parts {
-                    count: 3,
-                    received: 0b001,
-                    lost: 0b100,
-                });
+            8 => {
+                condition.reply = Some(7);
+                condition.parts = Some(parts(chat, index, false, true));
             }
+            9 => condition.parts = Some(parts(chat, index, false, false)),
             _ => {}
         }
     }
     condition
+}
+
+/// What message `index` of `chat` is missing: a part at each mark in it.
+fn parts(chat: ChatId, index: usize, coming: bool, unavailable: bool) -> Parts {
+    let (_, text) = messages(chat)[index];
+    let mut gaps = Gaps::default();
+    for (at, _) in text.match_indices(umsh_text::gaps::GAP_MARK) {
+        gaps.push(umsh_text::gaps::Gap {
+            at: at as u16,
+            unavailable,
+        });
+    }
+    Parts {
+        gaps,
+        coming,
+        askable: !coming && !unavailable,
+    }
 }
 
 /// What a reply quotes of `message`, in the chat called `chat_name`.
@@ -874,7 +899,7 @@ fn mockup_message(
                 forward_secret: false,
             })
             .collect::<Reactions>(),
-        card: invite.map(Card::Channel),
+        card: invite.map(Card::Group),
         reply,
         unknown_original: false,
         time: Some(time),
@@ -889,7 +914,7 @@ fn mockup_message(
 }
 
 /// The chat a long history, when the fixture keeps one, stands in for: the
-/// public channel, busy for days.
+/// Public group, busy for days.
 const LONG: ChatId = 4;
 /// How many messages the long history holds.
 const LONG_COUNT: usize = 600;
@@ -920,7 +945,7 @@ fn long_from(index: usize) -> From {
 }
 
 /// When the long history's message `index` was sent: a minute apart, its
-/// newest when the channel was last active, with a lull now and then. Every
+/// newest when the group was last active, with a lull now and then. Every
 /// thirteenth was kept with no clock.
 fn long_time(index: usize) -> Option<u32> {
     if index % 13 == 5 {
@@ -997,6 +1022,8 @@ fn sender_of(from: From) -> Option<Sender> {
 /// How many messages sent or received since it started the fixture keeps,
 /// across all chats, and how many of each thing made since.
 const KEPT: usize = 8;
+/// How many messages can be deleted: more than a screen shows.
+const DELETED: usize = 40;
 /// How many peers the mockup keeps saved, at most.
 const SAVED_PEERS: usize = 32;
 /// How many messages a chat of the fixture's holds at most: the long
@@ -1018,7 +1045,7 @@ pub struct Store {
     chats: RefCell<Vec<ChatRow, CHATS>>,
     chats_made: Cell<bool>,
     kept: RefCell<Vec<(ChatId, Message), KEPT>>,
-    /// The public channel holds a long history in place of its own.
+    /// The Public group holds a long history in place of its own.
     long: Cell<bool>,
     /// How many of the long history's oldest messages have been let go.
     evicted: Cell<usize>,
@@ -1029,6 +1056,8 @@ pub struct Store {
     row_starts: RefCell<Option<(ChatId, usize, Vec<u16, POSITIONS>)>>,
     /// How many of the fixture's arrivals have arrived.
     arrived: Cell<usize>,
+    /// How many requests [`Store::request_arrives`] has opened.
+    requests_made: Cell<u32>,
     /// My reactions, by message.
     mine: RefCell<Vec<(MessageId, Reaction), KEPT>>,
     /// Others' reactions that came after the fixture started, by message.
@@ -1040,7 +1069,7 @@ pub struct Store {
     repairs: RefCell<Vec<MessageId, KEPT>>,
     without_secrecy: RefCell<Vec<MessageId, KEPT>>,
     /// Mine, deleted for everyone.
-    deleted: RefCell<Vec<MessageId, KEPT>>,
+    deleted: RefCell<Vec<MessageId, DELETED>>,
     /// Mine, edited, with their words now.
     edited: RefCell<Vec<(MessageId, SharedText), KEPT>>,
     next: Cell<MessageId>,
@@ -1050,14 +1079,31 @@ pub struct Store {
     identified: Cell<bool>,
     /// Members saved as peers, by address, in the order they were saved.
     saved: RefCell<Vec<(String<44>, PeerSummary), KEPT>>,
+    /// Nodes kept without being saved, by address, as they were known when
+    /// their page first opened, or as they were heard: numbered from
+    /// [`FIRST_KEPT_PEER`]. [`LISTED`] comes first, once the peers are
+    /// first sorted.
+    unsaved: RefCell<Vec<(String<44>, Member), UNSAVED>>,
+    /// The nodes heard but not saved in list order, as of the last
+    /// [`Node::sort_peers`].
+    heard_order: RefCell<Vec<PeerId, UNSAVED>>,
+    /// When Discover nearby last asked, and whom, on the board's clock.
+    discovery: Cell<Option<(u64, DiscoverFilter)>>,
+    /// The answers to it still to come, by index into [`ANSWERS`], and
+    /// when each arrives.
+    answering: RefCell<Vec<(usize, u64), { ANSWERS.len() }>>,
     /// Direct chats made with members, by address.
     direct: RefCell<Vec<String<44>, KEPT>>,
-    /// Channels joined since, by name, and who can read them.
-    joined: RefCell<Vec<(String<32>, ChannelAccess), KEPT>>,
+    /// Groups joined since, by name, and who can read them.
+    joined: RefCell<Vec<(String<32>, GroupAccess), KEPT>>,
     /// Peers with forward secrecy turned on, peers pinged, when on the
     /// board's clock and whether it has settled, peers whose route was
     /// reset, and peers forgotten.
     secrecy: RefCell<Vec<PeerId, KEPT>>,
+    /// Sessions with forward secrecy asked for or held, and how the last
+    /// session or attempt with each peer ended.
+    sessions: RefCell<Vec<(PeerId, SecrecyStatus), KEPT>>,
+    secrecy_last: RefCell<Vec<(PeerId, SecrecyOutcome), KEPT>>,
     pinged: RefCell<Vec<(PeerId, u64, bool), KEPT>>,
     reset: RefCell<Vec<PeerId, KEPT>>,
     held: RefCell<Vec<HeldRoute, KEPT>>,
@@ -1093,6 +1139,7 @@ pub struct Store {
     transmit_limit: Cell<u16>,
     forwarding: Cell<Forwarding>,
     share_location: Cell<bool>,
+    refuse_strangers: Cell<bool>,
     transmit_power: Cell<i8>,
     keyboard: Cell<KeyboardSettings>,
     #[cfg(feature = "directional")]
@@ -1113,6 +1160,9 @@ pub struct Store {
     test_message_alerts: Cell<bool>,
     /// How many times the device was reset to how it left the factory.
     factory_resets: Cell<u32>,
+    /// How the device's own interface is limited, and its PIN.
+    #[cfg(feature = "limits")]
+    limits: RefCell<FixtureLimits>,
     /// How many times the device was restarted.
     restarts: Cell<u32>,
     gnss: Cell<bool>,
@@ -1122,6 +1172,21 @@ pub struct Store {
     meet_theirs: Cell<bool>,
     /// How many times Add peer opened, for a new color each time.
     meet_opened: Cell<u8>,
+    /// Add peer's session waits for [`MeetStep::Opened`] to be set up, or
+    /// fails to be; Add peer opens with nobody nearby.
+    meet_deferred: Cell<bool>,
+    meet_fails: Cell<bool>,
+    meet_quiet: Cell<bool>,
+    /// Jo's answer to a ping reports a way out that lost its start.
+    way_out_cut: Cell<bool>,
+    /// When, on the board's clock, our ask to each device was last
+    /// withdrawn or ended, and each device last withdrew its own: neither
+    /// asks again within [`REASK_HOLDOFF_MS`].
+    meet_withdrawn: RefCell<Vec<(NearbyId, u64), MAX_NEARBY>>,
+    meet_gave_up: RefCell<Vec<(NearbyId, u64), MAX_NEARBY>>,
+    /// The devices whose asks were declined under the key Add peer holds:
+    /// a node answers their later asks Not now itself.
+    meet_declined: RefCell<Vec<NearbyId, MAX_NEARBY>>,
     events: RefCell<EventQueue<EVENTS>>,
     /// The board's clock, in milliseconds, as it last told the fixture. The
     /// fixture's own clock runs from [`STARTED`] with it.
@@ -1142,6 +1207,9 @@ pub struct Store {
     repeater_identified: Cell<bool>,
     /// The repeaters the last repeater asked who it is was asked by way of.
     repeater_route: RefCell<Vec<[u8; 2], MAX_PATH>>,
+    /// The repeater past which the last repeater asked who it is was asked,
+    /// when it was asked from that repeater's listing.
+    neighbor_of: RefCell<Option<String<44>>>,
     /// What repeaters were asked to list, and what they answered.
     listings: RefCell<Vec<FixtureListing, LISTINGS>>,
     /// The repeaters the last repeater asked to list was asked by way of,
@@ -1321,6 +1389,7 @@ impl Store {
             cleared: RefCell::new(Vec::new()),
             row_starts: RefCell::new(None),
             arrived: Cell::new(0),
+            requests_made: Cell::new(0),
             mine: RefCell::new(Vec::new()),
             theirs: RefCell::new(Vec::new()),
             retried: RefCell::new(Vec::new()),
@@ -1332,9 +1401,15 @@ impl Store {
             asked: Cell::new(false),
             identified: Cell::new(false),
             saved: RefCell::new(Vec::new()),
+            unsaved: RefCell::new(Vec::new()),
+            heard_order: RefCell::new(Vec::new()),
+            discovery: Cell::new(None),
+            answering: RefCell::new(Vec::new()),
             direct: RefCell::new(Vec::new()),
             joined: RefCell::new(Vec::new()),
             secrecy: RefCell::new(Vec::new()),
+            sessions: RefCell::new(Vec::new()),
+            secrecy_last: RefCell::new(Vec::new()),
             pinged: RefCell::new(Vec::new()),
             reset: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
@@ -1357,6 +1432,7 @@ impl Store {
             transmit_limit: Cell::new(VETTED[0].duty_limit),
             forwarding: Cell::new(Forwarding::On),
             share_location: Cell::new(false),
+            refuse_strangers: Cell::new(false),
             transmit_power: Cell::new(22),
             clock: Cell::new(ClockSettings {
                 automatic: Some(true),
@@ -1384,11 +1460,20 @@ impl Store {
             setup_complete: Cell::new(true),
             test_message_alerts: Cell::new(false),
             factory_resets: Cell::new(0),
+            #[cfg(feature = "limits")]
+            limits: RefCell::new(FixtureLimits::new()),
             restarts: Cell::new(0),
             gnss: Cell::new(true),
             meet: RefCell::new(MeetState::new()),
             meet_theirs: Cell::new(false),
             meet_opened: Cell::new(0),
+            meet_deferred: Cell::new(false),
+            meet_fails: Cell::new(false),
+            meet_quiet: Cell::new(false),
+            way_out_cut: Cell::new(false),
+            meet_withdrawn: RefCell::new(Vec::new()),
+            meet_gave_up: RefCell::new(Vec::new()),
+            meet_declined: RefCell::new(Vec::new()),
             events: RefCell::new(EventQueue::new()),
             now: Cell::new(0),
             set_by: Cell::new(0),
@@ -1399,6 +1484,7 @@ impl Store {
             repeater_at: Cell::new(None),
             repeater_identified: Cell::new(false),
             repeater_route: RefCell::new(Vec::new()),
+            neighbor_of: RefCell::new(None),
             listings: RefCell::new(Vec::new()),
             listing_route: RefCell::new(None),
             known: RefCell::new(Vec::new()),
@@ -1406,7 +1492,7 @@ impl Store {
         }
     }
 
-    /// The same, the public channel holding a long history: several
+    /// The same, the Public group holding a long history: several
     /// hundred messages over days, with runs asked for again.
     #[must_use]
     pub fn with_long_history(self) -> Self {
@@ -1435,6 +1521,7 @@ impl Store {
                     activity: index,
                     draft: None,
                     limit: None,
+                    request: false,
                 });
             }
         }
@@ -1464,6 +1551,7 @@ impl Store {
                     activity: index,
                     draft: None,
                     limit: None,
+                    request: false,
                 })
                 .is_ok();
             if added {
@@ -1478,6 +1566,129 @@ impl Store {
         let evicted = self.evicted.get() + count;
         self.evicted.set(evicted.min(LONG_COUNT));
     }
+}
+
+/// A node heard but not saved, as the Peers list shows it.
+struct ListedNode {
+    address: &'static str,
+    color: [u8; 3],
+    shape: PeerShape,
+    /// What it calls itself; `None` for a node that never said.
+    name: Option<&'static str>,
+    hops: u8,
+    signal: Option<u8>,
+    /// How long ago it was heard, as the list says it.
+    heard: &'static str,
+    /// The Discover nearby that asks it, besides All nodes.
+    role: DiscoverFilter,
+}
+
+impl ListedNode {
+    /// It, as its page and its chat know it.
+    fn member(&self) -> Member {
+        let hint = &self.address[..4];
+        Member {
+            sender: Sender {
+                name: s(self.name.unwrap_or(hint)),
+                avatar: AvatarStyle::peer(self.color, hint, self.shape),
+            },
+            hint: s(hint),
+            address: Some(s(self.address)),
+            heard: s(self.heard),
+            saved: false,
+            forwards: self.role == DiscoverFilter::Repeaters,
+        }
+    }
+}
+
+/// The nodes the Peers list shows heard, most recently heard first.
+const LISTED: [ListedNode; 4] = [
+    ListedNode {
+        address: HEARD[0].address,
+        color: HEARD[0].color,
+        shape: HEARD[0].shape,
+        name: Some(HEARD[0].name),
+        hops: 1,
+        signal: Some(2),
+        heard: HEARD[0].age,
+        role: DiscoverFilter::Repeaters,
+    },
+    ListedNode {
+        address: "BsnNrYLKus4Z2CPG2sDh2rNHvuU23mMoZamsSLNiPxAf",
+        color: [214, 160, 61],
+        shape: PeerShape::Triangle,
+        name: Some("Basin Ridge"),
+        hops: 1,
+        signal: Some(1),
+        heard: "20m",
+        role: DiscoverFilter::Repeaters,
+    },
+    ListedNode {
+        address: "LnayHqrKLqfrypkaCvLRE9EBC5Merp1fDLgPk4Pii1vg",
+        color: [140, 98, 230],
+        shape: PeerShape::Circle,
+        name: Some("Lena Marsh"),
+        hops: 2,
+        signal: None,
+        heard: "2h",
+        role: DiscoverFilter::ChatDevices,
+    },
+    ListedNode {
+        address: "9Kd2tpHipMeYxkKTrZu1kP7kkzAad8FGFqqFrCedfZKQ",
+        color: [90, 170, 200],
+        shape: PeerShape::Hexagon,
+        name: None,
+        hops: 3,
+        signal: None,
+        heard: "5h",
+        role: DiscoverFilter::Sensors,
+    },
+];
+
+/// The nodes that answer Discover nearby, besides those listed already,
+/// in the order they answer.
+const ANSWERS: [ListedNode; 2] = [
+    ListedNode {
+        address: "Ana1NvwJrELto1SDoBxPM7A1mxGbism35hihN8FqQtzd",
+        color: [230, 120, 150],
+        shape: PeerShape::Circle,
+        name: Some("Ana Kaye"),
+        hops: 1,
+        signal: Some(3),
+        heard: "now",
+        role: DiscoverFilter::ChatDevices,
+    },
+    ListedNode {
+        address: "CrkUdpTDBdxZ4upoankAgF98mEKYqk8GAzD8MRnffLVo",
+        color: [70, 200, 120],
+        shape: PeerShape::Hexagon,
+        name: Some("Creek Gauge"),
+        hops: 1,
+        signal: Some(1),
+        heard: "now",
+        role: DiscoverFilter::Sensors,
+    },
+];
+
+/// How long after Discover nearby asks each answer arrives.
+const ANSWER_DELAY: u64 = 1_500;
+/// How long Discover nearby waits between asks, as a device node does.
+const DISCOVERY_WAIT_MS: u64 = 40_000;
+
+/// How long ago a node was heard, in seconds, from how the list says it:
+/// `None` for one never heard.
+fn heard_seconds(heard: &str) -> Option<u32> {
+    if heard == "now" {
+        return Some(0);
+    }
+    let unit = match heard.chars().last()? {
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 24 * 60 * 60,
+        _ => return None,
+    };
+    let count: u32 = heard[..heard.len() - 1].parse().ok()?;
+    Some(count * unit)
 }
 
 /// A node heard nearby but not saved.
@@ -1580,19 +1791,68 @@ const PEER_INVITATION: &str = "umsh:n:";
 
 /// The mockup's exchange code.
 const MEET_CODE: u32 = 482_931;
+/// As with a node, a device whose ask was withdrawn, or that withdrew its
+/// own, is not asked, or does not ask, again this soon.
+const REASK_HOLDOFF_MS: u64 = 5_000;
 
 /// What the other holder of an exchange does: see [`Store::meet_peer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeetStep {
     /// Asks to exchange, from the first device listed.
     Asks,
-    /// Answers our request.
+    /// Asks to exchange, from the device listed as this.
+    AsksFrom(NearbyId),
+    /// Asks to exchange from a device not listed yet: the first that
+    /// [`Store::meet_hears`] would add, listed by its ask.
+    AsksBeforeHello,
+    /// The device listed as this withdraws its ask.
+    GivesUp(NearbyId),
+    /// Answers our ask.
     Answers(bool),
+    /// The device whose ask we accepted goes on to the code.
+    Reveals,
+    /// Is in another exchange when we ask.
+    Busy,
+    /// Lets our ask, or the exchange in progress, run out of time.
+    TimesOut,
     Same,
     Different,
-    /// Backs out.
+    /// Backs out of our ask or the exchange in progress.
     Leaves,
+    /// The session deferred by [`Store::defer_meet_open`] is set up.
+    Opened,
 }
+
+/// The two devices Add peer opens with, by id, model, session color, and
+/// nearness: the mockup's T-Deck, near, and a XIAO kit farther off (the
+/// session colors of hue steps 130 and 40).
+const MEET_BASE: [(NearbyId, u16, u32, u8); 2] = [
+    (1, models::LILYGO_T_DECK, 0x39C6B5, 3),
+    (2, models::SEEED_XIAO_ESP32S3_KIT, 0xE8995F, 1),
+];
+/// The devices [`Store::meet_hears`] adds, by model and session color, from
+/// id 3 on. None of them is one of [`OWN`], and the first, which can ask
+/// before its Hello ([`MeetStep::AsksBeforeHello`]), is told apart at a
+/// glance from [`OWN`] and [`MEET_BASE`] too: a caption that picks it by
+/// its color names it alone.
+const MEET_HEARD: [(u16, u32); 8] = [
+    (models::IPHONE, 0xE0484F),
+    (models::LILYGO_T_ECHO, 0x7C8CF0),
+    (models::HELTEC_LORA32_V3, 0xA7C957),
+    (models::ANDROID_PHONE, 0xE86F8C),
+    (models::LILYGO_T_LORA_PAGER, 0xF2C14E),
+    (models::SEEED_SENSECAP_T1000_E, 0x5FB3E8),
+    (models::LILYGO_T_BEAM_SUPREME, 0xD87FD0),
+    (models::SEEED_WIO_TRACKER_L1, 0x4FC98A),
+];
+/// The id of the first device [`Store::meet_hears`] adds.
+const FIRST_MEET_HEARD: NearbyId = 3;
+/// Add peer's own colors, one for each time it opens: the mockup's violet
+/// first, then far around the circle each time (the session colors of hue
+/// steps 220, 61, 158, 255, 96, 193, 34 and 131).
+const OWN: [u32; 8] = [
+    0xC598E7, 0xD0A84B, 0x41BEE4, 0xEB8DAD, 0x8CBF70, 0x92A9FA, 0xEC9669, 0x37C6B7,
+];
 
 /// Where direct chats made with members are numbered from, above the
 /// fixture's own chats.
@@ -1600,13 +1860,20 @@ const FIRST_DIRECT: ChatId = 0x100;
 /// Where members saved as peers are numbered from, above the fixture's own
 /// peers.
 const FIRST_SAVED: PeerId = 0x100;
-/// Where channels joined since are numbered from.
+/// Where nodes kept without being saved are numbered from. A node saved
+/// later keeps its number, as the store's do.
+const FIRST_KEPT_PEER: PeerId = 0x200;
+/// How many nodes the fixture keeps without saving them.
+const UNSAVED: usize = 16;
+/// Where groups joined since are numbered from.
 const FIRST_JOINED: ChatId = 0x200;
-const CHANNEL_INVITATION: &str = "umsh:gk:";
+/// The first request, numbered on from it.
+const FIRST_REQUEST: ChatId = 0x300;
+const GROUP_INVITATION: &str = "umsh:gk:";
 
 /// This node's address, as the mockup's Share screen shows it.
 const ADDRESS: &str = "Geb9QfXhe5f1vXHcFDnXbvcXShxAFhAxaRp1jr5Bqe3L";
-/// Private channels' keys: Trail Crew's, and any joined from an invitation.
+/// Private groups' keys: Trail Crew's, and any joined from an invitation.
 const TRAIL_CREW_KEY: &str = "5BFn8YGKJ6pZR4qV3tW7mNhDrXsCxEaL9kUv2wAjT8bP";
 const JOINED_KEY: &str = "8xQvW3mZr7KpN2sTfYhB6cLdJ4gE9aUoRiV5tHnXkM1w";
 
@@ -1621,7 +1888,7 @@ fn cut<const N: usize>(text: &str) -> String<N> {
     name
 }
 
-/// A channel's name as its key is derived from: ASCII folded to lowercase.
+/// A group's name as its key is derived from: ASCII folded to lowercase.
 fn folded(name: &str) -> String<32> {
     let mut folded = cut(name);
     folded.make_ascii_lowercase();
@@ -1650,7 +1917,7 @@ fn decoded(value: &str) -> String<32> {
     core::str::from_utf8(&bytes).map_or_else(|_| cut(value), cut)
 }
 
-/// A channel avatar's color, from its name.
+/// A group avatar's color, from its name.
 fn tint(name: &str) -> [u8; 3] {
     let hash = name.bytes().fold(0x811C_9DC5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
@@ -1717,6 +1984,8 @@ impl Store {
             hops: peer.hops,
             signal: peer.signal,
             heard: s(peer.heard),
+            saved: true,
+            answered: false,
         });
         members
             .chain(mockup.filter(|summary| !forgotten.contains(&summary.id)))
@@ -1833,6 +2102,124 @@ impl Store {
             .map(|(_, a)| a.clone())
     }
 
+    /// Our ask ends for `reason` without an exchange beginning: Add peer
+    /// stays open under the same key, and says how it ended. As with a
+    /// node, the device is not asked again within [`REASK_HOLDOFF_MS`],
+    /// and one that was busy or left is no longer listed: its key takes no
+    /// ask from us again. Our own ask running out keeps it listed, as Not
+    /// now does.
+    fn meet_ask_ends(&self, reason: ExchangeEnd) {
+        let mut meet = self.meet.borrow_mut();
+        let Exchange::Asking(device) = meet.exchange else {
+            return;
+        };
+        let seq = meet.ask_end.map_or(0, |end| end.seq.wrapping_add(1));
+        meet.ask_end = Some(AskEnd {
+            device,
+            reason,
+            seq,
+        });
+        if matches!(
+            reason,
+            ExchangeEnd::Busy | ExchangeEnd::Left | ExchangeEnd::Failed
+        ) {
+            meet.devices.retain(|d| d.id != device.id);
+        }
+        meet.with = None;
+        meet.exchange = Exchange::Idle;
+        drop(meet);
+        self.meet_note(&self.meet_withdrawn, device.id);
+        self.queue(NodeEvent::MeetChanged);
+    }
+
+    /// Notes in `list` that `id` withdrew, or was withdrawn from, now.
+    fn meet_note(&self, list: &RefCell<Vec<(NearbyId, u64), MAX_NEARBY>>, id: NearbyId) {
+        let now = self.now.get();
+        let mut list = list.borrow_mut();
+        list.retain(|&(d, at)| d != id && now < at + REASK_HOLDOFF_MS);
+        _ = list.push((id, now));
+    }
+
+    /// Whether `id` is noted in `list` within [`REASK_HOLDOFF_MS`].
+    fn meet_held_off(
+        &self,
+        list: &RefCell<Vec<(NearbyId, u64), MAX_NEARBY>>,
+        id: NearbyId,
+    ) -> bool {
+        let now = self.now.get();
+        list.borrow()
+            .iter()
+            .any(|&(d, at)| d == id && now < at + REASK_HOLDOFF_MS)
+    }
+
+    /// The exchange begins with `device`: with our Accept of its ask, it
+    /// waits for the device to go on ([`MeetStep::Reveals`]); with its
+    /// Accept of ours, the code shows at once. Our ask elsewhere is
+    /// withdrawn, and the other devices' asks end, as they are told we
+    /// are busy.
+    fn meet_begins(&self, device: NearbyDevice, accepted: bool) {
+        let mut meet = self.meet.borrow_mut();
+        for listed in &mut meet.devices {
+            listed.asks = false;
+        }
+        let withdrawn = match meet.exchange {
+            Exchange::Asking(ours) if ours.id != device.id => Some(ours.id),
+            _ => None,
+        };
+        let device = NearbyDevice {
+            asks: false,
+            ..device
+        };
+        meet.with = Some(device);
+        meet.exchange = if accepted {
+            Exchange::Accepted(device)
+        } else {
+            Exchange::Comparing {
+                with: device,
+                code: MEET_CODE,
+                sent: false,
+            }
+        };
+        drop(meet);
+        if let Some(id) = withdrawn {
+            self.meet_note(&self.meet_withdrawn, id);
+        }
+        self.queue(NodeEvent::MeetChanged);
+    }
+
+    /// The device listed as `id` asks us. As with a node, one that withdrew
+    /// its ask a moment ago cannot yet, one whose ask was declined is
+    /// answered Not now without us, and one we are asking ourselves
+    /// crossed our ask: the exchange begins at once, as a node agrees for
+    /// its holder (here, as the one with the higher session key).
+    fn meet_peer_asks(&self, id: NearbyId) {
+        if self.meet_held_off(&self.meet_gave_up, id) || self.meet_declined.borrow().contains(&id) {
+            return;
+        }
+        let crossed = match self.meet.borrow().exchange {
+            Exchange::Asking(ours) if ours.id == id => Some(ours),
+            _ => None,
+        };
+        match crossed {
+            Some(ours) => self.meet_begins(ours, true),
+            None => self.meet_asks(id, true),
+        }
+    }
+
+    /// The device listed as `id` asks us, or no longer does.
+    fn meet_asks(&self, id: NearbyId, asks: bool) {
+        let mut meet = self.meet.borrow_mut();
+        let Some(device) = meet.devices.iter_mut().find(|d| d.id == id) else {
+            return;
+        };
+        if device.asks == asks {
+            return;
+        }
+        device.asks = asks;
+        drop(meet);
+        self.queue(NodeEvent::MeetChanged);
+    }
+
     /// The exchange ends for `end`, or else goes on to `next`.
     fn meet_ends_or(&self, end: Option<ExchangeEnd>, next: Exchange) {
         let mut meet = self.meet.borrow_mut();
@@ -1853,10 +2240,41 @@ impl Store {
         self.queue(NodeEvent::MeetChanged);
     }
 
+    /// Add peer's session, set up under a new color; [`MEET_BASE`] are
+    /// nearby unless it is quiet.
+    fn meet_session_up(&self) {
+        let opened = self.meet_opened.get().wrapping_add(1);
+        self.meet_opened.set(opened);
+        let mut meet = self.meet.borrow_mut();
+        if meet.devices.is_empty() && !self.meet_quiet.get() {
+            for (id, model, color, nearness) in MEET_BASE {
+                _ = meet.devices.push(NearbyDevice {
+                    id,
+                    model,
+                    color,
+                    nearness: Some(nearness),
+                    asks: false,
+                });
+            }
+        }
+        meet.own_color = Some(OWN[usize::from(opened.wrapping_sub(1)) % OWN.len()]);
+        meet.with = None;
+        meet.exchange = Exchange::Idle;
+        self.meet_theirs.set(false);
+        drop(meet);
+        self.queue(NodeEvent::MeetChanged);
+    }
+
     /// Contacts crossed: the other device is Kit Moreno's, not saved.
     fn meet_exchanged(&self) {
         let address = member_traits("Kit Moreno").3.unwrap_or_default();
         let member = self.known_at(address);
+        #[cfg(feature = "limits")]
+        {
+            let mut limits = self.limits.borrow_mut();
+            limits.admitted = String::try_from(address).ok();
+            limits.met = true;
+        }
         let mut meet = self.meet.borrow_mut();
         if let Some(with) = meet.with {
             meet.devices.retain(|d| d.id != with.id);
@@ -1870,24 +2288,64 @@ impl Store {
     pub fn meet_peer(&self, step: MeetStep) {
         let exchange = self.meet.borrow().exchange.clone();
         match (step, exchange) {
-            (MeetStep::Asks, Exchange::Idle) => {
-                let device = self.meet.borrow().devices.first().copied();
-                if let Some(device) = device {
-                    let mut meet = self.meet.borrow_mut();
-                    meet.with = Some(device);
-                    meet.exchange = Exchange::Asked(device);
+            (MeetStep::Asks, Exchange::Idle | Exchange::Asking(_)) => {
+                let first = self.meet.borrow().devices.first().map(|d| d.id);
+                if let Some(id) = first {
+                    self.meet_peer_asks(id);
+                }
+            }
+            (MeetStep::AsksFrom(id), Exchange::Idle | Exchange::Asking(_)) => {
+                self.meet_peer_asks(id);
+            }
+            (MeetStep::AsksBeforeHello, Exchange::Idle | Exchange::Asking(_)) => {
+                let (model, color) = MEET_HEARD[0];
+                let mut meet = self.meet.borrow_mut();
+                if !meet.devices.iter().any(|d| d.color == color) {
+                    _ = meet.devices.push(NearbyDevice {
+                        id: FIRST_MEET_HEARD,
+                        model,
+                        color,
+                        nearness: None,
+                        asks: true,
+                    });
                     drop(meet);
                     self.queue(NodeEvent::MeetChanged);
                 }
             }
-            (MeetStep::Answers(accept), Exchange::Asking(with)) => self.meet_ends_or(
-                (!accept).then_some(ExchangeEnd::NotNow),
-                Exchange::Comparing {
-                    with,
-                    code: MEET_CODE,
-                    sent: false,
-                },
-            ),
+            (MeetStep::GivesUp(id), _) => {
+                if self
+                    .meet
+                    .borrow()
+                    .devices
+                    .iter()
+                    .any(|d| d.id == id && d.asks)
+                {
+                    self.meet_note(&self.meet_gave_up, id);
+                    self.meet_asks(id, false);
+                }
+            }
+            (MeetStep::Busy, Exchange::Asking(_)) => self.meet_ask_ends(ExchangeEnd::Busy),
+            (MeetStep::TimesOut, Exchange::Asking(_)) => {
+                self.meet_ask_ends(ExchangeEnd::TimedOut);
+            }
+            (MeetStep::TimesOut, Exchange::Accepted(_) | Exchange::Comparing { .. }) => {
+                self.meet_ends_or(Some(ExchangeEnd::TimedOut), Exchange::Idle);
+            }
+            (MeetStep::Opened, Exchange::Opening) => self.meet_session_up(),
+            (MeetStep::Answers(true), Exchange::Asking(with)) => self.meet_begins(with, false),
+            (MeetStep::Reveals, Exchange::Accepted(with)) => {
+                self.meet_ends_or(
+                    None,
+                    Exchange::Comparing {
+                        with,
+                        code: MEET_CODE,
+                        sent: false,
+                    },
+                );
+            }
+            (MeetStep::Answers(false), Exchange::Asking(_)) => {
+                self.meet_ask_ends(ExchangeEnd::NotNow);
+            }
             (MeetStep::Same, Exchange::Comparing { sent: true, .. }) => self.meet_exchanged(),
             (MeetStep::Same, Exchange::Comparing { sent: false, .. }) => {
                 self.meet_theirs.set(true);
@@ -1895,12 +2353,83 @@ impl Store {
             (MeetStep::Different, Exchange::Comparing { .. }) => {
                 self.meet_ends_or(Some(ExchangeEnd::Different), Exchange::Idle);
             }
-            (MeetStep::Leaves, _) => self.cancel_exchange(),
+            (MeetStep::Leaves, Exchange::Asking(_)) => self.meet_ask_ends(ExchangeEnd::Left),
+            (MeetStep::Leaves, Exchange::Accepted(_) | Exchange::Comparing { .. }) => {
+                self.meet_ends_or(Some(ExchangeEnd::Left), Exchange::Idle);
+            }
             _ => {}
         }
     }
 
-    /// The device `id` on Nearby goes out of reach, and leaves the list.
+    /// Add peer's session waits for [`MeetStep::Opened`] each time it
+    /// opens, as a node's does for its key, while `deferred`.
+    pub fn defer_meet_open(&self, deferred: bool) {
+        self.meet_deferred.set(deferred);
+    }
+
+    /// Add peer's session cannot be set up while `fails`: it ends as
+    /// [`ExchangeEnd::Failed`] with no device, as a node's does when it
+    /// cannot draw a key.
+    pub fn fail_meet_open(&self, fails: bool) {
+        self.meet_fails.set(fails);
+    }
+
+    /// While `cut`, Jo's answer to a ping reports a way out that lost its
+    /// start, before a repeater known only by its hint that the way back
+    /// did not cross.
+    pub fn cut_way_out(&self, cut: bool) {
+        self.way_out_cut.set(cut);
+    }
+
+    /// While `quiet`, nobody is nearby: the devices listed go, and Add peer
+    /// opens with none.
+    pub fn meet_quiet(&self, quiet: bool) {
+        self.meet_quiet.set(quiet);
+        if quiet {
+            let mut meet = self.meet.borrow_mut();
+            if meet.devices.is_empty() {
+                return;
+            }
+            meet.devices.clear();
+            drop(meet);
+            self.queue(NodeEvent::MeetChanged);
+        }
+    }
+
+    /// `count` devices are heard besides the two Add peer opens with, from
+    /// id 3 on (up to eight), and no others: those past `count` go out of
+    /// reach. A device listed by its ask before its Hello learns how near
+    /// it is.
+    pub fn meet_hears(&self, count: usize) {
+        let mut meet = self.meet.borrow_mut();
+        if meet.exchange == Exchange::Closed {
+            return;
+        }
+        let count = count.min(MEET_HEARD.len());
+        meet.devices
+            .retain(|d| d.id < FIRST_MEET_HEARD + count as NearbyId);
+        for (i, &(model, color)) in MEET_HEARD.iter().enumerate().take(count) {
+            let id = FIRST_MEET_HEARD + i as NearbyId;
+            let nearness = Some((i % 4) as u8);
+            match meet.devices.iter_mut().find(|d| d.id == id) {
+                Some(early) if early.nearness.is_none() => early.nearness = nearness,
+                Some(_) => {}
+                None => {
+                    _ = meet.devices.push(NearbyDevice {
+                        id,
+                        model,
+                        color,
+                        nearness,
+                        asks: false,
+                    });
+                }
+            }
+        }
+        drop(meet);
+        self.queue(NodeEvent::MeetChanged);
+    }
+
+    /// The device `id` listed on Add peer goes out of reach, and leaves the list.
     pub fn meet_loses(&self, id: NearbyId) {
         self.meet.borrow_mut().devices.retain(|d| d.id != id);
         self.queue(NodeEvent::MeetChanged);
@@ -1915,9 +2444,39 @@ impl Store {
         self.queue(NodeEvent::ChatChanged(chat));
     }
 
+    /// Settles the session with forward secrecy asked of `peer`: the peer
+    /// answers, or nothing comes back.
+    pub fn settle_secrecy(&self, peer: PeerId, answered: bool) {
+        self.sessions.borrow_mut().retain(|(p, _)| *p != peer);
+        if answered {
+            _ = self
+                .sessions
+                .borrow_mut()
+                .push((peer, SecrecyStatus::Active));
+        } else {
+            self.note_secrecy_last(peer, SecrecyOutcome::NoResponse);
+        }
+        self.queue(NodeEvent::PeerChanged(peer));
+    }
+
+    /// Where the session with forward secrecy with `peer` stands.
+    fn session(&self, peer: PeerId) -> SecrecyStatus {
+        self.sessions
+            .borrow()
+            .iter()
+            .find(|(p, _)| *p == peer)
+            .map_or(SecrecyStatus::None, |&(_, status)| status)
+    }
+
+    fn note_secrecy_last(&self, peer: PeerId, last: SecrecyOutcome) {
+        let mut kept = self.secrecy_last.borrow_mut();
+        kept.retain(|(p, _)| *p != peer);
+        _ = kept.push((peer, last));
+    }
+
     /// Ends the chat of message states' session with forward secrecy, as
     /// its peer would.
-    pub fn end_secrecy(&self) {
+    pub fn end_states_secrecy(&self) {
         self.secrecy_ended.set(true);
         self.queue(NodeEvent::ChatChanged(STATES));
     }
@@ -2002,6 +2561,28 @@ impl Store {
                 Some(_) => {}
             }
         }
+        let due: Vec<usize, { ANSWERS.len() }> = self
+            .answering
+            .borrow()
+            .iter()
+            .filter(|&&(_, at)| at <= now)
+            .map(|&(i, _)| i)
+            .collect();
+        if !due.is_empty() {
+            self.answering.borrow_mut().retain(|&(_, at)| at > now);
+            for i in due {
+                let node = &ANSWERS[i];
+                if self.saved_since(node.address).is_none()
+                    && self.unsaved_at(node.address).is_none()
+                {
+                    _ = self
+                        .unsaved
+                        .borrow_mut()
+                        .push((s(node.address), node.member()));
+                }
+            }
+            self.queue(NodeEvent::HeardChanged);
+        }
         if self.arrival_at.get().is_some_and(|at| at <= now) {
             self.arrival_at.set(None);
             if self.arrive() {
@@ -2025,6 +2606,7 @@ impl Store {
             self.arrival_at.get(),
             self.identity_at.get(),
             self.repeater_at.get(),
+            self.answering.borrow().iter().map(|&(_, at)| at).min(),
             self.listings
                 .borrow()
                 .iter()
@@ -2052,7 +2634,7 @@ impl Store {
     }
 
     /// How far my message `id`, kept as `delivery`, has got by now. Only
-    /// one to a peer is kept as on its way: a channel's has no
+    /// one to a peer is kept as on its way: a group's has no
     /// acknowledgment to wait for.
     fn staged(&self, id: MessageId, delivery: Delivery) -> Delivery {
         match self.sent_ago(id) {
@@ -2109,32 +2691,159 @@ impl Store {
         self.repeater_route.borrow().clone()
     }
 
-    /// The answer to a ping to `peer`: from Pat directly, from Jo by way of
-    /// the route to them, and from Rick across a bridge and a repeater
-    /// nobody named.
+    /// The repeater whose listing the last repeater asked who it is came
+    /// from, when it was asked by way of the route to that repeater.
+    #[must_use]
+    pub fn neighbor_of(&self) -> Option<String<44>> {
+        self.neighbor_of.borrow().clone()
+    }
+
+    /// Answers an ask who the repeater that forwards under `hint` is, in
+    /// time. Only the one repeater not known has an identity to come.
+    fn identify(&self, hint: [u8; 2]) {
+        if !self.repeater_identified.get()
+            && self.repeater_at.get().is_none()
+            && repeater_hint(BALD_KNOB.address).is_some_and(|(known, _)| known == hint)
+        {
+            self.repeater_at.set(Some(self.now.get() + IDENTITY_DELAY));
+        }
+    }
+
+    /// The answer to a ping to `peer`: from Pat directly both ways; from Jo
+    /// out by Riverbend and Ridge Runner and back by Bald Knob, not known
+    /// until it is identified, and Riverbend; and from Rick, answered only
+    /// on the retry and with a plain acknowledgment that says nothing of
+    /// the way out, back across a repeater nobody named and Riverbend,
+    /// which bridged it. Jo's way out can lose its start: see
+    /// [`Store::cut_way_out`].
     fn ping_reply(&self, peer: PeerId) -> Option<PingReply> {
+        use crate::model::{LostStretch, PingHop, PingRow, PingWays, Stop, Way};
         let heard = |rssi, snr| Leg::Heard(Signal { rssi, snr });
-        let (carriers, unnamed, legs, round_trip_ms): (&[Carrier], u8, &[Leg], u32) = match peer {
-            1 => (&[], 0, &[Leg::Heard(DIRECT_SIGNAL)], 400),
-            2 => (
-                &[RIVERBEND, BALD_KNOB],
-                0,
-                &[heard(-97, 65), heard(-104, 38), heard(-110, -15)],
-                1_400,
-            ),
-            _ => (&[RIVERBEND], 1, &[heard(-101, 20), Leg::Bridge], 2_100),
+        let hint = |carrier: &Carrier| repeater_hint(carrier.address).map(|(hint, _)| hint);
+        let row = |stop, out, back| PingRow { stop, out, back };
+        let hop = |way, number, heard_by, leg| PingHop {
+            way,
+            number: Some(number),
+            heard_by,
+            leg,
         };
-        let repeaters: Vec<Repeater, MAX_PATH> = carriers
-            .iter()
-            .filter_map(|carrier| self.repeater(carrier))
-            .collect();
+        let you = row(Stop::You, true, true);
+        let them = row(Stop::Peer, true, true);
+        let (round_trip_ms, retried, ways): (u32, bool, PingWays) = match peer {
+            // Out by Bald Knob and Riverbend, past one nobody named, and
+            // back by Riverbend alone.
+            2 if self.way_out_cut.get() => (
+                1_900,
+                false,
+                PingWays {
+                    rows: [
+                        you,
+                        row(Stop::Repeater(hint(&BALD_KNOB)?), true, false),
+                        row(Stop::Repeater(hint(&RIVERBEND)?), true, true),
+                        them,
+                    ]
+                    .into_iter()
+                    .collect(),
+                    // The hop into Bald Knob came from the one nobody
+                    // named, so is left out.
+                    hops: [
+                        hop(Way::Out, 3, 2, heard(-106, 30)),
+                        hop(Way::Out, 4, 3, heard(-99, 70)),
+                        hop(Way::Back, 1, 2, heard(-104, 38)),
+                        hop(Way::Back, 2, 0, heard(-97, 65)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    out_lost: Some(LostStretch {
+                        from_row: 0,
+                        to_row: 1,
+                        unnamed: Some(1),
+                    }),
+                    back_lost: None,
+                    out_reported: true,
+                    out_hops: Some(4),
+                    back_hops: Some(2),
+                },
+            ),
+            1 => (
+                400,
+                false,
+                PingWays {
+                    rows: [you, them].into_iter().collect(),
+                    hops: [
+                        hop(Way::Out, 1, 1, heard(-95, 80)),
+                        hop(Way::Back, 1, 0, Leg::Heard(DIRECT_SIGNAL)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    out_lost: None,
+                    back_lost: None,
+                    out_reported: true,
+                    out_hops: Some(1),
+                    back_hops: Some(1),
+                },
+            ),
+            2 => (
+                1_400,
+                false,
+                PingWays {
+                    rows: [
+                        you,
+                        row(Stop::Repeater(hint(&RIVERBEND)?), true, true),
+                        row(Stop::Repeater(hint(&RIDGE_RUNNER)?), true, false),
+                        row(Stop::Repeater(hint(&BALD_KNOB)?), false, true),
+                        them,
+                    ]
+                    .into_iter()
+                    .collect(),
+                    hops: [
+                        hop(Way::Out, 1, 1, heard(-102, 45)),
+                        hop(Way::Out, 2, 2, heard(-108, 10)),
+                        hop(Way::Out, 3, 4, heard(-99, 70)),
+                        hop(Way::Back, 1, 3, heard(-110, -15)),
+                        hop(Way::Back, 2, 1, heard(-104, 38)),
+                        hop(Way::Back, 3, 0, heard(-97, 65)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    out_lost: None,
+                    back_lost: None,
+                    out_reported: true,
+                    out_hops: Some(3),
+                    back_hops: Some(3),
+                },
+            ),
+            _ => (
+                2_100,
+                true,
+                PingWays {
+                    rows: [
+                        you,
+                        row(Stop::Repeater(hint(&RIVERBEND)?), false, true),
+                        them,
+                    ]
+                    .into_iter()
+                    .collect(),
+                    // The hop into Riverbend came from the repeater nobody
+                    // named, so is left out.
+                    hops: [hop(Way::Back, 3, 0, Leg::Bridge)].into_iter().collect(),
+                    out_lost: None,
+                    back_lost: Some(LostStretch {
+                        from_row: 1,
+                        to_row: 2,
+                        unnamed: Some(1),
+                    }),
+                    out_reported: false,
+                    out_hops: None,
+                    back_hops: Some(3),
+                },
+            ),
+        };
         Some(PingReply {
             round_trip_ms,
-            hops: u8::try_from(repeaters.len() + 1).ok().map(|h| h + unnamed),
-            repeaters,
-            unnamed: Some(unnamed),
-            legs: legs.iter().copied().collect(),
             flooded: false,
+            retried,
+            ways,
         })
     }
 
@@ -2291,9 +3000,9 @@ impl Store {
     }
 
     /// A message saying `text` arrives in `chat`, from the peer at its
-    /// other end or, in a channel, from the last of its members to speak.
+    /// other end or, in a group, from the last of its members to speak.
     pub fn arrive_in(&self, chat: ChatId, text: &str) {
-        let from = if self.is_channel(chat) {
+        let from = if self.is_group(chat) {
             messages(chat)
                 .iter()
                 .rev()
@@ -2303,6 +3012,38 @@ impl Store {
             From::Peer
         };
         self.receive(chat, from, text);
+    }
+
+    /// A stranger's message saying `text` opens a request, and returns it:
+    /// it arrives as the node lets the first message of a request arrive.
+    pub fn request_arrives(&self, text: &str) -> ChatId {
+        let chat = FIRST_REQUEST + self.requests_made.get();
+        self.requests_made.set(self.requests_made.get() + 1);
+        let lettering = ["Rq1a", "Rq2b", "Rq3c", "Rq4d"];
+        let hint = lettering[(chat - FIRST_REQUEST) as usize % lettering.len()];
+        self.make_chat(
+            chat,
+            AvatarStyle::peer([90, 90, 90], hint, PeerShape::Circle),
+            hint,
+            ChatKind::Peer {
+                hops: None,
+                manual: false,
+            },
+        );
+        if let Some(row) = self.chat_rows().iter_mut().find(|row| row.id == chat) {
+            row.request = true;
+        }
+        self.receive(chat, From::Peer, text);
+        chat
+    }
+
+    /// Another message saying `text` arrives in the request `chat`: as a
+    /// change, since later messages in a request never call for attention.
+    pub fn request_continues(&self, chat: ChatId, text: &str) {
+        if self.keep(chat, From::Peer, text, None, false).is_some() {
+            drop(self.touch(chat));
+            self.queue(NodeEvent::ChatChanged(chat));
+        }
     }
 
     /// The other end of `chat` reacts to the newest message sent there.
@@ -2353,6 +3094,27 @@ impl Store {
         answered
     }
 
+    /// Limits the device to `level` under `pin`, locked, as an
+    /// administrator could from elsewhere; `""` leaves it without a PIN.
+    #[cfg(feature = "limits")]
+    pub fn limit(&self, level: crate::model::LimitsLevel, pin: &str) {
+        let mut limits = self.limits.borrow_mut();
+        limits.level = level;
+        limits.pin = String::try_from(pin).unwrap_or_default();
+        limits.unlocked = false;
+        limits.wrong = 0;
+        limits.wait_until = 0;
+        drop(limits);
+        self.queue(NodeEvent::SettingsChanged);
+    }
+
+    /// The PIN as the device keeps it.
+    #[cfg(feature = "limits")]
+    #[must_use]
+    pub fn limits_pin(&self) -> String<8> {
+        self.limits.borrow().pin.clone()
+    }
+
     /// How many times the device has been reset to how it left the
     /// factory.
     #[must_use]
@@ -2392,7 +3154,7 @@ impl Store {
         true
     }
 
-    /// What is known of the channel member `name`.
+    /// What is known of the group member `name`.
     fn card(&self, name: &str) -> Member {
         let mut member = member_card(name, self.identified.get());
         member.saved = member
@@ -2404,9 +3166,53 @@ impl Store {
 
     /// The member saved at `address`, while they are saved.
     fn saved_since(&self, address: &str) -> Option<PeerId> {
-        let index = self.saved.borrow().iter().position(|(a, _)| a == address)?;
-        let peer = FIRST_SAVED + index as PeerId;
+        let peer = self.saved.borrow().iter().find(|(a, _)| a == address)?.1.id;
         (!self.forgotten.borrow().contains(&peer)).then_some(peer)
+    }
+
+    /// The address of the peer at the other end of the direct chat `chat`.
+    fn direct_address(&self, chat: ChatId) -> Option<String<44>> {
+        let listed = PEERS.iter().find(|peer| peer.chat == Some(chat));
+        Some(match (listed, chat) {
+            (Some(peer), _) => s(peer.address),
+            (None, STATES) => s(member_traits("Sam").3?),
+            (None, 1) => s(RIDGE),
+            (None, _) => self
+                .direct
+                .borrow()
+                .get(chat.checked_sub(FIRST_DIRECT)? as usize)?
+                .clone(),
+        })
+    }
+
+    /// The address and summary of the member saved since as `peer`.
+    fn saved_member(&self, peer: PeerId) -> Option<(String<44>, PeerSummary)> {
+        self.saved
+            .borrow()
+            .iter()
+            .find(|(_, summary)| summary.id == peer)
+            .cloned()
+    }
+
+    /// The node kept without being saved as `peer`, while it is not saved.
+    fn kept_member(&self, peer: PeerId) -> Option<(String<44>, Member)> {
+        let index = peer.checked_sub(FIRST_KEPT_PEER)? as usize;
+        if self.forgotten.borrow().contains(&peer) {
+            return None;
+        }
+        let kept = self.unsaved.borrow().get(index)?.clone();
+        self.saved_since(&kept.0).is_none().then_some(kept)
+    }
+
+    /// The node kept at `address` without being saved first, saved since
+    /// or not.
+    fn unsaved_at(&self, address: &str) -> Option<PeerId> {
+        let index = self
+            .unsaved
+            .borrow()
+            .iter()
+            .position(|(a, _)| a == address)?;
+        Some(FIRST_KEPT_PEER + index as PeerId)
     }
 
     /// The address `text` names: a node's link, or the bare address.
@@ -2506,12 +3312,12 @@ impl Store {
         })
     }
 
-    /// Whether `chat` is a channel.
-    fn is_channel(&self, chat: ChatId) -> bool {
+    /// Whether `chat` is a group.
+    fn is_group(&self, chat: ChatId) -> bool {
         self.chat_rows()
             .iter()
             .find(|row| row.id == chat)
-            .is_some_and(|row| matches!(row.kind, ChatKind::Channel { .. }))
+            .is_some_and(|row| matches!(row.kind, ChatKind::Group { .. }))
     }
 
     /// Moves `chat` to the top, active now, and returns it.
@@ -2523,6 +3329,20 @@ impl Store {
         row.activity = time;
         _ = rows.insert(0, row);
         Some(RefMut::map(rows, |rows| &mut rows[0]))
+    }
+
+    /// The chat `index` places down the requests, when `requests`, or
+    /// else down the other chats, newest first.
+    fn listed_at(&self, requests: bool, index: usize) -> Option<ChatId> {
+        let rows = self.chat_rows();
+        let mut order: Vec<(core::cmp::Reverse<u32>, usize, ChatId), CHATS> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.request == requests)
+            .map(|(at, row)| (core::cmp::Reverse(row.activity), at, row.id))
+            .collect();
+        order.sort_unstable();
+        order.get(index).map(|&(.., id)| id)
     }
 
     /// Lists a chat made now, first.
@@ -2538,6 +3358,7 @@ impl Store {
             activity: self.time(),
             draft: None,
             limit: None,
+            request: false,
         };
         let mut rows = self.chat_rows();
         if rows.is_full() {
@@ -2548,9 +3369,9 @@ impl Store {
         self.queue(NodeEvent::ChatChanged(id));
     }
 
-    /// The chat of the channel joined since as `name`, numbered the first
+    /// The chat of the group joined since as `name`, numbered the first
     /// time it is joined, and whether it is new.
-    fn joined_id(&self, name: &str, access: ChannelAccess) -> Option<(ChatId, bool)> {
+    fn joined_id(&self, name: &str, access: GroupAccess) -> Option<(ChatId, bool)> {
         let mut joined = self.joined.borrow_mut();
         let (index, new) = match joined.iter().position(|(n, _)| n.as_str() == name) {
             Some(index) => (index, false),
@@ -2581,6 +3402,7 @@ impl Store {
         }
         summary.unread = row.unread;
         summary.muted = row.muted;
+        summary.request = row.request;
         summary.last_activity = Some(row.activity);
         // The chat of message states holds a session with forward secrecy.
         summary.forward_secret = row.id == STATES && !self.secrecy_ended.get();
@@ -2820,7 +3642,8 @@ impl Store {
             }
             // Missing parts asked for are awaited again.
             if let Some(parts) = &mut message.parts {
-                parts.lost = 0;
+                parts.coming = true;
+                parts.askable = false;
             }
         }
         if self.without_secrecy.borrow().contains(&message.id) {
@@ -2889,8 +3712,8 @@ impl Store {
             status,
             text: SharedText::new(self.heap, text)?,
             delivery: match from {
-                // A channel's sends have no acknowledgment to wait for.
-                From::Me if self.is_channel(chat) => Delivery::Sent,
+                // A group's sends have no acknowledgment to wait for.
+                From::Me if self.is_group(chat) => Delivery::Sent,
                 From::Me => Delivery::Sending,
                 From::Peer | From::Member(_) => Delivery::Delivered,
             },
@@ -2941,6 +3764,73 @@ impl core::fmt::Debug for Store {
     }
 }
 
+/// Wrong PINs entered before each further one waits.
+#[cfg(feature = "limits")]
+const FREE_TRIES: u8 = 5;
+/// The first wait, which doubles with each wrong PIN after it, up to the
+/// longest.
+#[cfg(feature = "limits")]
+const FIRST_WAIT_S: u32 = 30;
+#[cfg(feature = "limits")]
+const LONGEST_WAIT_S: u32 = 3600;
+
+/// How the fixture device's own interface is limited.
+#[cfg(feature = "limits")]
+#[derive(Debug)]
+struct FixtureLimits {
+    level: crate::model::LimitsLevel,
+    pin: String<8>,
+    unlocked: bool,
+    /// Wrong PINs since the last right one.
+    wrong: u8,
+    /// Until when, on the board's clock, no PIN is checked.
+    wait_until: u64,
+    /// What the PIN last entered came to, until taken.
+    outcome: Option<crate::model::Unlock>,
+    admins: Vec<String<44>, 8>,
+    /// The peer an exchange in person admitted, which may be saved once
+    /// while the peers are limited.
+    admitted: Option<String<44>>,
+    /// The Meet open, or last closed, completed an exchange: closing it
+    /// leaves the peer it admitted.
+    met: bool,
+}
+
+#[cfg(feature = "limits")]
+impl FixtureLimits {
+    const fn new() -> Self {
+        Self {
+            level: crate::model::LimitsLevel::Off,
+            pin: String::new(),
+            unlocked: false,
+            wrong: 0,
+            wait_until: 0,
+            outcome: None,
+            admins: Vec::new(),
+            admitted: None,
+            met: false,
+        }
+    }
+
+    fn view(&self) -> crate::model::Limits {
+        crate::model::Limits {
+            level: self.level,
+            pin_set: !self.pin.is_empty(),
+            unlocked: self.unlocked,
+        }
+    }
+
+    /// Whether changing the device's settings needs the PIN now.
+    fn locked(&self) -> bool {
+        self.view().covers(crate::model::LimitsLevel::Settings)
+    }
+
+    /// Seconds until a PIN is checked again, at `now` on the board's clock.
+    fn wait(&self, now: u64) -> u32 {
+        u32::try_from(self.wait_until.saturating_sub(now).div_ceil(1000)).unwrap_or(u32::MAX)
+    }
+}
+
 impl Node for Store {
     fn next_event(&self) -> Option<NodeEvent> {
         self.events.borrow_mut().pop()
@@ -2959,28 +3849,51 @@ impl Node for Store {
     }
 
     fn chat_count(&self) -> usize {
-        self.chat_rows().len()
+        self.chat_rows().iter().filter(|row| !row.request).count()
     }
 
     fn chat_at(&self, index: usize) -> Option<ChatId> {
-        let rows = self.chat_rows();
-        let mut order: Vec<(core::cmp::Reverse<u32>, usize, ChatId), CHATS> = rows
+        self.listed_at(false, index)
+    }
+
+    fn request_count(&self) -> usize {
+        self.chat_rows().iter().filter(|row| row.request).count()
+    }
+
+    fn request_at(&self, index: usize) -> Option<ChatId> {
+        self.listed_at(true, index)
+    }
+
+    fn accept_chat(&self, chat: ChatId) {
+        let mut rows = self.chat_rows();
+        let Some(row) = rows.iter_mut().find(|row| row.id == chat && row.request) else {
+            return;
+        };
+        row.request = false;
+        drop(rows);
+        self.queue(NodeEvent::ChatChanged(chat));
+    }
+
+    fn decline_chat(&self, chat: ChatId) {
+        if self
+            .chat_rows()
             .iter()
-            .enumerate()
-            .map(|(at, row)| (core::cmp::Reverse(row.activity), at, row.id))
-            .collect();
-        order.sort_unstable();
-        order.get(index).map(|&(.., id)| id)
+            .any(|row| row.id == chat && row.request)
+        {
+            self.delete_chat(chat);
+        }
     }
 
     fn unread_chats(&self) -> usize {
         let rows = self.chat_rows();
-        rows.iter().filter(|row| self.summary(row).unread).count()
+        rows.iter()
+            .filter(|row| !row.request && self.summary(row).unread)
+            .count()
     }
 
-    fn channel_chats(&self, into: &mut ChannelChats) {
+    fn group_chats(&self, into: &mut GroupChats) {
         for row in self.chat_rows().iter() {
-            if matches!(self.summary(row).kind, ChatKind::Channel { .. })
+            if matches!(self.summary(row).kind, ChatKind::Group { .. })
                 && into.push(row.id).is_err()
             {
                 break;
@@ -2990,6 +3903,57 @@ impl Node for Store {
 
     fn sort_peers(&self) {
         *self.peer_order.borrow_mut() = self.peer_rows().iter().map(|peer| peer.id).collect();
+        let mut unsaved = self.unsaved.borrow_mut();
+        if unsaved.is_empty() {
+            for node in &LISTED {
+                _ = unsaved.push((s(node.address), node.member()));
+            }
+        }
+        drop(unsaved);
+        let mut heard: Vec<(u32, PeerId), UNSAVED> = (0..UNSAVED)
+            .map(|i| FIRST_KEPT_PEER + i as PeerId)
+            .filter_map(|peer| {
+                let (_, member) = self.kept_member(peer)?;
+                let ago = heard_seconds(&member.heard)?;
+                (ago <= 24 * 60 * 60).then_some((ago, peer))
+            })
+            .collect();
+        heard.sort_unstable();
+        *self.heard_order.borrow_mut() = heard.iter().map(|&(_, peer)| peer).collect();
+    }
+
+    fn heard_count(&self) -> usize {
+        self.heard_order.borrow().len()
+    }
+
+    fn heard_at(&self, index: usize) -> Option<PeerId> {
+        self.heard_order.borrow().get(index).copied()
+    }
+
+    fn discover(&self, filter: DiscoverFilter) -> bool {
+        if self.discovery_wait().is_some() {
+            return false;
+        }
+        let now = self.now.get();
+        self.discovery.set(Some((now, filter)));
+        let mut answering = self.answering.borrow_mut();
+        answering.clear();
+        let asked = ANSWERS
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| filter == DiscoverFilter::All || node.role == filter);
+        for (at, (i, _)) in (1..).zip(asked) {
+            _ = answering.push((i, now + ANSWER_DELAY * at));
+        }
+        drop(answering);
+        self.queue(NodeEvent::HeardChanged);
+        true
+    }
+
+    fn discovery_wait(&self) -> Option<u16> {
+        let (asked, _) = self.discovery.get()?;
+        let left = (asked + DISCOVERY_WAIT_MS).checked_sub(self.now.get())?;
+        (left > 0).then(|| left.div_ceil(1_000) as u16)
     }
 
     fn peer_count(&self) -> usize {
@@ -3001,7 +3965,26 @@ impl Node for Store {
     }
 
     fn peer(&self, peer: PeerId) -> Option<PeerSummary> {
-        self.peer_rows().into_iter().find(|row| row.id == peer)
+        if let Some(row) = self.peer_rows().into_iter().find(|row| row.id == peer) {
+            return Some(row);
+        }
+        let (address, member) = self.kept_member(peer)?;
+        let listed = LISTED
+            .iter()
+            .chain(ANSWERS.iter())
+            .find(|node| node.address == address.as_str());
+        let answered = self.discovery_wait().is_some()
+            && ANSWERS.iter().any(|node| node.address == address.as_str());
+        Some(PeerSummary {
+            id: peer,
+            avatar: member.sender.avatar.clone(),
+            name: self.alias(peer).unwrap_or_else(|| s(&member.sender.name)),
+            hops: listed.map(|node| node.hops),
+            signal: listed.and_then(|node| node.signal),
+            heard: member.heard.clone(),
+            saved: false,
+            answered,
+        })
     }
 
     fn sort_placed(&self, anchor: Option<(f32, f32)>, filters: &Filters<'_>) {
@@ -3201,10 +4184,9 @@ impl Node for Store {
     }
 
     fn repairable(&self, chat: ChatId, message: MessageId) -> bool {
-        self.message(chat, message).is_some_and(|found| {
-            found.direction == Direction::Inbound
-                && found.parts.is_some_and(|parts| parts.lost != 0)
-        })
+        self.message(chat, message)
+            .and_then(|found| found.parts)
+            .is_some_and(|parts| parts.askable)
     }
 
     fn revisable(&self, chat: ChatId, message: MessageId) -> Revisable {
@@ -3289,13 +4271,14 @@ impl Node for Store {
 
     fn identify_repeater(&self, hint: [u8; 2], before: &[[u8; 2]]) {
         *self.repeater_route.borrow_mut() = before.iter().copied().collect();
-        // Only the one repeater not known has an identity to come.
-        if !self.repeater_identified.get()
-            && self.repeater_at.get().is_none()
-            && repeater_hint(BALD_KNOB.address).is_some_and(|(known, _)| known == hint)
-        {
-            self.repeater_at.set(Some(self.now.get() + IDENTITY_DELAY));
-        }
+        *self.neighbor_of.borrow_mut() = None;
+        self.identify(hint);
+    }
+
+    fn identify_neighbor(&self, repeater: &str, hint: [u8; 2]) {
+        self.repeater_route.borrow_mut().clear();
+        *self.neighbor_of.borrow_mut() = String::try_from(repeater).ok();
+        self.identify(hint);
     }
 
     fn find_direct_chat(&self, address: &str) -> Option<ChatId> {
@@ -3353,15 +4336,27 @@ impl Node for Store {
             return None;
         }
         let route = self.peer_route(peer).map(|route| route_text(&route));
+        // A node kept without being saved.
+        if let Some((address, member)) = self.kept_member(peer) {
+            return Some(PeerDetail {
+                address,
+                route,
+                heard: s("12 min ago"),
+                forward_secrecy: false,
+                secrecy: None,
+                forwards: member.forwards,
+                alias: self.alias(peer),
+                advertised: Some(s(&member.sender.name)),
+                saved: false,
+            });
+        }
         let (address, heard, advertised) =
             match peer.checked_sub(1).and_then(|i| PEERS.get(i as usize)) {
                 Some(saved) => (s(saved.address), saved.heard_long, Some(s(saved.name))),
                 // A member saved since the fixture started.
                 None => {
-                    let saved = self.saved.borrow();
-                    let index = peer.checked_sub(FIRST_SAVED)? as usize;
-                    let (address, summary) = saved.get(index)?;
-                    (address.clone(), "2 min ago", Some(summary.name.clone()))
+                    let (address, summary) = self.saved_member(peer)?;
+                    (address, "2 min ago", Some(summary.name))
                 }
             };
         Some(PeerDetail {
@@ -3369,13 +4364,19 @@ impl Node for Store {
             route,
             heard: s(heard),
             forward_secrecy: self.secrecy.borrow().contains(&peer),
+            secrecy: Some(self.session(peer)),
             forwards: false,
             alias: self.alias(peer),
             advertised,
+            saved: true,
         })
     }
 
     fn set_peer_alias(&self, peer: PeerId, alias: Option<&str>) {
+        // Naming a node kept without being saved saves it.
+        if alias.is_some() && self.kept_member(peer).is_some() {
+            self.save_kept_peer(peer);
+        }
         let mut aliases = self.aliases.borrow_mut();
         aliases.retain(|(p, _)| *p != peer);
         if let Some(alias) = alias {
@@ -3392,6 +4393,43 @@ impl Node for Store {
             _ = secrecy.push(peer);
         }
         drop(secrecy);
+        self.queue(NodeEvent::PeerChanged(peer));
+    }
+
+    fn load_secrecy(&self, _peer: PeerId) {}
+
+    fn secrecy_view(&self, peer: PeerId) -> Option<SecrecyView> {
+        let status = self.session(peer);
+        let last = self
+            .secrecy_last
+            .borrow()
+            .iter()
+            .find(|(p, _)| *p == peer)
+            .map(|&(_, last)| last);
+        Some(SecrecyView {
+            status,
+            ends_in: (status == SecrecyStatus::Active).then(|| s("8 hr")),
+            started_here: true,
+            last,
+            retired: None,
+        })
+    }
+
+    fn start_secrecy(&self, peer: PeerId) {
+        if self.session(peer) == SecrecyStatus::None {
+            _ = self
+                .sessions
+                .borrow_mut()
+                .push((peer, SecrecyStatus::Starting));
+            self.queue(NodeEvent::PeerChanged(peer));
+        }
+    }
+
+    fn end_secrecy(&self, peer: PeerId) {
+        if self.session(peer) == SecrecyStatus::Active {
+            self.note_secrecy_last(peer, SecrecyOutcome::EndedHere);
+        }
+        self.sessions.borrow_mut().retain(|(p, _)| *p != peer);
         self.queue(NodeEvent::PeerChanged(peer));
     }
 
@@ -3431,7 +4469,6 @@ impl Node for Store {
                 }
             }),
             no_answer: listing.no_answer,
-            hint: repeater_hint(address).map_or([0; 2], |(hint, _)| hint),
         })
     }
 
@@ -3760,11 +4797,14 @@ impl Node for Store {
     }
 
     fn chat_peer(&self, chat: ChatId) -> Option<PeerId> {
-        let peer = (1..)
-            .zip(PEERS.iter())
-            .find(|(_, saved)| saved.chat == Some(chat))?
-            .0;
-        (!self.forgotten.borrow().contains(&peer)).then_some(peer)
+        if let Some((peer, _)) = (1..).zip(PEERS.iter()).find(|(_, p)| p.chat == Some(chat)) {
+            return (!self.forgotten.borrow().contains(&peer)).then_some(peer);
+        }
+        // A node saved or kept since. Read without the chats, which may be
+        // borrowed while their rows are made.
+        let address = self.direct_address(chat)?;
+        self.saved_since(&address)
+            .or_else(|| self.unsaved_at(&address))
     }
 
     fn known_member(&self, text: &str) -> Option<Member> {
@@ -3780,15 +4820,33 @@ impl Node for Store {
         mockup.or_else(|| self.saved_since(address))
     }
 
+    fn keep_peer(&self, address: &str) -> Option<PeerId> {
+        if let Some(peer) = self
+            .saved_peer(address)
+            .or_else(|| self.unsaved_at(address))
+        {
+            return Some(peer);
+        }
+        // A direct chat already names them.
+        let member = self
+            .find_direct_chat(address)
+            .and_then(|chat| self.chat_member(chat))
+            .unwrap_or_else(|| self.known_at(address));
+        let mut kept = self.unsaved.borrow_mut();
+        kept.push((s(address), member)).ok()?;
+        let peer = FIRST_KEPT_PEER + (kept.len() - 1) as PeerId;
+        drop(kept);
+        self.queue(NodeEvent::HeardChanged);
+        Some(peer)
+    }
+
     fn contact_uri(&self, peer: PeerId) -> Option<ContactUri> {
         let address = match peer.checked_sub(1).and_then(|i| PEERS.get(i as usize)) {
             Some(saved) => s::<44>(saved.address),
-            None => self
-                .saved
-                .borrow()
-                .get(peer.checked_sub(FIRST_SAVED)? as usize)?
-                .0
-                .clone(),
+            None => match self.saved_member(peer) {
+                Some((address, _)) => address,
+                None => self.kept_member(peer)?.0,
+            },
         };
         let mut uri = ContactUri::new();
         uri.push_str("umsh:n:").ok()?;
@@ -3800,24 +4858,15 @@ impl Node for Store {
         let summary = self
             .chat(chat)
             .filter(|c| matches!(c.kind, ChatKind::Peer { .. }))?;
+        let address = self.direct_address(chat)?;
         let listed = PEERS.iter().find(|peer| peer.chat == Some(chat));
-        let address: String<44> = match (listed, chat) {
-            (Some(peer), _) => s(peer.address),
-            (None, STATES) => s(member_traits("Sam").3?),
-            (None, 1) => s(RIDGE),
-            (None, _) => self
-                .direct
-                .borrow()
-                .get(chat.checked_sub(FIRST_DIRECT)? as usize)?
-                .clone(),
-        };
         Some(Member {
             sender: Sender {
                 name: s(&summary.name),
                 avatar: summary.avatar.clone(),
             },
             hint: s(&address[..4]),
-            saved: self.chat_peer(chat).is_some() || self.saved_since(&address).is_some(),
+            saved: self.saved_peer(&address).is_some(),
             address: Some(address),
             heard: s(listed.map_or("2m", |peer| peer.heard)),
             forwards: false,
@@ -3870,10 +4919,10 @@ impl Node for Store {
         self.queue(NodeEvent::ChatChanged(chat));
     }
 
-    fn leave_channel(&self, chat: ChatId) {
+    fn leave_group(&self, chat: ChatId) {
         if self
             .chat(chat)
-            .is_some_and(|c| matches!(c.kind, ChatKind::Channel { .. }))
+            .is_some_and(|c| matches!(c.kind, ChatKind::Group { .. }))
         {
             self.delete_chat(chat);
         }
@@ -3907,15 +4956,16 @@ impl Node for Store {
                 core::fmt::write(&mut uri, format_args!("umsh:n:{ADDRESS}")).ok()?;
                 Some(uri)
             }
-            Shareable::Channel(2) => private_uri(TRAIL_CREW_KEY, "Trail Crew"),
-            Shareable::Channel(4) => ShareUri::try_from("umsh:gs:public").ok(),
-            Shareable::Channel(6) => ShareUri::try_from("umsh:gs:emergency").ok(),
-            Shareable::Channel(chat) => {
+            Shareable::Peer(peer) => self.contact_uri(peer),
+            Shareable::Group(2) => private_uri(TRAIL_CREW_KEY, "Trail Crew"),
+            Shareable::Group(4) => ShareUri::try_from("umsh:gs:public").ok(),
+            Shareable::Group(6) => ShareUri::try_from("umsh:gs:emergency").ok(),
+            Shareable::Group(chat) => {
                 let index = chat.checked_sub(FIRST_JOINED)? as usize;
                 let joined = self.joined.borrow();
                 let (name, access) = joined.get(index)?;
                 match access {
-                    ChannelAccess::Private => private_uri(JOINED_KEY, name),
+                    GroupAccess::Private => private_uri(JOINED_KEY, name),
                     _ => {
                         let mut uri = ShareUri::new();
                         core::fmt::write(&mut uri, format_args!("umsh:gs:")).ok()?;
@@ -3949,6 +4999,159 @@ impl Node for Store {
     fn set_share_location(&self, on: bool) {
         self.setting(Setting::ShareLocation, || {
             self.share_location.set(on);
+            true
+        });
+    }
+
+    fn refuse_strangers(&self) -> Option<bool> {
+        Some(self.refuse_strangers.get())
+    }
+
+    #[cfg(feature = "limits")]
+    fn limits(&self) -> Option<crate::model::Limits> {
+        Some(self.limits.borrow().view())
+    }
+
+    #[cfg(feature = "limits")]
+    fn set_limits(&self, level: crate::model::LimitsLevel) {
+        self.setting(Setting::Limits, || {
+            let mut limits = self.limits.borrow_mut();
+            let refused = limits.locked()
+                || (level != crate::model::LimitsLevel::Off && limits.pin.is_empty());
+            if !refused {
+                limits.level = level;
+            }
+            !refused
+        });
+    }
+
+    #[cfg(feature = "limits")]
+    fn set_limits_pin(&self, pin: &str) {
+        self.setting(Setting::LimitsPin, || {
+            let mut limits = self.limits.borrow_mut();
+            let valid = pin.is_empty()
+                || ((4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()));
+            if limits.locked() || !valid {
+                return false;
+            }
+            limits.pin = String::try_from(pin).unwrap_or_default();
+            // Without a PIN, nothing is limited.
+            if pin.is_empty() {
+                limits.level = crate::model::LimitsLevel::Off;
+            }
+            true
+        });
+    }
+
+    /// Answered as the device's would be: later, by an event.
+    #[cfg(feature = "limits")]
+    fn unlock(&self, pin: &str) -> Option<crate::model::Unlock> {
+        use crate::model::Unlock;
+        let now = self.now.get();
+        let mut limits = self.limits.borrow_mut();
+        let wait = limits.wait(now);
+        // Nothing limited, nothing to lift.
+        let outcome = if limits.level == crate::model::LimitsLevel::Off {
+            Unlock::Ok
+        } else if wait > 0 {
+            Unlock::Wait(wait)
+        } else if !limits.pin.is_empty() && limits.pin == pin {
+            limits.wrong = 0;
+            limits.unlocked = true;
+            Unlock::Ok
+        } else {
+            limits.wrong = limits.wrong.saturating_add(1);
+            if let Some(past) = limits.wrong.checked_sub(FREE_TRIES) {
+                let wait = FIRST_WAIT_S
+                    .checked_shl(u32::from(past))
+                    .unwrap_or(LONGEST_WAIT_S)
+                    .min(LONGEST_WAIT_S);
+                limits.wait_until = now + u64::from(wait) * 1000;
+            }
+            Unlock::Wrong
+        };
+        limits.outcome = Some(outcome);
+        drop(limits);
+        self.queue(NodeEvent::SettingsChanged);
+        None
+    }
+
+    #[cfg(feature = "limits")]
+    fn unlock_outcome(&self) -> Option<crate::model::Unlock> {
+        self.limits.borrow_mut().outcome.take()
+    }
+
+    #[cfg(feature = "limits")]
+    fn unlock_wait(&self) -> u32 {
+        self.limits.borrow().wait(self.now.get())
+    }
+
+    #[cfg(feature = "limits")]
+    fn relock(&self) {
+        let mut limits = self.limits.borrow_mut();
+        limits.admitted = None;
+        if limits.unlocked {
+            limits.unlocked = false;
+            drop(limits);
+            self.queue(NodeEvent::SettingsChanged);
+        }
+    }
+
+    #[cfg(feature = "limits")]
+    fn can_reach(&self, peer: PeerId) -> bool {
+        !self
+            .limits
+            .borrow()
+            .view()
+            .covers(crate::model::LimitsLevel::Supervised)
+            || self.peer_detail(peer).is_some_and(|detail| detail.saved)
+    }
+
+    #[cfg(feature = "limits")]
+    fn admin_count(&self) -> usize {
+        self.limits.borrow().admins.len()
+    }
+
+    #[cfg(feature = "limits")]
+    fn admin_at(&self, index: usize) -> Option<crate::model::Administrator> {
+        let address = self.limits.borrow().admins.get(index)?.clone();
+        let peer = self.saved_peer(&address);
+        Some(crate::model::Administrator { address, peer })
+    }
+
+    #[cfg(feature = "limits")]
+    fn add_admin(&self, peer: PeerId) {
+        let address = self.peer_detail(peer).filter(|detail| detail.saved);
+        self.setting(Setting::Administrators, || {
+            let mut limits = self.limits.borrow_mut();
+            let Some(detail) = address else {
+                return false;
+            };
+            if limits.locked() {
+                return false;
+            }
+            if !limits.admins.contains(&detail.address) {
+                return limits.admins.push(detail.address).is_ok();
+            }
+            true
+        });
+    }
+
+    #[cfg(feature = "limits")]
+    fn remove_admin(&self, address: &str) {
+        self.setting(Setting::Administrators, || {
+            let mut limits = self.limits.borrow_mut();
+            if limits.locked() {
+                return false;
+            }
+            limits.admins.retain(|admin| admin != address);
+            true
+        });
+    }
+
+    fn set_refuse_strangers(&self, on: bool) {
+        self.setting(Setting::RefuseStrangers, || {
+            self.refuse_strangers.set(on);
             true
         });
     }
@@ -4331,6 +5534,7 @@ impl Node for Store {
             forward_cancelled: Some(214),
             repeaters_heard: Some(3),
             received_airtime: Some(42),
+            last_restart: Some(RestartCause::PowerOn),
             ..Statistics::default()
         }
     }
@@ -4353,41 +5557,47 @@ impl Node for Store {
         });
     }
 
-    /// Two devices are nearby: the mockup's T-Deck, near, and a XIAO kit
-    /// farther off.
+    /// As with a node, a first open lists nobody until the session is up;
+    /// a reopen keeps who was heard.
     fn open_meet(&self) {
-        let opened = self.meet_opened.get().wrapping_add(1);
-        self.meet_opened.set(opened);
-        let mut meet = self.meet.borrow_mut();
-        // The mockup's violet first, then far around the circle each time:
-        // the session colors of hue steps 220, 61, 158, 255, 96, 193, 34
-        // and 131.
-        const OWN: [u32; 8] = [
-            0xC598E7, 0xD0A84B, 0x41BEE4, 0xEB8DAD, 0x8CBF70, 0x92A9FA, 0xEC9669, 0x37C6B7,
-        ];
-        meet.own_color = Some(OWN[usize::from(opened.wrapping_sub(1)) % OWN.len()]);
-        if meet.devices.is_empty() {
-            // The session colors of hue steps 130 and 40.
-            for (id, model, color, nearness) in [
-                (1, models::LILYGO_T_DECK, 0x39C6B5, 3),
-                (2, models::SEEED_XIAO_ESP32S3_KIT, 0xE8995F, 1),
-            ] {
-                _ = meet.devices.push(NearbyDevice {
-                    id,
-                    model,
-                    color,
-                    nearness: Some(nearness),
-                });
+        #[cfg(feature = "limits")]
+        {
+            let mut limits = self.limits.borrow_mut();
+            if core::mem::take(&mut limits.met) {
+                limits.admitted = None;
             }
         }
+        let mut meet = self.meet.borrow_mut();
         meet.with = None;
-        meet.exchange = Exchange::Idle;
+        meet.ask_end = None;
+        // Their asks, and our declines, were to the key given back.
+        for device in &mut meet.devices {
+            device.asks = false;
+        }
+        self.meet_declined.borrow_mut().clear();
         self.meet_theirs.set(false);
+        if self.meet_fails.get() {
+            meet.devices.clear();
+            meet.exchange = Exchange::Ended(ExchangeEnd::Failed);
+        } else if self.meet_deferred.get() {
+            meet.exchange = Exchange::Opening;
+        } else {
+            drop(meet);
+            self.meet_session_up();
+            return;
+        }
         drop(meet);
         self.queue(NodeEvent::MeetChanged);
     }
 
     fn close_meet(&self) {
+        #[cfg(feature = "limits")]
+        {
+            let mut limits = self.limits.borrow_mut();
+            if !limits.met {
+                limits.admitted = None;
+            }
+        }
         *self.meet.borrow_mut() = MeetState::new();
         self.queue(NodeEvent::MeetChanged);
     }
@@ -4397,13 +5607,30 @@ impl Node for Store {
     }
 
     fn ask_to_exchange(&self, device: NearbyId) -> bool {
-        let mut meet = self.meet.borrow_mut();
+        let meet = self.meet.borrow();
         let Some(&device) = meet.devices.iter().find(|d| d.id == device) else {
             return false;
         };
-        if meet.exchange != Exchange::Idle {
+        let earlier = match meet.exchange {
+            Exchange::Idle => None,
+            Exchange::Asking(ours) if ours.id == device.id => return true,
+            Exchange::Asking(ours) => Some(ours.id),
+            _ => return false,
+        };
+        if device.asks {
+            drop(meet);
+            self.meet_begins(device, true);
+            return true;
+        }
+        drop(meet);
+        if self.meet_held_off(&self.meet_withdrawn, device.id) {
             return false;
         }
+        // Any earlier ask of ours is withdrawn.
+        if let Some(id) = earlier {
+            self.meet_note(&self.meet_withdrawn, id);
+        }
+        let mut meet = self.meet.borrow_mut();
         meet.with = Some(device);
         meet.exchange = Exchange::Asking(device);
         drop(meet);
@@ -4411,18 +5638,35 @@ impl Node for Store {
         true
     }
 
-    fn answer_exchange(&self, accept: bool) {
-        let Exchange::Asked(device) = self.meet.borrow().exchange else {
-            return;
+    fn decline_ask(&self, device: NearbyId) -> bool {
+        let asks = self
+            .meet
+            .borrow()
+            .devices
+            .iter()
+            .any(|d| d.id == device && d.asks);
+        if asks {
+            let mut declined = self.meet_declined.borrow_mut();
+            if !declined.contains(&device) {
+                _ = declined.push(device);
+            }
+            drop(declined);
+            self.meet_asks(device, false);
+        }
+        asks
+    }
+
+    fn withdraw_ask(&self) -> bool {
+        let mut meet = self.meet.borrow_mut();
+        let Exchange::Asking(ours) = meet.exchange else {
+            return false;
         };
-        self.meet_ends_or(
-            (!accept).then_some(ExchangeEnd::NotNow),
-            Exchange::Comparing {
-                with: device,
-                code: MEET_CODE,
-                sent: false,
-            },
-        );
+        meet.with = None;
+        meet.exchange = Exchange::Idle;
+        drop(meet);
+        self.meet_note(&self.meet_withdrawn, ours.id);
+        self.queue(NodeEvent::MeetChanged);
+        true
     }
 
     fn confirm_code(&self, same: bool) {
@@ -4450,13 +5694,22 @@ impl Node for Store {
         }
     }
 
+    /// As with a node, backs out of the exchange in progress, or else
+    /// withdraws our ask.
     fn cancel_exchange(&self) {
-        let in_progress = !matches!(
-            self.meet.borrow().exchange,
-            Exchange::Closed | Exchange::Idle | Exchange::Ended(_) | Exchange::Exchanged(_)
-        );
-        if in_progress {
-            self.meet_ends_or(Some(ExchangeEnd::Left), Exchange::Idle);
+        #[cfg(feature = "limits")]
+        {
+            let mut limits = self.limits.borrow_mut();
+            limits.met = false;
+            limits.admitted = None;
+        }
+        let exchange = self.meet.borrow().exchange.clone();
+        match exchange {
+            Exchange::Accepted(_) | Exchange::Comparing { .. } => {
+                self.meet_ends_or(Some(ExchangeEnd::Left), Exchange::Idle);
+            }
+            Exchange::Asking(_) => _ = self.withdraw_ask(),
+            _ => {}
         }
     }
 
@@ -4523,7 +5776,7 @@ impl Node for Store {
     fn join(&self, invite: &Invite, name: &str) -> Option<ChatSummary> {
         let (chat, new) = self.joined_id(&invite.name, invite.access)?;
         if new {
-            let kind = ChatKind::Channel {
+            let kind = ChatKind::Group {
                 access: invite.access,
             };
             self.make_chat(chat, invite.avatar(), name, kind);
@@ -4531,48 +5784,48 @@ impl Node for Store {
         self.chat(chat)
     }
 
-    fn inspect_channel(&self, text: &str) -> ChannelEntry {
+    fn inspect_group(&self, text: &str) -> GroupEntry {
         use umsh_core::base58::{ENCODED_LEN, prefix_bounds};
 
         let text = text.trim();
         if text.is_empty() {
-            return ChannelEntry::Empty;
+            return GroupEntry::Empty;
         }
-        let missing = |key: &str| ChannelEntry::Partial {
+        let missing = |key: &str| GroupEntry::Partial {
             missing: (ENCODED_LEN - key.len()) as u8,
         };
-        match text.strip_prefix(CHANNEL_INVITATION) {
+        match text.strip_prefix(GROUP_INVITATION) {
             Some(rest) => {
                 let key = rest.split_once('?').map_or(rest, |(key, _)| key);
                 if key.is_empty() {
                     missing(key)
                 } else if key.len() > ENCODED_LEN || prefix_bounds(key.as_bytes()).is_err() {
-                    ChannelEntry::Invalid
+                    GroupEntry::Invalid
                 } else if key.len() == ENCODED_LEN {
-                    ChannelEntry::Private
+                    GroupEntry::Private
                 } else {
                     missing(key)
                 }
             }
             // An invitation still being typed.
-            None if CHANNEL_INVITATION.starts_with(text) && text.contains(':') => missing(""),
+            None if GROUP_INVITATION.starts_with(text) && text.contains(':') => missing(""),
             // A name is any ASCII without the invitation's colon.
-            None if text.is_ascii() && !text.contains(':') => ChannelEntry::Named,
-            None => ChannelEntry::Invalid,
+            None if text.is_ascii() && !text.contains(':') => GroupEntry::Public,
+            None => GroupEntry::Invalid,
         }
     }
 
-    fn add_channel(&self, text: &str) -> Option<ChatSummary> {
+    fn add_group(&self, text: &str) -> Option<ChatSummary> {
         let text = text.trim();
-        let (name, access): (String<32>, _) = match self.inspect_channel(text) {
-            ChannelEntry::Named => match folded(text).as_str() {
+        let (name, access): (String<32>, _) = match self.inspect_group(text) {
+            GroupEntry::Public => match folded(text).as_str() {
                 // Joined from the start.
                 "public" => return self.chat(4),
                 "emergency" => return self.chat(6),
-                _ => (cut(text), ChannelAccess::Named),
+                _ => (cut(text), GroupAccess::Public),
             },
-            ChannelEntry::Private => {
-                let rest = &text[CHANNEL_INVITATION.len()..];
+            GroupEntry::Private => {
+                let rest = &text[GROUP_INVITATION.len()..];
                 let (key, query) = rest.split_once('?').unwrap_or((rest, ""));
                 let name = query
                     .split(';')
@@ -4581,34 +5834,56 @@ impl Node for Store {
                     .filter(|n| !n.is_empty());
                 let name = name.unwrap_or_else(|| {
                     let mut name: String<32> = String::new();
-                    _ = core::fmt::write(&mut name, format_args!("Channel {}", &key[..4]));
+                    _ = core::fmt::write(&mut name, format_args!("Group {}", &key[..4]));
                     name
                 });
-                (name, ChannelAccess::Private)
+                (name, GroupAccess::Private)
             }
             _ => return None,
         };
         let (chat, new) = self.joined_id(&name, access)?;
         if new {
-            let avatar = AvatarStyle::channel(None, &name, tint(&name));
-            self.make_chat(chat, avatar, &name, ChatKind::Channel { access });
+            let avatar = AvatarStyle::group(None, &name, tint(&name));
+            self.make_chat(chat, avatar, &name, ChatKind::Group { access });
         }
         self.chat(chat)
     }
 
     fn save_peer(&self, member: &Member) -> Option<PeerSummary> {
         let address = member.address.as_ref()?;
+        // While the peers are limited, only a peer met in person is
+        // saved, and only once.
+        #[cfg(feature = "limits")]
+        if !self.saved.borrow().iter().any(|(a, _)| a == address) {
+            let mut limits = self.limits.borrow_mut();
+            if limits.view().covers(crate::model::LimitsLevel::Supervised) {
+                if limits.admitted.as_ref() != Some(address) {
+                    drop(limits);
+                    self.queue(NodeEvent::SettingRefused(Setting::Limits));
+                    return None;
+                }
+                limits.admitted = None;
+            }
+        }
+        // A node kept before keeps its number.
+        let kept = self.unsaved_at(address);
         let mut saved = self.saved.borrow_mut();
         let summary = match saved.iter().position(|(a, _)| a == address) {
             Some(index) => saved[index].1.clone(),
             None => {
+                let listed = LISTED
+                    .iter()
+                    .chain(ANSWERS.iter())
+                    .find(|node| node.address == address.as_str());
                 let summary = PeerSummary {
-                    id: FIRST_SAVED + saved.len() as PeerId,
+                    id: kept.unwrap_or(FIRST_SAVED + saved.len() as PeerId),
                     avatar: member.sender.avatar.clone(),
                     name: s(&member.sender.name),
-                    hops: None,
-                    signal: None,
+                    hops: listed.map(|node| node.hops),
+                    signal: listed.and_then(|node| node.signal),
                     heard: member.heard.clone(),
+                    saved: true,
+                    answered: false,
                 };
                 saved.push((address.clone(), summary.clone())).ok()?;
                 summary
@@ -4617,7 +5892,16 @@ impl Node for Store {
         drop(saved);
         self.forgotten.borrow_mut().retain(|p| *p != summary.id);
         self.queue(NodeEvent::PeerChanged(summary.id));
+        if kept.is_some() {
+            self.queue(NodeEvent::HeardChanged);
+        }
         Some(summary)
+    }
+
+    fn save_kept_peer(&self, peer: PeerId) {
+        if let Some((_, member)) = self.kept_member(peer) {
+            _ = self.save_peer(&member);
+        }
     }
 
     fn details(&self, chat: ChatId, message: MessageId) -> Option<Details> {
@@ -4704,6 +5988,7 @@ pub fn state(store: &'static Store, board: &'static Board) -> State {
         companion: false,
         silent: false,
         battery_low: false,
+        limits_open: false,
     };
     state.battery = BatteryReading {
         percent: Some(64),
@@ -4718,6 +6003,7 @@ pub fn state(store: &'static Store, board: &'static Board) -> State {
             minutes_to_empty: Some(489),
             minutes_to_full: None,
             temperature_dk: None,
+            average_drain_ma: Some(148),
         }),
     };
     state.links = Links {
@@ -4737,7 +6023,7 @@ pub fn state(store: &'static Store, board: &'static Board) -> State {
             receiver: Some("u-blox MIA-M10Q"),
         },
     };
-    state.keyboard_firmware = Some(KeyboardFirmware::Umsh { major: 1, minor: 1 });
+    state.keyboard_firmware = Some(KeyboardFirmware::Umsh { major: 1, minor: 3 });
     state.set_wall_time(Some(store.time()));
     state.reload();
     state.focus_list();
@@ -4749,6 +6035,27 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    /// How far apart two colors are: their channels' differences, summed.
+    fn apart(a: u32, b: u32) -> u32 {
+        (0..3)
+            .map(|i| ((a >> (8 * i)) & 0xff).abs_diff((b >> (8 * i)) & 0xff))
+            .sum()
+    }
+
+    #[test]
+    fn the_device_that_asks_first_stands_apart_by_color() {
+        let (_, first) = MEET_HEARD[0];
+        for other in OWN
+            .into_iter()
+            .chain(MEET_BASE.map(|(_, _, color, _)| color))
+        {
+            assert!(apart(first, other) >= 96, "{first:06X} and {other:06X}");
+        }
+        for (_, color) in MEET_HEARD {
+            assert!(!OWN.contains(&color), "{color:06X}");
+        }
+    }
 
     fn store() -> &'static Store {
         std::boxed::Box::leak(std::boxed::Box::new(
@@ -4920,9 +6227,9 @@ mod tests {
         assert!(store.latest_sent(LONG).is_some());
     }
 
-    /// Without it, the public channel holds its own message.
+    /// Without it, the Public group holds its own message.
     #[test]
-    fn the_public_channel_is_short_without_it() {
+    fn the_public_group_is_short_without_it() {
         let store = std::boxed::Box::leak(std::boxed::Box::new(Store::new(&std::alloc::System)));
         assert_eq!(store.rows(LONG), 1);
         assert_eq!(store.row_id(LONG, 0), Some(mockup_id(LONG, 0)));

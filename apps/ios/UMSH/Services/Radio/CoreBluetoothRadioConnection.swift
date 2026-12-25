@@ -41,6 +41,11 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
         /// or stopped after exhausting fault recovery. Reconciled whenever
         /// Bluetooth becomes usable; never inferred from a stale UI snapshot.
         static let shouldAutoConnect = "radio.shouldAutoConnect"
+        /// The radio a ULCP session last attached to. Its notifications sit
+        /// behind encryption, so an attach proves the bond: a setup step
+        /// that stalls on this radio is a degraded link, never a pairing
+        /// prompt left unanswered.
+        static let attachedUUID = "radio.attachedUUID"
         /// Legacy key (pre state-machine). Migrated into `connectedUUID` +
         /// `shouldAutoConnect` once, at init.
         static let lastAttachedPeripheral = "radio.lastAttachedPeripheral"
@@ -688,6 +693,7 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
         restoredPeripherals.removeAll()
         clearPeripheral()
         defaults.removeObject(forKey: PreferenceKey.connectedUUID)
+        defaults.removeObject(forKey: PreferenceKey.attachedUUID)
         intentionalDisconnect = false
         reportTransport(.idle, name: nil)
     }
@@ -1170,7 +1176,11 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
     func linkSend(frame: Data, rawTransactionID: UInt8?) {
         guard !faultReported else { return }
         guard linkIsReady, let peripheral else {
-            if lifecycle.phase == .ready {
+            // A link that dropped, or a Bluetooth that went off, reports
+            // that itself, and the session ends with it. Only a link still
+            // up that cannot carry the frame is a fault.
+            if lifecycle.phase == .ready, central?.state == .poweredOn,
+               self.peripheral?.state == .connected {
                 fault(RadioTransportProblem.linkLost.problem)
             }
             return
@@ -1228,6 +1238,7 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
     func linkDidAttach() {
         guard linkIsReady, !intentionalDisconnect, let peripheral else { return }
         rememberConnected(peripheral.identifier)
+        defaults.set(peripheral.identifier.uuidString, forKey: PreferenceKey.attachedUUID)
     }
 
     func linkDidReportName(_ name: String) {
@@ -1241,6 +1252,7 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
     func linkAbandonBinding() {
         shouldAutoConnect = false
         defaults.removeObject(forKey: PreferenceKey.connectedUUID)
+        defaults.removeObject(forKey: PreferenceKey.attachedUUID)
     }
 
     func linkDidEnterDfu() {
@@ -1277,23 +1289,53 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
         peripheral.discoverServices([UUIDs.service])
     }
 
+    /// A step of the attach failed before the link could carry frames.
+    ///
+    /// On a radio this phone has attached to before, a step that timed out
+    /// or failed at the link layer is the link degrading (the radio at the
+    /// edge of range, still connected but not answering), and is handled
+    /// as the lost link it is: torn down and sought again, without charging
+    /// the driver's fault budget. Anything else, and anything during a
+    /// first pairing, where a stalled step is a passkey nobody entered, is
+    /// a fault.
+    private func setupFailed(_ problem: MobileRadioProblem, linkFailure: Bool) {
+        guard linkFailure, !faultReported, linkCanReconnect, linkIsBoundRadio,
+              let peripheral,
+              peripheral.identifier.uuidString
+                == defaults.string(forKey: PreferenceKey.attachedUUID),
+              lifecycle.phase != .ready, lifecycle.phase != .disconnecting
+        else {
+            fault(problem)
+            return
+        }
+        Self.logger.notice(
+            "attach stalled on a degraded link; reconnecting \(peripheral.identifier, privacy: .public)"
+        )
+        // A reconnect, not a disconnect: nothing has gone wrong that the
+        // user needs to see.
+        beginDisconnect(retrying: true, reporting: .reconnecting)
+    }
+
     private func armGattDeadline() {
         guard let seconds = lifecycle.deadlineSeconds else { return }
         let ticket = lifecycle.ticket
         bluetoothQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.lifecycle.ticket == ticket else { return }
             Self.logger.error("GATT deadline: generation=\(ticket.generation) phase=\(String(describing: ticket.phase), privacy: .public)")
-            self.fault(RadioTransportProblem.attachmentIncomplete.problem)
+            self.setupFailed(RadioTransportProblem.attachmentIncomplete.problem, linkFailure: true)
         }
     }
 
-    private func beginDisconnect(retrying: Bool) {
+    private func beginDisconnect(retrying: Bool, reporting: MobileRadioTransportPhase? = nil) {
         retryAfterDisconnect = retrying
         lifecycle.retire()
         Self.logger.notice("Retiring BLE attachment generation=\(self.lifecycle.generation) retry=\(retrying)")
         // Giving up after a fault, the failure is the fault's own and shows
         // now, not after the disconnect completes.
-        reportTransport(givingUpAfterFault ? .failed : .disconnecting, name: displayName(for: peripheral))
+        reportTransport(
+            reporting ?? (givingUpAfterFault ? .failed : .disconnecting),
+            name: displayName(for: peripheral)
+        )
         frameIn = nil
         frameOut = nil
         ulcpService = nil
@@ -1354,10 +1396,11 @@ final class CoreBluetoothRadioConnection: RadioDriverAdapter, RadioConnection, U
         dispatchPrecondition(condition: .onQueue(bluetoothQueue))
         guard self.peripheral === peripheral, central?.state == .poweredOn,
               lifecycle.acceptsGatt, !faultReported else { return false }
-        guard peripheral.state == .connected else {
-            fault(RadioTransportProblem.linkLost.problem)
-            return false
-        }
+        // The link went before this callback arrived. Its disconnect is
+        // on the way, and reconnects as any lost link does; a fault here
+        // would charge an ordinary loss of the link to the fault budget.
+        // The attach deadline still stands if the disconnect never comes.
+        guard peripheral.state == .connected else { return false }
         return true
     }
 
@@ -1550,10 +1593,12 @@ extension CoreBluetoothRadioConnection: CBCentralManagerDelegate {
         guard self.peripheral === peripheral else { return }
         if lifecycle.phase == .disconnecting { finishDisconnect(); return }
         if shouldAutoConnect,
-           error.map({ !BluetoothErrorText.isPairingFailure($0) }) ?? true {
+           error.map({ !BluetoothErrorText.refusesReconnection($0) }) ?? true {
             // A transient failure of the standing connection request; iOS
             // does not retry a failed request on its own, so re-arm it and
-            // keep waiting for the radio.
+            // keep waiting for the radio. It is the transport's own retry,
+            // and spends none of the driver's fault budget: a radio at the
+            // edge of range fails here as often as it likes.
             clearPeripheral()
             reportTransport(
                 .waitingForRadio,
@@ -1639,7 +1684,7 @@ extension CoreBluetoothRadioConnection: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
         guard acceptsGatt(peripheral), lifecycle.phase == .services else { return }
         if let error {
-            fault(.system(error))
+            setupFailed(.system(error), linkFailure: BluetoothErrorText.isLinkFailure(error))
             return
         }
         guard let service = peripheral.services?.first(where: { $0.uuid == UUIDs.service }) else {
@@ -1660,7 +1705,7 @@ extension CoreBluetoothRadioConnection: CBPeripheralDelegate {
         guard acceptsGatt(peripheral), lifecycle.phase == .characteristics,
               service === ulcpService else { return }
         if let error {
-            fault(.system(error))
+            setupFailed(.system(error), linkFailure: BluetoothErrorText.isLinkFailure(error))
             return
         }
         frameIn = service.characteristics?.first(where: { $0.uuid == UUIDs.frameIn })
@@ -1688,7 +1733,7 @@ extension CoreBluetoothRadioConnection: CBPeripheralDelegate {
         guard acceptsGatt(peripheral), characteristic === frameOut,
               lifecycle.phase == .subscribing || lifecycle.phase == .ready else { return }
         if let error {
-            fault(.system(error))
+            setupFailed(.system(error), linkFailure: BluetoothErrorText.isLinkFailure(error))
             return
         }
         guard characteristic.isNotifying else {

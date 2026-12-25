@@ -31,7 +31,7 @@ impl Platform for ThinknodeM6Platform {
 }
 
 /// Default-capacity MAC coordinator: 2 identities (1 long-term + 1 PFS
-/// ephemeral session), 8 peers, 4 channels, 4 pending ACKs, 8 TX queue
+/// ephemeral session), 8 peers, 4 groups, 4 pending ACKs, 8 TX queue
 /// slots, 255-byte frame buffer, 32-entry dup cache. (Matches the other
 /// nRF52840 boards.)
 pub type ThinknodeM6Mac = umsh_mac::Mac<ThinknodeM6Platform, 2, 8, 4, 4, 8, 255, 32>;

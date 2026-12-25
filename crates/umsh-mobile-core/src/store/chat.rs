@@ -33,14 +33,15 @@ use rusqlite::{Connection, OptionalExtension, named_params, params};
 use umsh_text::MessageType;
 
 use crate::mobile_chat::{
-    CHANNEL_ADDRESS_PREFIX, MobileChatAliasRecord, MobileChatArchiveDeleteRecord,
+    GROUP_ADDRESS_PREFIX, MobileChatAliasRecord, MobileChatArchiveDeleteRecord,
     MobileChatArchiveLookupRecord, MobileChatArchiveRecord, MobileChatCheckpointRecord,
     MobileChatComposeBatchRecord, MobileChatDeliveryRecord, MobileChatDeliveryState,
-    MobileChatDirection, MobileChatMutationKind, MobileChatMutationRecord, MobileChatPresence,
+    MobileChatDirection, MobileChatMutationKind, MobileChatMutationRecord,
+    MobileChatPartsRequestRecord, MobileChatPartsRequestState, MobileChatPresence,
     MobileChatRepeatRecord, MobileChatResendRecord, MobileChatSenderResolutionRecord,
 };
 
-use super::{MobileAppStore, MobileStoreError};
+use super::{MobileAppStore, MobileStoreError, gaps};
 
 /// One stored message's durable identity: the engine handle that wrote it,
 /// under the decimal string of its facade session.
@@ -233,7 +234,7 @@ impl MobileAppStore {
     /// issues new session IDs, so no evidence can ever arrive for them. One
     /// still `pending` never went out: `undelivered`. A direct one that
     /// reached `sent` went on the air and may have arrived, but its
-    /// acknowledgment can no longer be heard: `failed`. A channel message's
+    /// acknowledgment can no longer be heard: `failed`. A group message's
     /// `sent` is already its last word.
     pub fn settle_interrupted_deliveries(
         &self,
@@ -249,7 +250,7 @@ impl MobileAppStore {
                     delivery_state = 'pending'
                     OR (delivery_state = 'sent' AND conversation_address NOT LIKE ?)
                 )",
-            params![owner_identity_id, format!("{CHANNEL_ADDRESS_PREFIX}%")],
+            params![owner_identity_id, format!("{GROUP_ADDRESS_PREFIX}%")],
         )?;
         Ok(())
     }
@@ -284,6 +285,18 @@ impl MobileAppStore {
             }
             Ok(())
         })
+    }
+
+    /// Stop awaiting the missing parts of every message of the identity
+    /// that came in part: what a past session awaited, or asked for, never
+    /// comes once the session is gone.
+    pub(crate) fn settle_parts(&self, owner_identity_id: &str) -> Result<(), MobileStoreError> {
+        self.connection().execute(
+            "UPDATE chat_message SET finalized = 1
+            WHERE owner_identity_id = ? AND complete = 0 AND finalized = 0",
+            params![owner_identity_id],
+        )?;
+        Ok(())
     }
 
     /// What a resend of one of our messages puts back on the air: its
@@ -429,7 +442,9 @@ impl MobileAppStore {
                         mutation.direction == Some(MobileChatDirection::Outbound)
                     }
                     MobileChatMutationKind::Edit => true,
-                    MobileChatMutationKind::UpdateBody | MobileChatMutationKind::Delete => false,
+                    MobileChatMutationKind::UpdateBody
+                    | MobileChatMutationKind::Delete
+                    | MobileChatMutationKind::Placeholder => false,
                 };
                 if !applies {
                     continue;
@@ -459,11 +474,17 @@ pub(super) fn conversation_address_for_message(
     session_id: u64,
     handle: u32,
 ) -> Result<Option<String>, MobileStoreError> {
+    let target = aliased(
+        connection,
+        owner_identity_id,
+        &session_id.to_string(),
+        handle,
+    )?;
     Ok(connection
         .query_row(
             "SELECT conversation_address FROM chat_message
             WHERE owner_identity_id = ? AND session_id = ? AND handle = ?",
-            params![owner_identity_id, session_id.to_string(), handle],
+            params![owner_identity_id, target.0, target.1],
             |row| row.get(0),
         )
         .optional()?)
@@ -513,7 +534,7 @@ pub(super) fn chat_notification_target(
 /// lands on a message this phone sent.
 ///
 /// Reactions to someone else's message are somebody else's business: in
-/// a channel they would ping every member for every tapback. A
+/// a group they would ping every member for every tapback. A
 /// withdrawal carries an empty body and is not an event to announce.
 pub(super) fn chat_reaction_notification_target(
     connection: &Connection,
@@ -572,9 +593,10 @@ pub(super) fn apply_sender_resolution(
 }
 
 /// Apply what the engine reported, in one transaction, and return the
-/// mutations that materialized a new message row: an edit whose
-/// original this phone never stored arrives as content rather than a
-/// revision (see `materialize_orphan_edit`). The engine could not flag
+/// mutations that brought a message nobody had seen, each naming the row
+/// it is in: an edit whose original this phone never stored arrives as
+/// content rather than a revision (see `materialize_orphan_edit`), and so
+/// does one that fills the gap its original left. The engine could not flag
 /// those `notify`, since only the store knows the original was missing;
 /// the caller treats them as the arrivals they are.
 ///
@@ -596,14 +618,18 @@ pub(super) fn apply_mutations(
 ) -> Result<Vec<MobileChatMutationRecord>, MobileStoreError> {
     let mut materialized = Vec::new();
     for mutation in mutations {
-        if apply_mutation(
+        if let Some((session_id, handle)) = apply_mutation(
             transaction,
             owner_identity_id,
             mutation,
             silent_tests_in,
             now_ms,
         )? {
-            materialized.push(mutation.clone());
+            materialized.push(MobileChatMutationRecord {
+                session_id,
+                handle,
+                ..mutation.clone()
+            });
         }
     }
     Ok(materialized)
@@ -947,15 +973,19 @@ fn upsert_archive(
     Ok(())
 }
 
-/// Apply one mutation. Returns whether it materialized a new message row
-/// instead of revising one (see [`materialize_orphan_edit`]).
+/// A message row's session and handle.
+type RowKey = (u64, u32);
+
+/// Apply one mutation. Returns the row it brought a message to that nobody
+/// had seen, where the engine took it for a revision (see
+/// [`revise_message`]).
 fn apply_mutation(
     connection: &Connection,
     owner_identity_id: &str,
     mutation: &MobileChatMutationRecord,
     silent_tests_in: Option<&str>,
     now_ms: i64,
-) -> Result<bool, MobileStoreError> {
+) -> Result<Option<RowKey>, MobileStoreError> {
     let session_id = mutation.session_id.to_string();
     // The ledger moves only forward, so a revision already applied, or an
     // older one arriving late, stops here and writes nothing else.
@@ -973,7 +1003,7 @@ fn apply_mutation(
         ],
     )? > 0;
     if !advanced {
-        return Ok(false);
+        return Ok(None);
     }
     match mutation.kind {
         MobileChatMutationKind::Insert => insert_message(
@@ -984,7 +1014,7 @@ fn apply_mutation(
             silent_tests_in,
             now_ms,
         )
-        .map(|()| false),
+        .map(|()| None),
         MobileChatMutationKind::UpdateBody => update_body(
             connection,
             owner_identity_id,
@@ -992,9 +1022,23 @@ fn apply_mutation(
             mutation,
             silent_tests_in,
         )
-        .map(|()| false),
+        .map(|()| None),
         MobileChatMutationKind::Edit | MobileChatMutationKind::Delete => {
             revise_message(connection, owner_identity_id, &session_id, mutation, now_ms)
+        }
+        MobileChatMutationKind::Placeholder => {
+            connection.execute(
+                "UPDATE chat_message SET presence = ?
+                WHERE owner_identity_id = ? AND session_id = ? AND handle = ?
+                    AND presence <> 0",
+                params![
+                    presence_code(mutation.presence),
+                    owner_identity_id,
+                    session_id,
+                    mutation.handle
+                ],
+            )?;
+            Ok(None)
         }
     }
 }
@@ -1048,7 +1092,7 @@ fn insert_message(
             owner_identity_id, session_id, handle, conversation_address, sender_address,
             direction, message_type, wire_id, epoch, client_token,
             sender_handle, regarding_handle, background_color, text_color, body,
-            complete, present_fragments, fragment_count, finalized,
+            complete, present_fragments, fragment_count, finalized, gaps,
             delivery_state, deleted, created_at_ms, presence, received_late,
             sender_hint, rx_rssi_dbm, rx_snr_cb, rx_lqi, rx_hop_count,
             rx_route_hints, rx_source_authenticated,
@@ -1060,7 +1104,7 @@ fn insert_message(
             :owner_identity_id, :session_id, :handle, :conversation_address, :sender_address,
             :direction, :message_type, :wire_id, :epoch, :client_token,
             :sender_handle, :regarding_handle, :background_color, :text_color, :body,
-            :complete, :present_fragments, :fragment_count, :finalized,
+            :complete, :present_fragments, :fragment_count, :finalized, :gaps,
             :delivery_state, 0, :created_at_ms, :presence, :received_late,
             :sender_hint, :rx_rssi_dbm, :rx_snr_cb, :rx_lqi, :rx_hop_count,
             :rx_route_hints, :rx_source_authenticated,
@@ -1075,6 +1119,7 @@ fn insert_message(
             present_fragments = excluded.present_fragments,
             fragment_count = excluded.fragment_count,
             finalized = excluded.finalized,
+            gaps = excluded.gaps,
             message_type = excluded.message_type,
             sender_handle = excluded.sender_handle,
             background_color = excluded.background_color,
@@ -1132,6 +1177,7 @@ fn insert_message(
             ":present_fragments": mutation.present_fragments,
             ":fragment_count": mutation.fragment_count,
             ":finalized": mutation.finalized,
+            ":gaps": gaps::column(&mutation.gaps),
             ":delivery_state": outbound.then_some(MobileStoredChatDeliveryState::Pending.as_str()),
             ":created_at_ms": now_ms - buffered_age_ms,
             ":presence": presence_code(mutation.presence),
@@ -1156,7 +1202,7 @@ fn insert_message(
         },
     )?;
     // A reaction or a reply can outrun the message it is about: repaired
-    // gaps and channel-group reordering both do it. Whenever a real message
+    // gaps and Group Chat reordering both do it. Whenever a real message
     // lands, adopt whatever was already waiting on it.
     if !is_reaction && let Some(wire_id) = mutation.wire_id {
         bind_pending_regarding(
@@ -1192,6 +1238,51 @@ pub(super) fn apply_aliases(
                 alias.target_handle
             ],
         )?;
+    }
+    Ok(())
+}
+
+/// Note which messages' missing parts are awaited again, and which no
+/// longer are. A message here whole by now is left alone.
+pub(super) fn apply_parts_requests(
+    connection: &Connection,
+    owner_identity_id: &str,
+    requests: &[MobileChatPartsRequestRecord],
+) -> Result<(), MobileStoreError> {
+    for request in requests {
+        let (session_id, handle) = aliased(
+            connection,
+            owner_identity_id,
+            &request.session_id.to_string(),
+            request.handle,
+        )?;
+        connection.execute(
+            "UPDATE chat_message SET finalized = ?
+            WHERE owner_identity_id = ? AND session_id = ? AND handle = ? AND complete = 0",
+            params![
+                request.state != MobileChatPartsRequestState::Asked,
+                owner_identity_id,
+                session_id,
+                handle
+            ],
+        )?;
+        if request.state == MobileChatPartsRequestState::Unavailable {
+            let row = (owner_identity_id, &session_id, handle);
+            let stored: Option<Option<Vec<u8>>> = connection
+                .query_row(
+                    "SELECT gaps FROM chat_message
+                    WHERE owner_identity_id = ? AND session_id = ? AND handle = ?",
+                    row,
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let gaps = gaps::column(&gaps::read(stored.flatten()).all_unavailable());
+            connection.execute(
+                "UPDATE chat_message SET gaps = ?4
+                WHERE owner_identity_id = ?1 AND session_id = ?2 AND handle = ?3",
+                params![owner_identity_id, session_id, handle, gaps],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1243,7 +1334,8 @@ fn update_body(
             rx_source_authenticated = COALESCE(?12, rx_source_authenticated),
             -- What completes in EMERGENCY's conversation, inbound, as a
             -- test message no one asked to hear of.
-            silent = MAX(silent, direction = 0 AND conversation_address IS ?13 AND ?14)
+            silent = MAX(silent, direction = 0 AND conversation_address IS ?13 AND ?14),
+            gaps = ?18
         WHERE owner_identity_id = ?15 AND session_id = ?16 AND handle = ?17
             AND deleted = 0",
         params![
@@ -1264,6 +1356,7 @@ fn update_body(
             owner_identity_id,
             session_id,
             handle,
+            gaps::column(&mutation.gaps),
         ],
     )?;
     Ok(())
@@ -1279,7 +1372,7 @@ fn revise_message(
     session_id: &str,
     mutation: &MobileChatMutationRecord,
     now_ms: i64,
-) -> Result<bool, MobileStoreError> {
+) -> Result<Option<RowKey>, MobileStoreError> {
     let is_edit = mutation.kind == MobileChatMutationKind::Edit;
     let body = if is_edit {
         mutation.body.as_deref().unwrap_or("")
@@ -1295,13 +1388,27 @@ fn revise_message(
         // engine memory). The edit carries the message's whole current
         // content, so it is kept as the message rather than thrown away. A
         // delete of nothing stays a no-op.
-        return materialize_orphan_edit(
+        return Ok(materialize_orphan_edit(
             connection,
             owner_identity_id,
             session_id,
             mutation,
             now_ms,
-        );
+        )?
+        .then_some((mutation.session_id, mutation.handle)));
+    };
+    let filled = if is_edit {
+        connection
+            .query_row(
+                "SELECT session_id, handle FROM chat_message
+                WHERE rowid = ? AND direction = 0 AND presence <> 0 AND deleted = 0",
+                [target],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .and_then(|(session_id, handle)| Some((session_id.parse().ok()?, handle)))
+    } else {
+        None
     };
     // The first edit of the sender's own message keeps its pre-edit text
     // (`body` on the right-hand side reads the row before this update), so
@@ -1312,6 +1419,9 @@ fn revise_message(
     // and is not marked as an edit: that is the shape a resend takes on the
     // wire, and there is no earlier version for anyone to go back to.
     //
+    // An edit carries the whole message, whatever of the original came:
+    // one of a message that never did fills the gap left for it.
+    //
     // An edit of ours says whether what the message now reads went under a
     // session with forward secrecy.
     connection.execute(
@@ -1319,8 +1429,10 @@ fn revise_message(
             original_body = CASE WHEN ?1 = 1 AND direction = 1 AND body <> ?2
                 THEN COALESCE(original_body, body)
                 ELSE original_body END,
-            body = ?2, deleted = ?3,
+            body = ?2, deleted = ?3, complete = 1, gaps = NULL,
             edited = MAX(edited, CASE WHEN ?1 = 1 AND body <> ?2 THEN 1 ELSE 0 END),
+            received_late = MAX(received_late, ?1 = 1 AND presence <> 0),
+            presence = CASE WHEN ?1 = 1 THEN 0 ELSE presence END,
             forward_secret = COALESCE(?4, forward_secret)
         WHERE rowid = ?5",
         params![is_edit, body, !is_edit, mutation.forward_secret, target],
@@ -1336,7 +1448,7 @@ fn revise_message(
             false,
         )?;
     }
-    Ok(false)
+    Ok(filled)
 }
 
 /// Store an inbound edit whose original this phone never had as the
@@ -1354,7 +1466,8 @@ fn revise_message(
 ///
 /// Inbound originals only: an unresolved edit of one of our own messages
 /// describes a message this identity never sent, and is dropped. An empty
-/// body has nothing to keep.
+/// body has nothing to keep, and neither has an edit from a sender the
+/// identity has not accepted.
 fn materialize_orphan_edit(
     connection: &Connection,
     owner_identity_id: &str,
@@ -1376,6 +1489,11 @@ fn materialize_orphan_edit(
     ) else {
         return Ok(false);
     };
+    // From a sender no one accepted, it would bring back what a deleted
+    // or evicted request held.
+    if !super::requests::accepts_address(connection, owner_identity_id, address)? {
+        return Ok(false);
+    }
     let sender_hint = nullable_blob(mutation.original_sender_hint.as_deref());
     let inserted = connection.execute(
         "INSERT OR IGNORE INTO chat_message (
@@ -1442,22 +1560,15 @@ fn edit_target_rowid(
     ) else {
         return Ok(None);
     };
-    Ok(connection
-        .query_row(
-            "SELECT rowid FROM chat_message
-            WHERE owner_identity_id = ? AND conversation_address = ?
-                AND direction = ? AND wire_id = ?
-            ORDER BY epoch DESC, created_at_ms DESC, rowid DESC
-            LIMIT 1",
-            params![
-                owner_identity_id,
-                address,
-                direction_code(direction),
-                wire_id
-            ],
-            |row| row.get(0),
-        )
-        .optional()?)
+    wire_target_row(
+        connection,
+        owner_identity_id,
+        address,
+        direction,
+        wire_id,
+        nullable_blob(mutation.original_sender_hint.as_deref()),
+        |row| row.get(0),
+    )
 }
 
 /// Aim an outbound message's delivery pointer at a new transmission of it:
@@ -1710,41 +1821,50 @@ fn resolve_regarding_target(
     else {
         return Ok(None);
     };
-    let found = regarding_target_row(
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok(MobileStoredChatMessageRefRecord {
+            session_id: row.get(1)?,
+            handle: row.get(2)?,
+        })
+    };
+    let found = wire_target_row(
         connection,
         owner_identity_id,
         conversation_address,
         direction,
         wire_id,
         nullable_blob(mutation.regarding_sender_hint.as_deref()),
+        read,
     )?;
     if found.is_some() || direction != MobileChatDirection::Outbound {
         return Ok(found);
     }
-    regarding_target_row(
+    wire_target_row(
         connection,
         owner_identity_id,
         conversation_address,
         MobileChatDirection::Inbound,
         wire_id,
         None,
+        read,
     )
 }
 
 /// The newest non-reaction row holding `wire_id` on one stream.
-fn regarding_target_row(
+fn wire_target_row<T>(
     connection: &Connection,
     owner_identity_id: &str,
     conversation_address: &str,
     direction: MobileChatDirection,
     wire_id: u8,
     sender_hint: Option<&[u8]>,
-) -> Result<Option<MobileStoredChatMessageRefRecord>, MobileStoreError> {
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>, MobileStoreError> {
     // `IS` rather than `=`, so a conversation without hints (every direct
     // one, and our own side of a group) matches NULL against NULL.
     Ok(connection
         .query_row(
-            "SELECT session_id, handle FROM chat_message
+            "SELECT rowid, session_id, handle FROM chat_message
             WHERE owner_identity_id = ? AND conversation_address = ?
                 AND direction = ? AND wire_id = ? AND is_reaction = 0
                 AND sender_hint IS ?
@@ -1757,12 +1877,7 @@ fn regarding_target_row(
                 wire_id,
                 sender_hint
             ],
-            |row| {
-                Ok(MobileStoredChatMessageRefRecord {
-                    session_id: row.get(0)?,
-                    handle: row.get(1)?,
-                })
-            },
+            read,
         )
         .optional()?)
 }

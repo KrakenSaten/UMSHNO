@@ -35,6 +35,9 @@ struct PeerSummary: Identifiable, Hashable, Sendable {
     /// Whether a one-shot watch is armed: the next thing that moves
     /// `lastHeard` also raises a notification and clears this.
     var notifyWhenHeard: Bool = false
+    /// Whether Automatic PFS is on: every direct message to this node goes
+    /// under PFS.
+    var autoPfs: Bool = false
     /// Whether this node plausibly forwards other nodes' traffic, by the
     /// core's rule. An advertisement is the node's own claim, not proof.
     /// `false` for a summary built here rather than read from the core.
@@ -109,6 +112,69 @@ struct PeerSummary: Identifiable, Hashable, Sendable {
         }
         if identity.canonicalAddress.hasPrefix(query) { return true }
         return identity.hint.text.range(of: query, options: .caseInsensitive) != nil
+    }
+}
+
+extension PeerSummary {
+    /// A node this phone holds no record of, as an ordinary node, so it can
+    /// be listed and opens the same page. Nothing is stored behind it.
+    static func unrecorded(
+        _ identity: MeshPublicIdentity,
+        advertisedIdentity: MeshNodeIdentity? = nil
+    ) -> PeerSummary {
+        PeerSummary(
+            id: 0,
+            identity: identity,
+            alias: nil,
+            advertisedName: advertisedIdentity?.name.flatMap { $0.isEmpty ? nil : $0 },
+            systemRole: nil,
+            storedRole: .unknown,
+            advertisedIdentity: advertisedIdentity,
+            isSaved: false
+        )
+    }
+
+    /// Neither saved nor ever heard to name itself: a list has nothing to
+    /// call it.
+    var isUnknown: Bool {
+        !isSaved && !isUlcpDevice && alias == nil && advertisedName == nil
+    }
+
+    /// What a list that can hold strangers calls this node.
+    var listName: String {
+        isUnknown
+            ? String(localized: "Unknown node", comment: "A node this phone has neither saved nor heard a name from.")
+            : displayName
+    }
+
+    /// When this node was last heard, as part of a row's second line.
+    var lastHeardLabel: String? {
+        lastHeard.map {
+            let age = AgePresentation.text(since: $0)
+            return String(localized: "heard \(age)", comment: "When a node was last heard. The placeholder is an age, such as 5 min. ago or just now.")
+        }
+    }
+
+    /// The node's role, then when it was last heard, as a row's second
+    /// line; whichever of them is known.
+    var roleAndLastHeard: String? {
+        guard let roleLabel else { return lastHeardLabel }
+        guard let lastHeardLabel else { return roleLabel }
+        return String(
+            localized: "\(roleLabel) · \(lastHeardLabel)",
+            comment: "A node row's second line: its role, then when it was last heard, such as “Repeater · heard 5 min. ago”."
+        )
+    }
+
+    /// Named nodes by name, then the nameless by address.
+    static func precedesByName(_ first: PeerSummary, _ second: PeerSummary) -> Bool {
+        let (firstIsNamed, secondIsNamed) = (!first.isUnknown, !second.isUnknown)
+        guard firstIsNamed == secondIsNamed else { return firstIsNamed }
+        if firstIsNamed {
+            let order = first.displayName.localizedCaseInsensitiveCompare(second.displayName)
+            if order != .orderedSame { return order == .orderedAscending }
+        }
+        return first.identity.canonicalAddress < second.identity.canonicalAddress
     }
 }
 
@@ -285,7 +351,7 @@ struct DirectConversationSummary: Identifiable, Hashable, Sendable {
     /// Whether this conversation may raise a notification—on the phone, and
     /// on a companion radio holding its messages while the phone is away.
     ///
-    /// Defaults on, where a channel's defaults off: a message addressed to you
+    /// Defaults on, where a group's defaults off: a message addressed to you
     /// is worth interrupting for before you have said so.
     var notificationsEnabled: Bool = true
     /// Bumped whenever this conversation's stored messages change, so an open
@@ -301,12 +367,12 @@ struct DirectConversationSummary: Identifiable, Hashable, Sendable {
     var conversationAddress: String { peer.identity.canonicalAddress }
 }
 
-/// A channel's group conversation. Everyone holding the key is a participant,
+/// A Group Chat. Everyone holding the key is a participant,
 /// so there is no peer on the other end—only members, who are known by the
 /// hint their messages claim until their full address is learned.
-struct ChannelConversationSummary: Identifiable, Hashable, Sendable {
+struct GroupConversationSummary: Identifiable, Hashable, Sendable {
     let id: Int64
-    let channel: ChannelSummary
+    let group: GroupSummary
     let conversationAddress: String
     var draftText: String
     var lastMessage: ConversationPreviewMessage?
@@ -322,58 +388,58 @@ struct ChannelConversationSummary: Identifiable, Hashable, Sendable {
 }
 
 /// One row of the conversations list, whichever kind it is. The list mixes
-/// both and orders them together: a channel with newer traffic belongs above
+/// both and orders them together: a group with newer traffic belongs above
 /// a quiet direct chat.
 enum ConversationListItem: Identifiable, Hashable, Sendable {
     case direct(DirectConversationSummary)
-    case channel(ChannelConversationSummary)
+    case group(GroupConversationSummary)
 
     var id: String {
         switch self {
         case let .direct(conversation): "direct:\(conversation.id)"
-        case let .channel(conversation): "channel:\(conversation.id)"
+        case let .group(conversation): "group:\(conversation.id)"
         }
     }
 
     var title: String {
         switch self {
         case let .direct(conversation): conversation.peer.displayName
-        case let .channel(conversation): conversation.channel.title
+        case let .group(conversation): conversation.group.title
         }
     }
 
     var lastMessage: ConversationPreviewMessage? {
         switch self {
         case let .direct(conversation): conversation.lastMessage
-        case let .channel(conversation): conversation.lastMessage
+        case let .group(conversation): conversation.lastMessage
         }
     }
 
     var messageRevision: Int {
         switch self {
         case let .direct(conversation): conversation.messageRevision
-        case let .channel(conversation): conversation.messageRevision
+        case let .group(conversation): conversation.messageRevision
         }
     }
 
     var draftText: String {
         switch self {
         case let .direct(conversation): conversation.draftText
-        case let .channel(conversation): conversation.draftText
+        case let .group(conversation): conversation.draftText
         }
     }
 
     var unreadCount: Int {
         switch self {
         case let .direct(conversation): conversation.unreadCount
-        case let .channel(conversation): conversation.unreadCount
+        case let .group(conversation): conversation.unreadCount
         }
     }
 
     var conversationAddress: String {
         switch self {
         case let .direct(conversation): conversation.conversationAddress
-        case let .channel(conversation): conversation.conversationAddress
+        case let .group(conversation): conversation.conversationAddress
         }
     }
 
@@ -383,7 +449,7 @@ enum ConversationListItem: Identifiable, Hashable, Sendable {
     var lastActivityMilliseconds: Int64 {
         let created = switch self {
         case let .direct(conversation): conversation.createdAtMilliseconds
-        case let .channel(conversation): conversation.createdAtMilliseconds
+        case let .group(conversation): conversation.createdAtMilliseconds
         }
         return max(lastMessage?.createdAtMilliseconds ?? 0, created)
     }
@@ -484,6 +550,9 @@ struct ChatMessageSummary: Identifiable, Hashable, Sendable {
     var reply: MessageQuote? = nil
     /// The repeaters heard carrying an outbound message, once it is sent.
     var repeats: MessageRepeats? = nil
+    /// The body taken apart where it is missing some of itself; empty when it
+    /// is drawn as it is. Text and gaps always alternate.
+    var pieces: [MessagePiece] = []
 
     /// The reaction this user has on this message, if any: what the picker
     /// shows as chosen. Whether a tap withdraws it is the core's to decide
@@ -501,8 +570,9 @@ struct ChatMessageSummary: Identifiable, Hashable, Sendable {
     }
 
     /// Until when this message, one of ours not deleted, may be edited or
-    /// resent as itself, as the core reports it; nil for any other. Past
-    /// it, ``actions`` is out of date and the row is read again.
+    /// resent as itself, or one that came in part may be asked for the rest
+    /// of, as the core reports it; nil for any other. Past it, ``actions``
+    /// is out of date and the row is read again.
     var reviseUntilMilliseconds: Int64? = nil
     /// What the row offers, as the core decided when it was read.
     var actions = MessageActions()
@@ -539,6 +609,28 @@ struct MessageActions: Hashable, Sendable {
     var requestMissing = false
     /// A message that came in part, whose missing parts may be asked for.
     var requestParts = false
+}
+
+/// A stretch of a message that came in part.
+enum MessagePiece: Hashable, Sendable {
+    case text(String)
+    case gap(MessageGap)
+
+    var text: String? {
+        if case let .text(text) = self { return text }
+        return nil
+    }
+}
+
+/// How a run of missing parts stands.
+enum MessageGap: Hashable, Sendable {
+    /// Still arriving, or asked for.
+    case coming
+    /// It did not come, and may be asked for while
+    /// ``MessageActions/requestParts`` says so.
+    case missing
+    /// Its sender no longer has it.
+    case unavailable
 }
 
 /// A reply's quote of the message it answers, as that message reads now.
@@ -635,6 +727,41 @@ enum ReactionEmoji {
     static func name(for glyph: String) -> String {
         names[glyph] ?? glyph
     }
+
+    /// Where the emoji lately picked are kept, newest first, between spaces.
+    static let recentKey = "chat.recentReactions"
+    /// How many of them the menu offers: with ⊕, as many as the palette.
+    private static let recentCount = 5
+
+    /// The emoji lately picked, from what is stored.
+    static func recent(from stored: String) -> [String] {
+        stored.split(separator: " ").map(String.init)
+    }
+
+    /// What to store once `emoji` is picked. The palette's own are always
+    /// offered, so they are not kept.
+    static func recent(_ stored: String, picking emoji: String) -> String {
+        guard !palette.contains(where: { $0.glyph == emoji }) else { return stored }
+        let others = recent(from: stored).filter { $0 != emoji }
+        return ([emoji] + others).prefix(recentCount).joined(separator: " ")
+    }
+
+    /// What fills the row until enough have been picked. Communicators draw
+    /// all of them.
+    private static let suggestions = ["🎉", "🙏", "👀", "🔥", "😢"]
+
+    /// The emoji to offer after the palette: those lately picked, and ours
+    /// when it is in neither, so the menu can always take it back. `filled`
+    /// makes up a whole row with suggestions.
+    static func recentChoices(_ recent: [String], mine: String?, filled: Bool) -> [String] {
+        let offered = filled
+            ? Array((recent + suggestions.filter { !recent.contains($0) }).prefix(recentCount))
+            : recent
+        guard let mine, !mine.isEmpty, !offered.contains(mine),
+              !palette.contains(where: { $0.glyph == mine })
+        else { return offered }
+        return Array(([mine] + offered).prefix(recentCount))
+    }
 }
 
 /// Words added to a conversation's stored draft from outside its composer:
@@ -669,9 +796,9 @@ struct ChatMessageActions: Sendable {
             comment: "Error when a draft cannot be stored."
         )))
     }
-    /// The conversation at this address is on screen: what it holds has been
-    /// seen.
-    var markRead: @Sendable (String) async -> Void = { _ in }
+    /// What the conversation at this address holds has been seen, through the
+    /// message created at this time in milliseconds.
+    var markRead: @Sendable (_ address: String, _ throughMilliseconds: Int64) async -> Void = { _, _ in }
     /// Send the composer's text, untrimmed as it stood when Send was
     /// pressed, under forward secrecy as the flag says the composer showed
     /// it.
@@ -692,6 +819,11 @@ struct ChatMessageActions: Sendable {
     /// React to a message with this reaction, or withdraw it if it is
     /// already this phone's, as the core finds the message when it sends.
     var toggleReaction: @Sendable (ConversationListItem, ChatMessageSummary, MobileReaction) async throws -> Void = { _, _, _ in
+        throw MobileAppError.NotRunning
+    }
+    /// React to a message with this reaction, in place of any of this
+    /// phone's already on it, even one that reads the same.
+    var react: @Sendable (ConversationListItem, ChatMessageSummary, MobileReaction) async throws -> Void = { _, _, _ in
         throw MobileAppError.NotRunning
     }
     /// Put a failed message back on the air, under forward secrecy or not,
@@ -735,28 +867,28 @@ struct ChatMessageActions: Sendable {
     }
 }
 
-/// Operations on a channel's group conversation, beyond sending. Bundled the
-/// same way the channel-management actions are.
-struct ChannelConversationActions: Sendable {
-    /// Open a channel's conversation, creating it if this is the first time.
-    let start: @Sendable (ChannelSummary) async throws -> ChannelConversationSummary
-    /// The channel conversation at `address`, as a join that opened it
+/// Operations on a Group Chat, beyond sending. Bundled the
+/// same way the group-management actions are.
+struct GroupConversationActions: Sendable {
+    /// Open a group's conversation, creating it if this is the first time.
+    let start: @Sendable (GroupSummary) async throws -> GroupConversationSummary
+    /// The group conversation at `address`, as a join that opened it
     /// returned it.
-    let conversation: @Sendable (String) async throws -> ChannelConversationSummary
-    /// Leave the group chat: the transcript goes, channel membership stays.
-    let delete: @Sendable (ChannelConversationSummary) async throws -> Void
+    let conversation: @Sendable (String) async throws -> GroupConversationSummary
+    /// Leave the group chat: the transcript goes, group membership stays.
+    let delete: @Sendable (GroupConversationSummary) async throws -> Void
     /// Ask a member known only by their hint to identify themselves.
-    let requestMemberIdentity: @Sendable (ChannelConversationSummary, Data) async throws -> Void
-    /// Turn this channel's banners on or off. The same setting the Channels
+    let requestMemberIdentity: @Sendable (GroupConversationSummary, Data) async throws -> Void
+    /// Turn this group's banners on or off. The same setting the Groups
     /// tab carries, reachable from the conversation it actually affects.
-    /// Unread counts are unaffected—muting silences banners, not the channel.
-    let setNotifications: @Sendable (ChannelSummary, Bool) async throws -> Void
+    /// Unread counts are unaffected—muting silences banners, not the group.
+    let setNotifications: @Sendable (GroupSummary, Bool) async throws -> Void
     /// Agree to the warning before sending on `EMERGENCY`. The core keeps the
     /// agreement until the identity changes or the app next launches. Throws
     /// when the core does not take it.
     let certifyEmergency: @MainActor @Sendable () throws -> Void
 
-    static let unavailable = ChannelConversationActions(
+    static let unavailable = GroupConversationActions(
         start: { _ in throw MobileAppError.NotRunning },
         conversation: { _ in throw MobileAppError.NotRunning },
         delete: { _ in },
@@ -773,12 +905,6 @@ struct PeerPingReply: Equatable, Sendable {
     /// phone's radio: a direct reply is one hop. `nil` when the reply came
     /// source-routed without a trace route—hops it took went unrecorded.
     let hopCount: UInt8?
-    /// The repeaters the reply crossed, the one nearest this phone first,
-    /// already rendered by the Rust core. The two endpoints are not included.
-    let routeHints: [MeshRepeaterHint]
-    /// How each repeater in `routeHints` heard the node one step farther
-    /// out, entry for entry. Empty when the reply carried no such readings.
-    let traceSignal: [MeshLegSignal]
     /// How this phone's radio heard the last hop.
     let rssiDBm: Int16?
     let signalToNoiseCentibels: Int16?
@@ -786,9 +912,170 @@ struct PeerPingReply: Equatable, Sendable {
     /// The reply answered the ping's Route Retry: the first attempt, or
     /// its acknowledgment, was lost along the route it took.
     let viaRouteRetry: Bool
-    /// Repeaters the reply crossed that `routeHints` does not name, as the
-    /// core counts them; `nil` when the hop count is unknown.
-    let unnamedHops: UInt8?
+    /// Both ways the ping crossed, laid out by the core.
+    var path: PingRoute = .unreported
+}
+
+/// Both ways a ping crossed, as the core lays them out: one row per stop,
+/// top to bottom from this phone to the peer, with the way out traveling
+/// down one rail and the way back up the other.
+struct PingRoute: Equatable, Sendable {
+    enum Direction: Equatable, Sendable {
+        case out
+        case back
+    }
+
+    enum Stop: Equatable, Sendable {
+        case phone
+        case repeater(MeshRepeaterHint)
+        case peer
+    }
+
+    struct Row: Equatable, Sendable {
+        let stop: Stop
+        /// Whether the way out passes this stop.
+        let out: Bool
+        /// Whether the way back passes this stop.
+        let back: Bool
+        /// The repeaters a lookup of this row's repeater is steered through,
+        /// nearest this phone first; `nil` when the route to it is unknown.
+        let lookupRoute: [MeshRepeaterHint]?
+
+        func isTied(_ direction: Direction) -> Bool {
+            direction == .out ? out : back
+        }
+
+        /// The one way a repeater is tied to; `nil` for the path's ends and
+        /// for a repeater tied to both ways or neither.
+        var oneWay: Direction? {
+            guard case .repeater = stop, out != back else { return nil }
+            return out ? .out : .back
+        }
+    }
+
+    enum Reading: Equatable, Sendable {
+        case heard(MeshLegSignal)
+        /// Crossed a link that is not radio.
+        case bridged
+        /// The trace named the hop without its signal.
+        case none
+    }
+
+    struct Hop: Equatable, Sendable {
+        let direction: Direction
+        /// Counted from the leg's sender; `nil` when the leg's length is
+        /// unknown.
+        let number: Int?
+        /// The row of the stop that heard it.
+        let heardBy: Int
+        /// The gap it is drawn in: gap `n` lies between rows `n - 1` and `n`.
+        let gap: Int
+        let reading: Reading
+    }
+
+    /// A stretch of a leg its trace lost.
+    struct Lost: Equatable, Sendable {
+        let fromRow: Int
+        let toRow: Int
+        /// Repeaters it crossed that nothing names; `nil` when unknown.
+        let unnamed: Int?
+    }
+
+    /// Whether an answer is in.
+    enum Answer: Equatable, Sendable {
+        case answered
+        case waiting
+        /// Nothing came back.
+        case timedOut
+    }
+
+    /// How a stretch of rail is drawn.
+    enum RailStyle: Equatable, Sendable {
+        case solid
+        /// A stretch its trace lost: dotted, in the leg's color.
+        case lost
+        /// Nothing known about it: dotted and faint.
+        case unknown
+    }
+
+    var rows: [Row]
+    var hops: [Hop]
+    var outLost: Lost?
+    var backLost: Lost?
+    var outReported: Bool
+    var outHops: Int?
+    var backHops: Int?
+    var answer: Answer = .answered
+
+    /// A reply that says nothing of either way: the phone and the peer.
+    static let unreported = PingRoute(
+        rows: endpoints,
+        hops: [],
+        outLost: nil,
+        backLost: nil,
+        outReported: false,
+        outHops: nil,
+        backHops: nil
+    )
+
+    /// Before an answer: both rails dotted.
+    static func waiting() -> PingRoute {
+        var route = unreported
+        route.answer = .waiting
+        return route
+    }
+
+    /// Nothing came back: both rails dotted and broken.
+    static func timedOut() -> PingRoute {
+        var route = unreported
+        route.answer = .timedOut
+        return route
+    }
+
+    private static let endpoints = [
+        Row(stop: .phone, out: true, back: true, lookupRoute: nil),
+        Row(stop: .peer, out: true, back: true, lookupRoute: nil),
+    ]
+
+    func lost(_ direction: Direction) -> Lost? {
+        direction == .out ? outLost : backLost
+    }
+
+    /// How the rail of `direction` is drawn through gap `gap`.
+    func railStyle(_ direction: Direction, gap: Int) -> RailStyle {
+        guard answer == .answered, direction == .back || outReported else { return .unknown }
+        if let lost = lost(direction), gap > lost.fromRow, gap <= lost.toRow {
+            return .lost
+        }
+        return .solid
+    }
+
+    /// The gap a lost stretch's label sits in: at the end nearest what the
+    /// trace kept.
+    func lostLabelGap(_ direction: Direction) -> Int? {
+        guard let lost = lost(direction), lost.toRow > lost.fromRow else { return nil }
+        return direction == .out ? lost.toRow : lost.fromRow + 1
+    }
+
+    /// The gap holding the way out's question mark, when it was not
+    /// reported: midway down.
+    var unreportedMarkGap: Int? {
+        guard answer == .answered, !outReported, rows.count > 1 else { return nil }
+        return max(1, rows.count / 2)
+    }
+
+    /// Every repeater hint either way, for the ambiguity footer.
+    var hints: [MeshRepeaterHint] {
+        rows.compactMap {
+            if case let .repeater(hint) = $0.stop { hint } else { nil }
+        }
+    }
+
+    /// The hop of `direction` drawn in gap `gap`. Each leg has at most one
+    /// hop per gap: the one into the stop just below or above it.
+    func hop(_ direction: Direction, inGap gap: Int) -> Hop? {
+        hops.first { $0.direction == direction && $0.gap == gap }
+    }
 }
 
 /// What this phone's MAC has learned about how to reach a peer. It is the
@@ -953,17 +1240,26 @@ struct SolicitVantage: Hashable, Sendable {
     }
 }
 
-/// Put what name we can to a two-byte repeater hint.
+/// Put what name we can to a repeater hint, or to the three-byte hint a
+/// repeater's neighbor listing may carry.
 ///
-/// A hint is 16 bits of a public key, so it narrows the field rather than
-/// identifying a node: a single match is named, several matches are counted,
-/// and a match among repeater-capable nodes is preferred over a bare one.
-/// Any name it yields is a guess and must be shown as one.
+/// A hint is a few bytes of a public key, so it narrows the field rather
+/// than identifying a node: a single match is named, and a match among
+/// repeater-capable nodes is preferred over a bare one. This is the core's
+/// rule (`PeerIndex::named`), applied to the peers as they stand; the read
+/// mapping parity test holds the two together. Any name it yields is a
+/// guess and must be shown as one.
 enum RepeaterHintNaming {
     /// The one node a hint most plausibly names, or `nil` when the hint is
     /// ambiguous or matches nothing known.
     static func match(_ hint: MeshRepeaterHint, among peers: [PeerSummary]) -> PeerSummary? {
-        let candidates = peers.filter { hint.matches($0.identity) }
+        match(hintBytes: hint.bytes, among: peers)
+    }
+
+    /// The same, for a hint of any length: the leading bytes of a node hint,
+    /// two from a route, three when a node named itself.
+    static func match(hintBytes: Data, among peers: [PeerSummary]) -> PeerSummary? {
+        let candidates = peers.filter { $0.identity.hint.starts(with: hintBytes) }
         let repeaters = candidates.filter(\.isLikelyRepeater)
         if repeaters.count == 1 { return repeaters.first }
         return candidates.count == 1 ? candidates.first : nil
@@ -1012,9 +1308,6 @@ struct PeerRepeaterNeighbor: Hashable, Sendable {
     let regionCodes: [Data]
     /// When the repeater answered. The ages above are relative to this.
     let reportedAt: Date
-    /// The node the core matched this neighbor to, by address; `nil` when
-    /// it names none of this phone's peers.
-    var peerAddress: String? = nil
 
     /// The hint drawn as an avatar. A two-byte hint has no third octet to
     /// color by and draws gray, which is the honest rendering of a node
@@ -1046,12 +1339,12 @@ struct PeerRepeaterNeighbor: Hashable, Sendable {
         return now.timeIntervalSince(lastHeardAt) > age
     }
 
-    /// The one node this neighbor most plausibly is, among those this phone
-    /// knows, as the core matched it. A two-byte hint is the same guess a
-    /// route hop makes, and reads as one.
+    /// The one node this neighbor most plausibly is, among `peers`. Matched
+    /// against the peers as they stand rather than when the listing was
+    /// read, so a node learned later names its row. A two-byte hint is the
+    /// same guess a route hop makes, and reads as one.
     func resolve(among peers: [PeerSummary]) -> PeerSummary? {
-        guard let peerAddress else { return nil }
-        return peers.first { $0.identity.canonicalAddress == peerAddress }
+        RepeaterHintNaming.match(hintBytes: hint, among: peers)
     }
 
     /// What to call the neighbor: the known node's name, else the name the
@@ -1162,6 +1455,14 @@ struct PeerActions {
     /// Arm or disarm the one-shot watch on the node: notify once, the next
     /// time anything is heard from it, then disarm itself.
     var setNotifyWhenHeard: ((PeerSummary, Bool) async throws -> Void)? = nil
+    /// Turn Automatic PFS on or off for the node. Off ends its session.
+    var setAutoPfs: ((PeerSummary, Bool) async throws -> Void)? = nil
+    /// Ask the node for a PFS session now.
+    var startPfs: ((PeerSummary) async throws -> Void)? = nil
+    /// End the PFS session with the node, or the request for one.
+    var endPfs: ((PeerSummary) async throws -> Void)? = nil
+    /// Each node's PFS session as this phone knows it, by address.
+    var pfsSessions: [String: MobilePfsSessionRecord] = [:]
     /// Turn a direct conversation's notifications on or off—on the phone,
     /// and on a companion radio holding its messages while the phone is away.
     var setConversationNotifications: ((DirectConversationSummary, Bool) async throws -> Void)? = nil

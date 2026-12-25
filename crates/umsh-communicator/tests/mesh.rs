@@ -19,7 +19,7 @@ use umsh::node::{
 use umsh::tokio_support::{MemoryCounterStore, MemoryKeyValueStore, StdClock, TokioPlatform};
 use umsh_communicator::task::{self, Inbox};
 use umsh_communicator::{
-    ChannelCrypto, Clock, CommunicatorNode, MemoryStore, Seeds, WellKnownChannels,
+    Clock, CommunicatorNode, GroupCrypto, MemoryStore, Seeds, WellKnownGroups,
 };
 use umsh_core::PublicKey;
 use umsh_sync::AsyncRefCell;
@@ -28,7 +28,7 @@ use umsh_ulcp::ids::prop;
 use umsh_ulcp_simdev::SimulatedDevice;
 use umsh_ux_communicator::model::{
     ChatKind, Chats, Delivery, Exchange, ExchangeEnd, Leg, MeetState, Member, MessageId,
-    NearbyDevice, Node, NodeEvent, PingView, Via,
+    NearbyDevice, Node, NodeEvent, PingRow, PingView, Stop, Via, Way,
 };
 use umsh_ux_communicator::models;
 
@@ -64,6 +64,7 @@ struct Board {
     node: &'static CommunicatorNode<Port>,
     sim: Rc<RefCell<SimulatedDevice>>,
     mesh: LocalNode<MacHandle<'static, Platform, 5, 16, 4, 8, 8, 255, 32, 8>>,
+    mac: MacHandle<'static, Platform, 5, 16, 4, 8, 8, 255, 32, 8>,
     key: PublicKey,
 }
 
@@ -76,7 +77,7 @@ async fn board(radio: SimulatedRadio, secret: [u8; 32]) -> Board {
     let node: &'static CommunicatorNode<Port> = Box::leak(Box::new(CommunicatorNode::new(
         Port(sim.clone()),
         MemoryStore::new(),
-        ChannelCrypto::software(),
+        GroupCrypto::software(),
         &std::alloc::System,
         clock,
         Seeds {
@@ -103,17 +104,17 @@ async fn board(radio: SimulatedRadio, secret: [u8; 32]) -> Board {
     let id = handle.add_identity(identity).await.unwrap();
     let mut host = Host::new(handle);
     let mesh = host.add_node(id);
-    // The device node's MAC holds the channels its device does, the
+    // The device node's MAC holds the groups its device does, the
     // well-known two among them.
-    let well_known = WellKnownChannels::derive();
+    let well_known = WellKnownGroups::derive();
     for key in [well_known.public, well_known.emergency] {
-        mesh.join(&umsh::node::Channel::private(key, ""))
+        mesh.join(&umsh::node::Group::private(key, ""))
             .await
             .unwrap();
     }
 
     let inbox: &'static Inbox<NoopRawMutex> = Box::leak(Box::new(Inbox::new()));
-    std::mem::forget(task::listen(&mesh, inbox, key, WellKnownChannels::derive()));
+    std::mem::forget(task::listen(&mesh, inbox, key, WellKnownGroups::derive()));
     // The device node's data pump, as its own task for the life of the
     // test: never raced, never timed out.
     spawn_local(async move {
@@ -123,6 +124,7 @@ async fn board(radio: SimulatedRadio, secret: [u8; 32]) -> Board {
         node,
         sim,
         mesh: mesh.clone(),
+        mac: handle,
         key,
     };
     spawn_local(async move {
@@ -188,6 +190,15 @@ fn address(key: &PublicKey) -> String {
         .collect()
 }
 
+/// Opens `board`'s chat with `peer`, as the user does from here.
+fn open_chat_with(board: &Board, peer: &Board) {
+    board
+        .node
+        .direct_chat(&address(&peer.key), "Peer", &board.node.avatar())
+        .unwrap();
+    while board.node.next_event().is_some() {}
+}
+
 /// Waits until `done` holds, failing the test if it never does.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
@@ -209,6 +220,8 @@ async fn a_direct_message_is_delivered() {
             network.connect_bidirectional(near.id(), far.id());
             let alice = board(near, [0x11; 32]).await;
             let bob = board(far, [0x22; 32]).await;
+            // Bob has Alice's chat open: what she says is no request.
+            open_chat_with(&bob, &alice);
             while bob.node.next_event().is_some() {}
 
             let chat = alice
@@ -441,6 +454,8 @@ async fn what_is_said_under_forward_secrecy_lands_in_the_same_chat() {
             network.connect_bidirectional(near.id(), far.id());
             let alice = board(near, [0x11; 32]).await;
             let bob = board(far, [0x22; 32]).await;
+            // Bob has Alice's chat open: what she says is no request.
+            open_chat_with(&bob, &alice);
 
             // Bob's node answers a session request only from a peer its
             // MAC holds as a contact.
@@ -538,6 +553,8 @@ async fn a_message_caught_by_the_peer_ending_the_session_goes_under_a_new_one() 
             network.connect_bidirectional(near_id, far_id);
             let alice = board(near, [0x11; 32]).await;
             let bob = board(far, [0x22; 32]).await;
+            // Bob has Alice's chat open: what she says is no request.
+            open_chat_with(&bob, &alice);
 
             bob.mesh.peer(alice.key).await.unwrap();
             phone_inserts(&alice.sim, prop::DEV_PEERS, &bob.key.0);
@@ -805,6 +822,8 @@ async fn a_deleted_chat_starts_over_with_the_next_message() {
             network.connect_bidirectional(near.id(), far.id());
             let alice = board(near, [0x11; 32]).await;
             let bob = board(far, [0x22; 32]).await;
+            // Bob has Alice's chat open: what she says is no request.
+            open_chat_with(&bob, &alice);
             let chat = alice
                 .node
                 .direct_chat(&address(&bob.key), "Bob", &alice.node.avatar())
@@ -915,14 +934,25 @@ impl Tap {
     }
 }
 
+/// The first device `board` lists as asking it.
+fn asker(board: &Board) -> Option<NearbyDevice> {
+    meet(board)
+        .devices
+        .iter()
+        .find(|device| device.asks)
+        .copied()
+}
+
 /// Alice asks Bob, Bob agrees, and both come to the same code.
 async fn comparing(alice: &Board, bob: &Board, bob_listed: NearbyDevice) -> u32 {
     assert!(alice.node.ask_to_exchange(bob_listed.id));
+    let mut asking = None;
     until("Bob was not asked", || {
-        matches!(meet(bob).exchange, Exchange::Asked(_))
+        asking = asker(bob);
+        asking.is_some()
     })
     .await;
-    bob.node.answer_exchange(true);
+    assert!(bob.node.ask_to_exchange(asking.unwrap().id));
     let code = |board: &Board| match meet(board).exchange {
         Exchange::Comparing { code, .. } => Some(code),
         _ => None,
@@ -1060,6 +1090,139 @@ async fn different_after_one_same_discards_the_identity() {
         .await;
 }
 
+/// Not now ends the ask at the asker, which stays on Nearby under the
+/// same key, and leaves the declining board with nothing more to answer.
+#[tokio::test(flavor = "current_thread")]
+async fn not_now_ends_the_ask_and_keeps_the_session() {
+    LocalSet::new()
+        .run_until(async {
+            let (alice, bob, _tap, bob_listed, _) = on_nearby().await;
+            let color = meet(&alice).own_color;
+            assert!(alice.node.ask_to_exchange(bob_listed.id));
+            let mut asking = None;
+            until("Bob was not asked", || {
+                asking = asker(&bob);
+                asking.is_some()
+            })
+            .await;
+            assert!(bob.node.decline_ask(asking.unwrap().id));
+            assert_eq!(meet(&bob).exchange, Exchange::Idle);
+            assert!(asker(&bob).is_none());
+            let mut ended = None;
+            until("Alice did not hear Not now", || {
+                ended = meet(&alice).ask_end;
+                ended.is_some()
+            })
+            .await;
+            let ended = ended.unwrap();
+            assert_eq!(ended.reason, ExchangeEnd::NotNow);
+            assert_eq!(ended.device.id, bob_listed.id);
+            let state = meet(&alice);
+            assert_eq!(state.exchange, Exchange::Idle);
+            assert_eq!(state.own_color, color);
+            assert_eq!(meet(&bob).exchange, Exchange::Idle);
+        })
+        .await;
+}
+
+/// Withdrawing our ask keeps our color, and the board asked stops listing
+/// us as asking.
+#[tokio::test(flavor = "current_thread")]
+async fn a_withdrawn_ask_stops_asking_and_keeps_the_session() {
+    LocalSet::new()
+        .run_until(async {
+            let (alice, bob, _tap, bob_listed, _) = on_nearby().await;
+            let color = meet(&alice).own_color;
+            assert!(alice.node.ask_to_exchange(bob_listed.id));
+            until("Bob was not asked", || asker(&bob).is_some()).await;
+            assert!(alice.node.withdraw_ask());
+            assert!(!alice.node.withdraw_ask());
+            let state = meet(&alice);
+            assert_eq!(state.exchange, Exchange::Idle);
+            assert_eq!(state.own_color, color);
+            until("Bob still lists Alice as asking", || asker(&bob).is_none()).await;
+            assert_eq!(meet(&bob).exchange, Exchange::Idle);
+        })
+        .await;
+}
+
+/// Two boards ask a third at once: it lists both as asking, accepting one
+/// begins that exchange, and the other's ask ends Busy.
+#[tokio::test(flavor = "current_thread")]
+async fn two_askers_and_one_accepted() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let radios = [
+                network.add_radio_with_config(255, 20),
+                network.add_radio_with_config(255, 20),
+                network.add_radio_with_config(255, 20),
+            ];
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                network.connect_bidirectional(radios[a].id(), radios[b].id());
+            }
+            let [near, middle, far] = radios;
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(middle, [0x22; 32]).await;
+            let carol = board(far, [0x33; 32]).await;
+            named(&alice, "Alice");
+            named(&bob, "Bob");
+            named(&carol, "Carol");
+            alice.node.set_model(models::LILYGO_T_LORA_PAGER);
+            bob.node.set_model(models::LILYGO_T_DECK);
+            carol.node.set_model(models::LILYGO_T_BEAM_SUPREME);
+            for board in [&alice, &bob, &carol] {
+                board.node.open_meet();
+            }
+            let model_of = |board: &Board, model: u16| {
+                meet(board)
+                    .devices
+                    .iter()
+                    .find(|device| device.model == model)
+                    .copied()
+            };
+            let mut listed = (None, None, None);
+            until("the boards did not list each other", || {
+                listed = (
+                    model_of(&alice, models::LILYGO_T_BEAM_SUPREME),
+                    model_of(&bob, models::LILYGO_T_BEAM_SUPREME),
+                    model_of(&carol, models::LILYGO_T_LORA_PAGER)
+                        .and(model_of(&carol, models::LILYGO_T_DECK)),
+                );
+                listed.0.is_some() && listed.1.is_some() && listed.2.is_some()
+            })
+            .await;
+            assert!(alice.node.ask_to_exchange(listed.0.unwrap().id));
+            assert!(bob.node.ask_to_exchange(listed.1.unwrap().id));
+            until("Carol was not asked by both", || {
+                meet(&carol).devices.iter().filter(|d| d.asks).count() == 2
+            })
+            .await;
+            assert_eq!(meet(&carol).exchange, Exchange::Idle);
+            let alice_at_carol = model_of(&carol, models::LILYGO_T_LORA_PAGER).unwrap();
+            assert!(carol.node.ask_to_exchange(alice_at_carol.id));
+            let bob_color = meet(&bob).own_color;
+            let mut ended = None;
+            until("Bob's ask did not end", || {
+                ended = meet(&bob).ask_end;
+                ended.is_some()
+            })
+            .await;
+            assert_eq!(ended.unwrap().reason, ExchangeEnd::Busy);
+            let state = meet(&bob);
+            assert_eq!(state.exchange, Exchange::Idle);
+            assert_eq!(state.own_color, bob_color);
+            until("Alice and Carol did not reach the codes", || {
+                [&alice, &carol]
+                    .iter()
+                    .all(|board| matches!(meet(board).exchange, Exchange::Comparing { .. }))
+            })
+            .await;
+            assert!(!meet(&carol).devices.iter().any(|device| device.asks));
+        })
+        .await;
+}
+
 /// Leaving Add peer mid-exchange ends it for the other side too.
 #[tokio::test(flavor = "current_thread")]
 async fn leaving_cancels() {
@@ -1154,6 +1317,111 @@ async fn a_direct_message_names_the_repeater_that_carried_it() {
         .await;
 }
 
+/// Makes `board` answer who it is, as a device node does, under `name`.
+fn answering(board: &Board, name: &str) {
+    board.mesh.enable_identity_responder_default(
+        umsh::node::NodeIdentityProfile::new(
+            board.key,
+            NodeRole::Chat,
+            NodeCapabilities::TEXT_MESSAGES,
+        )
+        .with_name(name),
+    );
+}
+
+/// Whether `board` has heard who `peer` is, by the name `name`.
+fn knows(board: &Board, peer: &Board, name: &str) -> bool {
+    board
+        .node
+        .known_member(&address(&peer.key))
+        .is_some_and(|member| member.sender.name.as_str() == name)
+}
+
+/// Holds `route` to `peer` on `board`'s device node, registering `peer`.
+async fn hold(board: &Board, peer: &PublicKey, route: umsh_mac::CachedRoute) {
+    assert!(board.mesh.peer(*peer).await.is_ok());
+    assert!(board.mesh.hold_peer_route(peer, route, 0, 60_000).await);
+}
+
+/// A node a distant repeater lists is asked who it is down the route held
+/// to that repeater, then on through it, never flooded: with a flood held
+/// to the repeater nothing is asked, and with a source route the node
+/// answers.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_a_distant_repeater_lists_is_asked_by_way_of_the_route_to_it() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let radios: Vec<_> = (0..5)
+                .map(|_| network.add_radio_with_config(255, 20))
+                .collect();
+            for pair in radios.windows(2) {
+                network.connect_bidirectional(pair[0].id(), pair[1].id());
+            }
+            let mut radios = radios.into_iter();
+            let alice = board(radios.next().unwrap(), [0x11; 32]).await;
+            let ridge = repeater(radios.next().unwrap(), [0x33; 32]).await;
+            let saddle = repeater(radios.next().unwrap(), [0x44; 32]).await;
+            let summit = repeater(radios.next().unwrap(), [0x55; 32]).await;
+            let bob = board(radios.next().unwrap(), [0x22; 32]).await;
+            answering(&bob, "Bob");
+            let bob_hint = bob.key.repeater_hint().0;
+
+            // A flood names no repeaters to steer by.
+            let flood = umsh_mac::CachedRoute::Flood {
+                flood_hops: 2,
+                regions: umsh_core::RegionList::new(),
+            };
+            hold(&alice, &summit, flood).await;
+            alice.node.identify_neighbor(&address(&summit), bob_hint);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(!knows(&alice, &bob, "Bob"), "asked by flood");
+
+            let source = [ridge.repeater_hint(), saddle.repeater_hint()];
+            let source = umsh_mac::CachedRoute::Source(source.into_iter().collect());
+            hold(&alice, &summit, source).await;
+            alice.node.identify_neighbor(&address(&summit), bob_hint);
+            until("the node past the repeater never answered", || {
+                knows(&alice, &bob, "Bob")
+            })
+            .await;
+        })
+        .await;
+}
+
+/// A repeater heard off its own transmitter, its flood having spent no
+/// budget, is in direct range: a node it lists is asked through it alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_a_repeater_in_range_lists_is_asked_through_it_alone() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let middle = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), middle.id());
+            network.connect_bidirectional(middle.id(), far.id());
+            let alice = board(near, [0x11; 32]).await;
+            let ridge = repeater(middle, [0x33; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            answering(&bob, "Bob");
+
+            let heard = umsh_mac::CachedRoute::Flood {
+                flood_hops: 0,
+                regions: umsh_core::RegionList::new(),
+            };
+            hold(&alice, &ridge, heard).await;
+            alice
+                .node
+                .identify_neighbor(&address(&ridge), bob.key.repeater_hint().0);
+            until("the node past the repeater never answered", || {
+                knows(&alice, &bob, "Bob")
+            })
+            .await;
+        })
+        .await;
+}
+
 /// A message to a peer no one hears goes on naming the repeater that
 /// carried it until that goes quiet, then waits on its acknowledgment.
 #[tokio::test(flavor = "current_thread")]
@@ -1244,10 +1512,10 @@ async fn a_message_waiting_on_its_session_shows_the_request_going() {
         .await;
 }
 
-/// A channel's message, which no one acknowledges, ends at Sent, naming
+/// A group's message, which no one acknowledges, ends at Sent, naming
 /// the repeater that carried it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_channel_message_ends_at_sent_via_its_repeater() {
+async fn a_group_message_ends_at_sent_via_its_repeater() {
     LocalSet::new()
         .run_until(async {
             let network = SimulatedNetwork::new();
@@ -1256,10 +1524,10 @@ async fn a_channel_message_ends_at_sent_via_its_repeater() {
             network.connect_bidirectional(near.id(), middle.id());
             let alice = board(near, [0x11; 32]).await;
             repeater(middle, [0x33; 32]).await;
-            let key = WellKnownChannels::derive().public;
+            let key = WellKnownGroups::derive().public;
             alice
                 .mesh
-                .join(&umsh::node::Channel::private(key, ""))
+                .join(&umsh::node::Group::private(key, ""))
                 .await
                 .unwrap();
 
@@ -1268,7 +1536,7 @@ async fn a_channel_message_ends_at_sent_via_its_repeater() {
             let public = chats
                 .iter()
                 .find(|chat| &*chat.name == "Public")
-                .expect("the public channel")
+                .expect("the Public group")
                 .id;
             let sent = alice.node.send(public, "Radio check", None, false).unwrap();
             until("the repeater was not heard carrying it", || {
@@ -1281,6 +1549,89 @@ async fn a_channel_message_ends_at_sent_via_its_repeater() {
             while let Some(event) = alice.node.next_event() {
                 assert!(!matches!(event, NodeEvent::Settled { .. }), "{event:?}");
             }
+        })
+        .await;
+}
+
+/// The Public group's chat on `board`.
+fn public_chat(board: &Board) -> u32 {
+    let mut chats = Chats::new();
+    board.node.chats(&mut chats);
+    chats
+        .iter()
+        .find(|chat| &*chat.name == "Public")
+        .expect("the Public group")
+        .id
+}
+
+/// A group's frame the radio gave up on, the channel busy on every
+/// attempt, goes again once the channel clears: the message arrives, and
+/// the sender's row ends at Sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_frame_given_up_on_a_busy_channel_goes_again() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), far.id());
+            let near_id = near.id();
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            let public = public_chat(&alice);
+            let bob_public = public_chat(&bob);
+            while bob.node.next_event().is_some() {}
+
+            let abandoned = alice.mac.counters().await.tx_abandoned;
+            network.hold_channel_busy(near_id, u32::from(umsh_mac::MAX_CAD_ATTEMPTS));
+            let sent = alice.node.send(public, "Radio check", None, false).unwrap();
+            let mut arrived = false;
+            until("the message never arrived", || {
+                while let Some(event) = bob.node.next_event() {
+                    arrived |= matches!(
+                        event,
+                        NodeEvent::Arrived { chat, .. } if chat == bob_public
+                    );
+                }
+                arrived
+            })
+            .await;
+            assert!(
+                alice.mac.counters().await.tx_abandoned > abandoned,
+                "the radio never gave up on a frame"
+            );
+            until("the message did not end at Sent", || {
+                how_sent(&alice, public, sent.id).0 == Delivery::Sent
+            })
+            .await;
+        })
+        .await;
+}
+
+/// A group's frame the channel never clears for goes again only so many
+/// times, and then is not delivered.
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_frame_on_a_channel_that_never_clears_is_not_delivered() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let near_id = near.id();
+            let alice = board(near, [0x11; 32]).await;
+            let public = public_chat(&alice);
+
+            let abandoned = alice.mac.counters().await.tx_abandoned;
+            network.hold_channel_busy(near_id, u32::MAX);
+            let sent = alice.node.send(public, "Radio check", None, false).unwrap();
+            until("the message was never given up", || {
+                how_sent(&alice, public, sent.id).0 == Delivery::Undelivered
+            })
+            .await;
+            let given_up = alice.mac.counters().await.tx_abandoned - abandoned;
+            assert!(
+                given_up > u32::from(umsh_text::node_adapter::UNAIRED_RETRIES),
+                "it went again before it failed: {given_up}"
+            );
         })
         .await;
 }
@@ -1315,15 +1666,68 @@ async fn a_ping_through_a_repeater_names_it_and_reads_each_hop() {
             let Some(PingView::Reply(reply)) = alice.node.ping_view(peer) else {
                 unreachable!();
             };
-            assert_eq!(reply.hops, Some(2));
-            let named: Vec<[u8; 2]> = reply.repeaters.iter().map(|r| r.hint).collect();
-            assert_eq!(named, [[ridge.0[0], ridge.0[1]]]);
-            assert_eq!(reply.unnamed, Some(0));
-            assert_eq!(reply.legs.len(), 2);
+            let ways = &reply.ways;
+            assert_eq!(ways.back_hops, Some(2));
+            let stops: Vec<Stop> = ways.rows.iter().map(|row| row.stop).collect();
+            assert_eq!(
+                stops,
+                [
+                    Stop::You,
+                    Stop::Repeater([ridge.0[0], ridge.0[1]]),
+                    Stop::Peer
+                ]
+            );
+            assert_eq!(ways.back_lost, None);
+            assert_eq!(ways.hops.len(), 2);
             assert!(
-                reply.legs.iter().all(|leg| matches!(leg, Leg::Heard(_))),
+                ways.hops
+                    .iter()
+                    .all(|hop| hop.way == Way::Back && matches!(hop.leg, Leg::Heard(_))),
                 "{:?}",
-                reply.legs
+                ways.hops
+            );
+            // A peer whose counter no reservation covers yet answers with a
+            // bare ack, and reserves one for the next ping. That one's
+            // answer reports the way out too, which crossed the same
+            // repeater: one row both ways cross.
+            alice.node.ping(peer);
+            until("the way out was not reported", || {
+                matches!(
+                    alice.node.ping_view(peer),
+                    Some(PingView::Reply(reply)) if reply.ways.out_reported
+                )
+            })
+            .await;
+            let Some(PingView::Reply(reply)) = alice.node.ping_view(peer) else {
+                unreachable!();
+            };
+            let ways = &reply.ways;
+            assert_eq!(
+                ways.rows.as_slice(),
+                [
+                    PingRow {
+                        stop: Stop::You,
+                        out: true,
+                        back: true
+                    },
+                    PingRow {
+                        stop: Stop::Repeater([ridge.0[0], ridge.0[1]]),
+                        out: true,
+                        back: true
+                    },
+                    PingRow {
+                        stop: Stop::Peer,
+                        out: true,
+                        back: true
+                    },
+                ]
+            );
+            assert_eq!((ways.out_hops, ways.back_hops), (Some(2), Some(2)));
+            assert_eq!(ways.hops.len(), 4);
+            assert!(
+                ways.hops.iter().all(|hop| matches!(hop.leg, Leg::Heard(_))),
+                "{:?}",
+                ways.hops
             );
             until("the route was not read", || {
                 alice.node.peer_route(peer).is_some()
@@ -1506,10 +1910,10 @@ async fn this_devices_own_list_is_read_here() {
 
 /// What the device knows, as plain facts for a host that is not a screen:
 /// a node heard is listed by its whole key, with how it was heard, and a
-/// channel held by its chat and the identifier its frames carry, never its
-/// key. (`CommunicatorNode::known_nodes`, `CommunicatorNode::held_channels`.)
+/// group held by its chat and the identifier its frames carry, never its
+/// key. (`CommunicatorNode::known_nodes`, `CommunicatorNode::held_groups`.)
 #[tokio::test(flavor = "current_thread")]
-async fn known_nodes_and_held_channels_are_plain_facts() {
+async fn known_nodes_and_held_groups_are_plain_facts() {
     LocalSet::new()
         .run_until(async {
             let network = SimulatedNetwork::new();
@@ -1570,21 +1974,228 @@ async fn known_nodes_and_held_channels_are_plain_facts() {
             assert!(heard.rssi_dbm.is_some() && heard.snr_centibels.is_some());
             assert!(!heard.forwards);
 
-            // Every channel held is listed by its chat; the well-known
-            // public channel is known by its key, and its identifier is
+            // Every group held is listed by its chat; the well-known
+            // public group is known by its key, and its identifier is
             // the one its frames carry.
-            let held = alice.node.held_channels();
-            let mut chats = umsh_ux_communicator::model::ChannelChats::new();
-            alice.node.channel_chats(&mut chats);
+            let held = alice.node.held_groups();
+            let mut chats = umsh_ux_communicator::model::GroupChats::new();
+            alice.node.group_chats(&mut chats);
             assert_eq!(held.len(), chats.len());
-            for channel in &held {
-                assert!(chats.contains(&channel.chat));
+            for group in &held {
+                assert!(chats.contains(&group.chat));
             }
-            let public = umsh::node::Channel::named("public").unwrap();
-            assert!(held.iter().filter(|channel| channel.public).count() <= 1);
-            if let Some(channel) = held.iter().find(|channel| channel.public) {
-                assert_eq!(&channel.channel_id, &public.channel_id().0);
+            let public = umsh::node::Group::named("public").unwrap();
+            assert!(held.iter().filter(|group| group.public).count() <= 1);
+            if let Some(group) = held.iter().find(|group| group.public) {
+                assert_eq!(&group.group_hint, &public.group_hint().0);
             }
+        })
+        .await;
+}
+
+/// A stranger's first message opens a request, which calls for attention
+/// once and is heard from by nobody; later ones, and a new request soon
+/// after, arrive quietly; accepted, it is a chat like any other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_strangers_messages_open_a_quiet_request() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), far.id());
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            while bob.node.next_event().is_some() {}
+            let chat = alice
+                .node
+                .direct_chat(&address(&bob.key), "Bob", &alice.node.avatar())
+                .unwrap();
+
+            // Sends `text`, and returns the chat it landed in on Bob's
+            // side and whether it arrived as an arrival.
+            let say = async |text| {
+                let sent = alice.node.send(chat.id, text, None, false).unwrap();
+                let (mut landed, mut arrived) = (None, false);
+                until("the message was not delivered", || {
+                    while let Some(event) = bob.node.next_event() {
+                        match event {
+                            NodeEvent::Arrived { chat, .. } => {
+                                (landed, arrived) = (Some(chat), true);
+                            }
+                            NodeEvent::MessageChanged { chat, .. } => {
+                                landed = landed.or(Some(chat));
+                            }
+                            _ => {}
+                        }
+                    }
+                    landed.is_some()
+                        && alice.node.message(chat.id, sent.id).unwrap().delivery
+                            == Delivery::Delivered
+                })
+                .await;
+                (landed.unwrap(), arrived)
+            };
+
+            let (request, arrived) = say("Hello from the trail").await;
+            assert!(arrived);
+            let summary = bob.node.chat(request).unwrap();
+            assert!(summary.request);
+            // Not heard from: how many hops away is not kept.
+            assert_eq!(
+                summary.kind,
+                ChatKind::Peer {
+                    hops: None,
+                    manual: false
+                }
+            );
+            assert_eq!(bob.node.request_count(), 1);
+            assert_eq!(bob.node.request_at(0), Some(request));
+            let listed = |board: &Board| {
+                (0..board.node.chat_count())
+                    .filter_map(|i| board.node.chat_at(i))
+                    .collect::<Vec<_>>()
+            };
+            assert!(!listed(&bob).contains(&request));
+            assert_eq!(bob.node.unread_chats(), 0);
+
+            // A later message in the request is quiet.
+            assert_eq!(say("Anyone there?").await, (request, false));
+
+            // Declined, the next opens a new request, quiet too so soon.
+            bob.node.decline_chat(request);
+            assert!(bob.node.chat(request).is_none());
+            let (again, arrived) = say("Hello?").await;
+            assert_ne!(again, request);
+            assert!(!arrived);
+            assert!(bob.node.chat(again).unwrap().request);
+
+            // Accepted, it is listed with the others.
+            bob.node.accept_chat(again);
+            assert!(!bob.node.chat(again).unwrap().request);
+            assert_eq!(bob.node.request_count(), 0);
+            assert_eq!(bob.node.chat_at(0), Some(again));
+        })
+        .await;
+}
+
+/// Waits until `board` turns strangers away, or lets them write again, as
+/// its device keeps the setting.
+async fn refusing(board: &Board, refuse: bool) {
+    board.node.set_refuse_strangers(refuse);
+    until("the setting never took", || {
+        board.node.pump();
+        board.node.refuse_strangers() == Some(refuse)
+    })
+    .await;
+    while board.node.next_event().is_some() {}
+}
+
+/// Refusing strangers while the device node takes frames from anyone, as
+/// it does before the chats name whom they accept or once more were named
+/// than it holds, what it acknowledged is kept: a stranger's message opens
+/// a request. The chats never drop what the device node acknowledged.
+#[tokio::test(flavor = "current_thread")]
+async fn an_acknowledged_strangers_message_is_kept() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), far.id());
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            refusing(&bob, true).await;
+            let chat = alice
+                .node
+                .direct_chat(&address(&bob.key), "Bob", &alice.node.avatar())
+                .unwrap();
+
+            // Bob's device node has no admission of its own here: it takes
+            // the message and acknowledges it, and the chats keep it.
+            let sent = alice.node.send(chat.id, "Hello", None, false).unwrap();
+            until("the message was not delivered", || {
+                alice.node.message(chat.id, sent.id).unwrap().delivery == Delivery::Delivered
+            })
+            .await;
+            until("no request opened", || bob.node.request_count() == 1).await;
+            assert_eq!(bob.node.strangers_refused(), 0);
+            assert!(bob.node.find_direct_chat(&address(&alice.key)).is_some());
+        })
+        .await;
+}
+
+/// Whom Bob's chats accept, as they last published it.
+static BOB_ACCEPTS: std::sync::Mutex<Option<Vec<[u8; 32]>>> = std::sync::Mutex::new(None);
+
+fn bob_accepts(keys: &[[u8; 32]]) {
+    *BOB_ACCEPTS.lock().unwrap() = Some(keys.to_vec());
+}
+
+/// Whom Bob's device node admits: anyone his chats accept.
+fn bob_admits(key: &[u8; 32]) -> bool {
+    BOB_ACCEPTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_none_or(|keys| keys.contains(key))
+}
+
+/// Bob's device node, declining anyone his chats do not accept.
+struct BobRefuses;
+
+impl umsh_mac::SenderAdmission for BobRefuses {
+    fn admits(&self, _local: &PublicKey, sender: &PublicKey) -> bool {
+        bob_admits(&sender.0)
+    }
+}
+
+/// Refusing strangers, the device node declines what a stranger asks
+/// acknowledgment for. A chat opened with them accepts them before it
+/// returns, and what they send next is taken.
+#[tokio::test(flavor = "current_thread")]
+async fn an_accepted_stranger_is_taken_at_once() {
+    LocalSet::new()
+        .run_until(async {
+            let network = SimulatedNetwork::new();
+            let near = network.add_radio_with_config(255, 20);
+            let far = network.add_radio_with_config(255, 20);
+            network.connect_bidirectional(near.id(), far.id());
+            let alice = board(near, [0x11; 32]).await;
+            let bob = board(far, [0x22; 32]).await;
+            bob.node.publish_accepted(bob_accepts);
+            assert!(BOB_ACCEPTS.lock().unwrap().is_some());
+            bob.mac.set_sender_admission(Some(&BobRefuses)).await;
+            refusing(&bob, true).await;
+            let chat = alice
+                .node
+                .direct_chat(&address(&bob.key), "Bob", &alice.node.avatar())
+                .unwrap();
+
+            alice.node.send(chat.id, "Hello", None, false).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            while bob.mac.counters().await.rx_sender_declined == 0 {
+                assert!(Instant::now() < deadline, "the stranger was never declined");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(bob.node.request_count(), 0);
+            assert_eq!(bob.node.strangers_refused(), 0);
+
+            open_chat_with(&bob, &alice);
+            let accepted = BOB_ACCEPTS.lock().unwrap().clone().unwrap();
+            assert!(
+                accepted.contains(&alice.key.0),
+                "accepted as the chat opened"
+            );
+            let sent = alice
+                .node
+                .send(chat.id, "Hello again", None, false)
+                .unwrap();
+            until("the message was not delivered", || {
+                alice.node.message(chat.id, sent.id).unwrap().delivery == Delivery::Delivered
+            })
+            .await;
+            assert_eq!(bob.node.request_count(), 0);
         })
         .await;
 }

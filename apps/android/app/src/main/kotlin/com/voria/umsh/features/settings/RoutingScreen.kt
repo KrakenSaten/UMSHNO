@@ -15,7 +15,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -54,6 +53,7 @@ import com.voria.umsh.services.preferences.PolicyPreferences
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
+import com.voria.umsh.designsystem.ReflowingRow
 
 /**
  * Routing (`settings.svg` 3–4): Reach, this phone's default hop limits for
@@ -61,8 +61,8 @@ import kotlinx.coroutines.launch
  * thresholds are the core's (`mobile_limits()`, P4-D20). Choosing a reach
  * above its recommendation, from at or below it, keeps the choice and asks
  * (board 4); Cancel puts the earlier choice back, or, when none was ever
- * made, the core's recommendation to follow. "Channels can set their own."
- * is left out until channel routing ships (P3l). [onBack] is null beside the
+ * made, the core's recommendation to follow. "Groups can set their own."
+ * is left out until group routing ships (P3l). [onBack] is null beside the
  * Settings list.
  */
 @Composable
@@ -145,12 +145,17 @@ fun RoutingScreen(onBack: (() -> Unit)?) {
 private fun ReachRow(kind: ReachKind, hops: Int, tag: String, onChoose: (hops: Int) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     val value = reachText(hops)
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(stringResource(kind.title)) },
         trailingContent = {
             Box {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(value, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        value,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     Icon(
                         painterResource(R.drawable.ic_arrow_drop_down),
                         contentDescription = null,

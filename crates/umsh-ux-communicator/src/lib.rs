@@ -18,7 +18,7 @@
 //!   `umsh-embedded-gui` draws every screen.
 //! - [`board`]: the board's screen and controls, as the interface needs them.
 //! - [`text`]: message text, shared by the screens rather than copied.
-//! - [`avatar`]: peer and channel avatars, following the iOS rules.
+//! - [`avatar`]: peer and group avatars, following the iOS rules.
 //! - [`font`], [`icon`], [`theme`]: typefaces, icons, colors, and sizes.
 //! - [`fixture`]: stand-in content (the `fixture` feature).
 //!
@@ -42,6 +42,7 @@ pub mod font;
 pub mod icon;
 pub mod input;
 pub mod keyboard;
+pub mod limits;
 pub mod lock;
 pub mod map;
 mod message_text;
@@ -51,6 +52,7 @@ pub mod nav;
 mod peer_text;
 pub mod picker;
 pub mod qr;
+pub mod radar;
 mod settings_text;
 pub mod shell;
 pub mod text;

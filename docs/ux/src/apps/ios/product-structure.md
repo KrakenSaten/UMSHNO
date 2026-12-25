@@ -34,17 +34,17 @@ color suggestions may be ignored or adapted.
 
 The compact tab bar contains:
 
-1. **Conversations**—`message` symbol; badge is unread conversations, not
+1. **Chats**—`message` symbol; badge is unread conversations, not
    raw packets.
 2. **Peers**—`point.3.connected.trianglepath.dotted` or the closest current
    system symbol; no badge for routine discovery.
 3. **Settings**—`gearshape`; a badge appears only for an actionable radio,
    identity, or migration problem.
 
-Channels are not a tab. Membership is a handful of keys that change only when
+Groups are not a tab. Membership is a handful of keys that change only when
 the user says so, which does not earn a permanent place in the tab bar the way
-conversations and peers do. They live under Identity in Settings, which is also
-where they belong: the keys are held by the identity, and a different identity
+conversations and peers do. They live in Settings, shown once an identity
+exists, which is also where they belong: the keys are held by the identity, and a different identity
 would have a different set.
 
 Every app screen places a compact companion-status toolbar item in the center
@@ -53,7 +53,7 @@ appropriate SF Symbol for the companion link and a battery/power SF Symbol; it
 does not repeat the radio name or the word **Connected**. Its VoiceOver label
 states the complete value, for example **Companion radio T1000-E, connected,
 battery 78 percent**. The visible glyphs remain compact, but the toolbar item
-keeps a native 44-by-44-point hit region and opens Radio Detail.
+keeps a native 44-by-44-point hit region and opens Companion Radio.
 
 The leading toolbar group retains Back or other navigation, and the trailing
 group retains the screen's most important action. The page or conversation
@@ -62,7 +62,7 @@ the centered radio control. Keep toolbar groupings sparse and let system
 components, safe areas, scroll-edge effects, and Liquid Glass appearance come
 from iOS rather than drawing a custom status bar.
 
-This is the stable position across Conversations, Peers, Map, Settings,
+This is the stable position across Chats, Peers, Map, Settings,
 conversation transcripts, and pushed details. The radio remains
 app-level chrome and never appears to belong to the active conversation.
 
@@ -135,19 +135,10 @@ advertised device names without claiming ownership.
 
 Selecting a radio starts the platform pairing flow. The app explains any
 required physical-presence gesture or PIN before the system prompt appears.
-After attachment, it reads capabilities and compares the radio's configured
-host identity with the app identity.
-
-If the radio belongs to another host identity, stop and show a takeover sheet:
-
-> Use this radio with your identity?
->
-> This removes the previous phone identity's queued incoming frames, filters,
-> and delegated keys from the radio. It keeps the radio's own identity, BLE
-> pairing, and radio settings.
-
-Actions: **Cancel** and **Replace host identity**. The destructive action is
-not the default.
+After attachment, it reads capabilities and sets the radio up for the app
+identity on its own. The app shows no host identity and no takeover choice: a
+radio that refuses reads as a failed connection, and **Reconnect** tries
+again.
 
 ### 4. Radio preset and readiness
 
@@ -162,80 +153,80 @@ The completion screen separately confirms:
 - radio preset active; and
 - optional offline assistance configured.
 
-Primary action: **Open Conversations**. Secondary action: **Share my identity**.
+Primary action: **Open Chats**. Secondary action: **Share my identity**.
 
-## Conversations tab
+## Chats tab {#conversations-tab}
 
 ### Conversation list
 
-Navigation title: **Conversations**. The toolbar carries a compose menu:
-**New Message…** and **New Channel Chat…**.
+Navigation title: **Chats**. The toolbar carries a compose menu:
+**New Message…** and **New Group Chat…**.
 
-Direct chats and channel group chats share one list with no section headers.
-Ordering is by most recent activity across both kinds, so a channel with newer
+Direct chats and Group Chats share one list with no section headers.
+Ordering is by most recent activity across both kinds, so a Group Chat with newer
 traffic sits above a quiet direct chat; a conversation with no messages yet is
 as recent as its creation, so a chat just opened sits at the top where the
 user who opened it will look for it.
 
-Not every joined channel appears. Joining from Settings is membership
-alone—the conversation is created when the user asks for one, either from
-**New Channel Chat…** or from **Enter Conversation** in Channel Detail.
+Not every joined group appears. Joining from Settings is membership
+alone—the Group Chat is created when the user asks for one, either from
+**New Group Chat…** or from **Enter Conversation** in Group Detail.
 Joining a
-channel *through* the compose menu is a request to talk in it, so that path
-creates and opens the conversation. `public` is the exception: while joined,
-its conversation always exists, because it is where an off-grid conversation
-starts when the user holds nobody's key yet.
+group *through* the compose menu is a request to talk in it, so that path
+creates and opens the conversation. The Public group is the exception: while
+joined, its conversation always exists, because it is where an off-grid
+conversation starts when the user holds nobody's key yet.
 
 The search field is hidden until the list is dragged down, which is where a
 reader looking for someone reaches for it. Results are grouped in the order
 they are most likely wanted:
 
-1. **Conversations**—matching conversations of either kind, rendered exactly
+1. **Chats**—matching conversations of either kind, rendered exactly
    as they are in the list proper and in the same most-recent-activity order.
    Somewhere the user already talks is almost always what they were reaching
    for.
 2. **Peers**—saved nodes with no conversation yet.
-3. **Channels**—joined channels with no conversation yet.
+3. **Groups**—joined groups with no conversation yet.
 4. **Discovered nodes**—the transient tier the Peers list hides, included on
    the reasoning that a node heard over the air is reachable, so it is
    findable.
 
-Tapping anything below the first group opens the conversation with it, creating
-it first. Searching a channel out is a request to talk in it, so it creates a
-group chat the way joining through the compose menu does. The phone's own
-companion radio is never a result; it is hardware, not a correspondent.
+Tapping anything below the first section opens the conversation with it,
+creating it first. Searching a group out is a request to talk in it, so it
+creates a Group Chat the way joining through the compose menu does. The phone's
+own companion radio is never a result; it is hardware, not a correspondent.
 
 Search matches a node's local mnemonic alias, advertised name, Base58 address,
-and canonical rendered hint; and a channel's alias, its own name, and its
-identifier. Address and identifier matching is by prefix—both are exact
+and canonical rendered hint; and a group's alias, its own name, and its
+group hint. Address and hint matching is by prefix—both are exact
 encodings, so a hit in the middle of one carries no meaning. Message search is
 not implemented. Searching does not require network access.
 
 Each row includes:
 
-- a deterministic NodeHint avatar for a peer, or the channel's rounded-square
+- a deterministic NodeHint avatar for a peer, or the group's rounded-square
   badge, which is enough to tell the two kinds apart at a glance;
 - resolved display label, emphasized while unread;
-- last-message preview, or explicit empty-state text. A group preview is
+- last-message preview, or explicit empty-state text. A Group Chat preview is
   prefixed with the sender, since the body alone does not say who is talking;
 - relative time of the last locally recorded activity;
 - an unread dot; and
-- a muted-bell marker for a channel with notifications off.
+- a muted-bell marker for a group with notifications off.
 
-Muting is about banners only. A muted channel still receives, still records,
+Muting is about banners only. A muted group still receives, still records,
 and still counts as unread.
 
-Deleting a channel conversation removes the local transcript and leaves channel
-membership intact; a later message opens it again. Leaving the channel removes
-its conversation, since without the key there is nothing to send and nothing
+Deleting a Group Chat removes the local transcript and leaves group membership
+intact; a later message opens it again. Leaving the group removes its
+conversation, since without the key there is nothing to send and nothing
 further will arrive.
 
 Pin, mute, and delete/archive actions use conventional context menus or swipe
 actions. Destructive swipe behavior requires confirmation when it would delete
-history or a channel key.
+history or a group key.
 
 Empty state: explain that a conversation begins with a peer or in a joined
-channel, and offer **New Message…** and **New Channel Chat…**.
+group, and offer **New Message…** and **New Group Chat…**.
 
 ### Direct conversation
 
@@ -253,11 +244,11 @@ avatar color never changes for security state.
 
 Tapping the avatar/title opens a sheet. For a direct chat it is the peer's
 own page, with the conversation's **Messages** switch and **Clear Messages…**
-on it; **Message** there returns to the chat. For a group conversation it is
-the **conversation info sheet**: a row leading to Channel Detail, what the
-transcript holds, and the conversation-level actions. From a group
-conversation, Channel Detail does not offer **Enter Conversation**—entering
-it is what got the user there.
+on it; **Message** there returns to the chat. For a Group Chat it is
+the **conversation info sheet**: a row leading to Group Detail, what the
+transcript holds, and the conversation-level actions. From a Group Chat,
+Group Detail does not offer **Enter Conversation**—entering it is what got
+the user there.
 
 **Clear All Messages** erases the transcript while keeping the conversation:
 the row, its draft, and its place in the wire stream all survive, so it is the
@@ -271,7 +262,7 @@ cleared message is answered Unavailable.
 
 The transcript uses standard readable
 bubbles, date separators, reply previews, inline status/emote messages, and
-missing-fragment placeholders. Long-press/context-menu actions include Reply,
+bubbles torn where a part is missing. Long-press/context-menu actions include Reply,
 React, Copy, Edit/Delete when permitted, Details, and Quote when a wire reply is
 no longer representable.
 
@@ -294,22 +285,22 @@ reliable retry time or estimate. No new application-level attempt is queued to
 start automatically. An unexpected `STATUS_DUTY_LIMIT` response becomes a
 failed attempt with an explicit manual retry after the stated time.
 
-### Channel conversation
+### Group Chat
 
-Selecting a channel row in Conversations opens its chat transcript, not Channel
-Detail. The transcript uses the same composer and message actions as other text
+Selecting a Group Chat row in Chats opens its transcript, not Group Detail.
+The transcript uses the same composer and message actions as other text
 conversations. The user types once and presses **Send**; the app creates one
-multicast text message addressed to the channel. There is no recipient picker:
-every listening node that possesses the channel key is eligible to receive and
+multicast text message addressed to the group. There is no recipient picker:
+every listening node that possesses the group key is eligible to receive and
 display the message.
 
-The navigation title names the channel and the header carries its badge, the
+The navigation title names the group and the header carries its badge, the
 way a direct conversation carries the peer's avatar; tapping it opens the same
-conversation info sheet, whose identity row leads on to Channel Detail. The
+conversation info sheet, whose identity row leads on to Group Detail. The
 composer placeholder names the destination, for example **Message Trail Crew**.
 
-A group message is authenticated as coming from *a member*, not from a
-particular person: the channel MIC proves possession of the key, and the only
+A Group Chat message is authenticated as coming from *a member*, not from a
+particular person: the group MIC proves possession of the key, and the only
 sender identity the wire must carry is a 3-byte hint. Each inbound bubble is
 paired with its sender's deterministic hint avatar and a label, chosen in
 descending order of authority:
@@ -321,54 +312,55 @@ descending order of authority:
 4. **Member a1b2c3**, the bare hint.
 
 The message-borne name is the sender's own unverified claim—anyone holding
-the channel key can write anything there—so it is useful exactly when
+the group key can write anything there—so it is useful exactly when
 nothing better is known, and never displaces a name this phone established. The
 member sheet shows it separately as **Calls themselves** when the two differ.
-Outgoing group messages carry this phone's advertised name for the same
+Outgoing Group Chat messages carry this phone's advertised name for the same
 reason; direct messages do not, because the recipient authenticated us by key.
 
-A hint resolves to a full address on its own, since group sends carry the full
-source address. When it does, earlier messages from that member are relabeled
-retroactively rather than left inconsistent. Tapping a sender opens what is
-known about them, and offers **Request Identity** for a member still
-unidentified; that request goes out over the channel itself, since a hint is
+A hint resolves to a full address on its own, since Group Chat sends carry the
+full source address. When it does, earlier messages from that member are
+relabeled retroactively rather than left inconsistent. Tapping a sender opens
+what is known about them, and offers **Request Identity** for a member still
+unidentified; that request goes out to the group itself, since a hint is
 not an address anything can be unicast to.
 
-Our own group message, relayed back by a repeater, is never shown a second
-time. It names us as its sender because every group send carries our full
+Our own Group Chat message, relayed back by a repeater, is never shown a second
+time. It names us as its sender because every Group Chat send carries our full
 address, but it is the message already in the transcript. It is still recorded
 under the hood: it is the only proof a multicast ever produces that something
 out there received and forwarded it.
 
 Incoming messages show the sender's resolved name above the bubble because a
-channel contains multiple speakers. The user's own messages align and style
+group contains multiple speakers. The user's own messages align and style
 consistently with direct messages. The composer remains available for drafting
 while the radio is disconnected; Send requires a connected radio, exactly as in
 direct conversations.
 
 Use a neutral iOS-adaptive bubble for all incoming participants rather than a
-different color per person. Pair the first bubble in each consecutive sender
-group with a deterministic NodeHint avatar and sender label, use tighter spacing within that
-group, and add a larger break when the sender changes. Outgoing bubbles align to
+different color per person. Pair the first bubble in each consecutive run from
+one sender with a deterministic NodeHint avatar and sender label, use tighter
+spacing within that run, and add a larger break when the sender changes.
+Outgoing bubbles align to
 the trailing edge and use the app's standard outgoing treatment. Timestamps and
 **Sent over radio** remain below/outside the bubble so delivery evidence is not
 mistaken for message content.
 
-Multicast has no acknowledgment, so a group message's terminal success state
-is **Sent** and never **Delivered**. The message-detail screen explains that
-this is not a group delivery receipt. Invalid public/emergency traffic never
-appears in the normal transcript.
+Multicast has no acknowledgment, so a Group Chat message's terminal success
+state is **Sent** and never **Delivered**. The message-detail screen explains
+that this is not a delivery receipt for the group. Invalid public/emergency
+traffic never appears in the normal transcript.
 
-**Details** on any received message—direct or group—reports what the radio
+**Details** on any received message—direct or Group Chat—reports what the radio
 observed of the frame it arrived on: hop count (**Direct** when nothing
 relayed it), signal strength, signal-to-noise, link quality, whether the source
 was authenticated, and the route it took. Reachability in a mesh is not
 obvious from the outside, so a message that arrived says how it got here.
 
-Channel Detail is a first-class destination, not a generic group-chat info
-screen. It shows channel type, concealed/revealable full channel key, local display name, member
-model, region/hop defaults, notification policy, share invitation, and Leave
-Channel. For a symmetric channel it must not invent a reliable member list;
+Group Detail is a first-class destination, not a generic chat info screen. It
+shows group type, concealed/revealable full group key, local display name,
+member model, region/hop defaults, notification policy, share invitation, and
+Leave Group. For a symmetric group it must not invent a reliable member list;
 recent senders may be shown as **Recently seen participants**, which is
 observation rather than authoritative membership.
 
@@ -406,12 +398,40 @@ several paths. Rows follow [Peer list rows](../peer-identity-and-sessions.md#pee
 the role as the second line, never the NodeHint. RSSI/SNR may appear in detail,
 not as a fake distance.
 
-Toolbar actions: **Scan code**, **Paste URI**, and an overflow action for
-**Enter public key**. **Discover peers** is the prominent empty-state action and
-remains available from the toolbar menu. A persistent **List | Map** segmented
+Toolbar actions: a sort and filter menu, and **Add Peer**, which opens the Add
+Peer sheet. **Discover peers** is the prominent empty-state action. A
+persistent **List | Map** segmented
 control sits below search. Tapping **Map** replaces the network list while
 keeping the Peers tab selected; returning to **List** restores the prior
 filters and scroll position.
+
+### Add Peer sheet
+
+The sheet opens on **Meet in Person**, with **Other ways** below it. Mockups
+are D8–D10 in [mockups](mockups.md).
+
+- **Meet in Person.** A radar with this phone in the middle in its session
+  color and each nearby device with Add Peer open around it in its own;
+  distance from the center is nearness. The exchange itself is specified in
+  [Exchanging contacts in person](../import-discovery-sharing.md#exchanging-contacts-in-person).
+- **Tap to exchange.** Both holders tap the device they want. Tapping a
+  device asks it; tapping the device that is asking accepts; tapping the
+  asked device again cancels; tapping any other device turns the current
+  attempt down first. A device that is asking bounces (a steady glow with
+  Reduce Motion), and the asked device carries a spinning ring. There is no
+  dialog; an ignored ask times out.
+- **Comparing codes** is the one screen pushed onto the sheet. Waiting and
+  endings stay on the radar; an ended attempt shows its reason for about 3 s,
+  then the radar reopens.
+- **No radio.** A dashed radar with **Connect Radio**. The other ways need no
+  radio.
+- **Other ways.** **Scan Code** opens a full-screen scanner that accepts only
+  `umsh:` codes: a saved node opens its peer page, any other node opens Enter
+  Address with its preview, and a group code opens Join Group. **My Code**
+  opens the same code sheet as Your Identity. **Enter Address** previews a
+  link, address, or key as soon as it parses, shows the node's advertised
+  details with no verified badge, and pins **Save Peer** and **Message** to
+  the bottom.
 
 ### Discover peers sheet
 
@@ -479,7 +499,7 @@ line and says **No reply** rather than **Offline**. The sheet offers **Ping
 Again** and **Reset Route**, and lists this visit's earlier pings.
 
 The peer page is reached from a peer row in Peers, the Map, or discovery, a
-sender identity in a channel transcript, a direct chat's header, and a link.
+sender identity in a Group Chat transcript, a direct chat's header, and a link.
 Returning to chat preserves the draft and transcript position.
 
 When a saved companion radio exposes its own UMSH public identity, that
@@ -627,106 +647,106 @@ different basis for authority: device setup in Settings connects to it locally
 over Bluetooth, gated by that device's own pairing. Nothing there extends to a
 node observed only through the mesh, and this screen does not link to it.
 
-## Channels
+## Groups
 
-Reached from **Identity → Channels** in Settings, whose row carries the joined
-count. This screen is membership, not a directory: everything in it is a key
+Reached from **Groups** in Settings, whose row carries the joined count. This screen is membership, not a directory: everything in it is a key
 this phone holds, and nothing heard on the air can add to it.
 
-### Channel badge
+### Group badge
 
-A channel's badge, and the title shown beside it, follow [Channel Badges and
-Titles](../channel-badges.md).
+A group's badge, and the title shown beside it, follow [Group Badges and
+Titles](../group-badges.md).
 
-### Channel list
+### Group list
 
-The list holds the channels this identity is in, with no section
+The list holds the groups this identity is in, with no section
 header—everything listed is joined, which the screen title already says. Each
-row shows the channel's badge, its title, a type label (**Built-in**,
-**Public**, **Private**), and the two-octet derived identifier in monospace. A
-muted channel carries a bell-slash glyph with a text equivalent for VoiceOver.
-Swiping a row offers to leave, confirmed. `Public` and `EMERGENCY` come first,
-in that order; every other channel follows, oldest first.
+row shows the group's badge, its title, a type label (**Built-in**,
+**Public**, **Private**), and the two-octet group hint in monospace. A muted
+group carries a bell-slash glyph with a text equivalent for VoiceOver.
+Swiping a row offers to leave, confirmed. The Public group and `EMERGENCY` come
+first, in that order; every other group follows, oldest first.
 
-The list is the phone's membership alone. The companion radio's own channels
+The list is the phone's membership alone. The companion radio's own groups
 are managed apart from it and never appear here.
 
-Leaving a channel removes its messages from this phone. A channel joined by
-name can be joined again by its name; a private channel's key is deleted, so
-joining it again needs a new invitation.
+Leaving a group removes its messages from this phone. A public group can be
+joined again by its name; a private group's key is deleted, so joining it again
+needs a new invitation.
 
-`Public` and `EMERGENCY` are joined on first run with notifications off. They
-are the channels a new user is expected to be reachable on, but neither should
-announce itself before the user has a reason to care. A channel the user joins
-or creates starts with notifications on.
+The Public group and `EMERGENCY` are joined on first run with notifications
+off. They are the groups a new user is expected to be reachable on, but neither
+should announce itself before the user has a reason to care. A group the user
+joins or creates starts with notifications on.
 
 Either may be left, and the key survives so re-joining needs no
-invitation—but a channel the user has left never appears in this list again.
+invitation—but a group the user has left never appears in this list again.
 Leaving is a decision, and re-offering it here would make the tab an argument
 rather than a
 statement of what the user is in. The standing offer belongs in the join sheet,
 where the user has already come looking.
 
-The toolbar's add menu offers **Join Channel…** and **New Private Channel…**,
-and its trailing position on a channel's own screen is the standard system
+The toolbar's add menu offers **Join Group…** and **New Private Group…**,
+and its trailing position on a group's own screen is the standard system
 share control.
 
-### Join channel
+### Join group
 
-One entry point covers both ways in. The field accepts a public channel name or
+One entry point covers both ways in. The field accepts a public group name or
 a pasted `umsh:gs:` / `umsh:gk:` invitation, and the same staged behavior
 applies as every other URI import: parse locally, preview, confirm.
 
-A **Suggested Channels** section lists any standard channel the user has left,
+A **Suggested Groups** section lists any standard group the user has left,
 as a one-tap re-join. This is the only place the app raises them again.
 
-The preview names the kind—**Public Channel** or **Private Channel
-Invitation**—and states the security meaning plainly: a public name is not a
-password, and a private key makes its holder a full member who can also send as
-any other member. Joining `EMERGENCY` additionally describes how its traffic
-behaves.
+The preview names the kind—**Public Group** or **Private Group
+Invitation**—and states the security meaning plainly: a public group's name is
+not a password, and a private key makes its holder a full member who can also
+send as any other member. Joining `EMERGENCY` additionally describes how its
+traffic behaves.
 
-The canonicalized name is never shown. It decides which channel a name reaches,
+The canonicalized name is never shown. It decides which group a name reaches,
 but it is key-derivation machinery, and surfacing a lowercased form beside the
-name the user wrote reads as a bug rather than a fact. Channels are named the
-way they are written; capitalization simply does not matter, invisibly.
+name the user wrote reads as a bug rather than a fact. Public group names are
+shown the way they are written; capitalization simply does not matter,
+invisibly.
 
 A key the phone already holds turns the action into **Update Local Details**
-rather than creating a second channel. A different channel already using the
+rather than creating a second group. A different group already using the
 same name is called out before the button becomes available; the two are
-distinct channels and messages never cross between them.
+distinct groups and messages never cross between them.
 
-### Channel detail
+### Group detail
 
-Leads with the channel itself—name as written, type, derived identifier, and
-join date—then local details, and ends with **Leave Channel**. The key is not shown: it is
+Leads with the group itself—name as written, type, group hint, and join
+date—then local details, and ends with **Leave Group**. The key is not shown: it is
 not something to read, and the invitation is the way it leaves the phone. **Alias** is the local override; it takes display precedence
-everywhere but never changes the channel's own name, exactly as a peer alias
-behaves, and it is what travels nowhere when the channel is shared.
+everywhere but never changes the group's own name, exactly as a peer alias
+behaves, and it is what travels nowhere when the group is shared.
 
-Where the protocol fixes a channel's behavior, the screen states it instead of
-offering a control the user could contradict. `public` and `EMERGENCY` show
-their hop ceiling as a value—five without a region code, seven with
-one—rather than as a picker, and a **How This Channel Works** section
-describes what the channel does.
+Where the protocol fixes a group's behavior, the screen states it instead of
+offering a control the user could contradict. The Public group and `EMERGENCY`
+show their hop ceiling as a value—five without a region code, seven with
+one—rather than as a picker, and a **How This Group Works** section
+describes what the group does.
 
 That section is written as fact, not instruction. The app applies every one of
 these rules itself, so the user has nothing to comply with and must never be
 addressed as though a message could be sent the wrong way: "All traffic here is
 unencrypted", not "Messages must be unencrypted". A hop recommendation arriving
-in an invitation for one of these channels is ignored for the same reason, and
-is not passed on when the channel is shared again.
+in an invitation for one of these groups is ignored for the same reason, and
+is not passed on when the group is shared again.
 
 Sharing is the standard system share control in the trailing toolbar position,
-not a row in the form. It opens a sheet with a QR code and URI. A public channel shares only its name. A
-private channel's invitation is key material, and the sheet says so where the
+not a row in the form. It opens a sheet with a QR code and URI. A public group shares only its name. A
+private group's invitation is key material, and the sheet says so where the
 invitation is, not only on the way in. The name travels written as it is
 read—`umsh:gs:Trail%20Crew`—and canonicalization happens after
 percent-decoding on the way in, so casing survives sharing without changing
-which channel is meant.
+which group is meant.
 
-Leaving is confirmed. A built-in or public channel can be re-joined from its
-name at any time; a private channel's key is deleted with it, and re-joining
+Leaving is confirmed. A built-in or public group can be re-joined from its
+name at any time; a private group's key is deleted with it, and re-joining
 needs a fresh invitation from someone still inside.
 
 ## Settings tab
@@ -735,38 +755,47 @@ Use a native grouped settings list with these sections:
 
 ### Identity
 
-- Your identity
-- Display name and advertised metadata
-- Share identity
-- Location-sharing defaults
-- Export and restore, only when the protected export format is implemented
+**Your identity** opens a page built like the peer page. Mockups are under F
+in [mockups](mockups.md).
 
-Identity Detail shows the complete 44-character Base58 public address, creation/local
-record information, and storage/recovery state. Private key bytes are never
-shown or copied.
+- **Header.** The avatar, the advertised name, and the complete Base58
+  address in monospace groups; tapping the address copies it.
+- **Tiles.** **QR Code** (the code sheet shared with Add Peer's My Code),
+  **Share** (the system share sheet with the identity link), **Advertise**
+  (a check reading **Sent** for a few seconds, no toast), and **Edit Name** (a
+  sheet with **Save**).
+- **Announcements.** **Discoverable**, the **Beacon** and **Identity**
+  intervals, and **Share location** with **Precision** while it is on.
+- **Key.** The private key reads **This iPhone**; **Erase Identity…** and
+  **Start Over…** follow, each behind its own confirmation.
+
+Private key bytes are never shown or copied.
 
 ### Radio
 
-- current radio and connection state;
-- choose/add radio;
-- active preset and region;
-- offline assistance summary;
-- radio device identity;
-- battery or explicit **Battery unavailable**, plus firmware/diagnostics when
-  supported; and
-- Forget Radio, Clear Provisioning, or Reset Radio as separate actions.
+**Companion Radio** opens one page, pushed from Settings or presented from the
+toolbar radio control. Mockups are under G in [mockups](mockups.md).
 
-Radio Detail separates **Connection**, **Mesh radio**, **Offline assistance**,
-**Radio identity**, and **Maintenance**. Expert RF controls live behind an
-explicit disclosure and show regulatory constraints.
+- **Header.** The board photo, or a generic radio glyph when the model is
+  unknown; the name and model; the status with battery and its age when the
+  reading is from an earlier link. Its buttons follow the state: **Disconnect**
+  and **Forget** when connected; a Connect, Sync, Ready step indicator with
+  **Cancel** while connecting; **Stop Waiting** and **Forget** while waiting;
+  the reason with **Reconnect** and **Forget** after a failure.
+- **Manage Device**, **Mesh radio** (the profile name, frequency and
+  modulation, transmit limit, and **Saved for restart**), **Offline
+  assistance**, **Radio identity**, and the **Radio ID** appear only while
+  the radio is attached.
+- **Maintenance.** **Choose Another Radio**, **Restart Radio…**, and
+  **Factory Reset Radio…**, each a separate action.
+- With no radio, **No Companion Radio** and **Find a Radio**.
 
-Battery belongs beside Connection at the top of Radio Detail, not only in a
-diagnostic section. Show percentage, charging/external-power state, and reading
-age where applicable.
+The page shows no host identity and no claim action. A refused claim reads
+as a failed connection.
 
 ### Devices
 
-A single **Set up a device…** row opens the device-setup sheet. It is the entry
+A single **Set Up a Device** row opens the device-setup sheet. It is the entry
 point for configuring any nearby UMSH device over its local control
 interface—a repeater or a tracker.
 
@@ -942,6 +971,15 @@ chosen, which keeps a device from advertising a region it does not relay.
 Adopting a device as this phone's radio is not part of device setup. It belongs
 to the companion radio screen, which is the one place that decision is made.
 
+### Routing
+
+The hop limits this phone puts on what it sends: **Messages and requests** and
+**Beacons**.
+
+### About
+
+The app version and build, and a link to umsh.dev.
+
 ### Notifications and privacy
 
 - message preview privacy;
@@ -964,33 +1002,30 @@ locations, or device identifiers are included and redact secrets by default.
 
 ### Settings overview layout
 
-The Settings tab is a native grouped list, not a dashboard. The first two rows
-are the current identity and current radio because they determine whether the
-app can participate:
+The Settings tab is a native grouped list, not a dashboard. Mockups are under
+L in [mockups](mockups.md). The first two rows are the current identity and
+current radio because they determine whether the app can participate:
 
-1. **Your identity**—display name and storage/recovery status; selecting it
-   opens the complete Base58 address, sharing, advertised metadata, and
-   location-sharing defaults.
-2. **T1000-E Radio**—**Connected · 78%** (or the truthful alternative power
-   state) and active preset; selecting it opens Radio Detail.
-3. **Set up a device…**—configuring any other nearby UMSH device, which is a
+1. **Profile card**—avatar, advertised name, and **Your identity**; opens Your
+   Identity.
+2. **Radio**—the radio's name over a status dot and **Connected · 78%** (or
+   the truthful state); opens Companion Radio.
+3. **Set Up a Device**—configuring any other nearby UMSH device, which is a
    separate activity from choosing the radio this phone uses.
-4. **Mesh and radio defaults**—regions, routing defaults, named presets, and
-   expert controls.
-5. **Notifications** and **Privacy**.
-6. **Data and diagnostics**—storage, logs, export, and versions.
-7. **About UMSH**.
+4. **Groups** with the joined count, **Routing**, and **Region Database**
+   with its version.
+5. **Diagnostics** and **About UMSH**.
 
 Destructive identity and radio actions appear only inside their respective
 detail screens, never on the Settings overview.
 
 ## Import preview sheet
 
-The sheet title reflects the decoded type: **Node identity**, **Private channel
-invitation**, **Public named channel**, or **UMSH resource**. It includes:
+The sheet title reflects the decoded type: **Node identity**, **Private group
+invitation**, **Public group**, or **UMSH resource**. It includes:
 
 - human-readable target;
-- complete Base58 address, canonical rendered hint, or concealed full channel
+- complete Base58 address, canonical rendered hint, or concealed full group
   key where relevant;
 - security meaning in plain language;
 - signature and freshness state;
@@ -998,26 +1033,26 @@ invitation**, **Public named channel**, or **UMSH resource**. It includes:
 - conflict or duplicate information.
 
 The confirmation button names the result: **Message**, **Save Peer**, **Join
-channel**, or **Open resource**. **Cancel** is always available. Scanning never
+group**, or **Open resource**. **Cancel** is always available. Scanning never
 adds state before this sheet.
 
 ## Sharing on iOS
 
 Use the system share sheet for public identity and URI sharing. A QR sheet adds
 brightness-friendly presentation, a readable type label, complete Base58 address, and
-Copy/Share actions. Private channel invitations require a disclosure before the
+Copy/Share actions. Private group invitations require a disclosure before the
 share sheet. Identity sharing defaults to signed public metadata without
 location.
 
 Import previews do not place a decorative key glyph above the content. A key
 icon can be mistaken for unlabeled key material or an action. The navigation
-title states **Private channel invitation**, while the actual shared key appears
+title states **Private group invitation**, while the actual shared key appears
 only in the labeled invitation-details section using the protocol's canonical
 key presentation.
 
 ## iPad behavior
 
-Conversations, Peers, and Channels use a two-column split when space permits: list or
+Chats, Peers, and Groups use a two-column split when space permits: list or
 sidebar on the leading side, selected detail on the trailing side. Settings may
 use a grouped sidebar and detail. Preserve visible selection and support
 keyboard navigation, context menus, drag-and-drop of UMSH URIs, and multiple

@@ -30,28 +30,38 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
     /// said in its transcript. A tap on one is about the node. See
     /// `postPeerHeard`.
     private static let peerAddressKey = "umsh.peerAddress"
+    /// Marks the one notification about message requests. See
+    /// `postMessageRequests`.
+    private static let requestsKey = "umsh.requests"
     private static let messageCategoryIdentifier = "umsh.chat.message"
     private static let replyActionIdentifier = "umsh.chat.reply"
 
     /// What a tapped notification asks the interface to show.
     enum Destination: Equatable, Sendable {
-        /// The transcript with this peer or channel, by conversation address.
+        /// The transcript with this peer or group, by conversation address.
         case conversation(String)
         /// This node, by canonical address. Where that lands is the
         /// interface's call: nothing about the node need have been said.
         case peer(String)
+        /// The message requests.
+        case requests
     }
 
-    /// Peer address of the conversation currently on screen, if any.
-    /// Read from the delegate callbacks; written by the UI on navigation.
-    private let visibleConversation = OSAllocatedUnfairLock<String?>(initialState: nil)
+    /// The conversations on screen, by address, each with how many
+    /// transcripts show it. Read from the delegate callbacks; written by the
+    /// UI on navigation. Counted rather than a single address because an
+    /// iPad shows a transcript in every window that has one open, and two
+    /// windows may show the same conversation.
+    private let visibleConversations = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
 
     /// The live subscriber's continuation, if any, and the destination a
     /// tap asked for while there was none. See `navigationRequests()`.
     private let tapState = OSAllocatedUnfairLock<TapState>(initialState: TapState())
 
     private struct TapState {
-        var continuation: AsyncStream<Destination>.Continuation?
+        /// Every window's subscription, oldest first, with the scene session
+        /// it navigates.
+        var subscribers: [(id: UUID, sceneID: String, continuation: AsyncStream<Destination>.Continuation)] = []
         var pending: Destination?
     }
 
@@ -111,26 +121,30 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
     }
 
     @objc private func applicationWillEnterForeground() {
-        if let visible = visibleConversation.withLock({ $0 }) {
+        for visible in visibleConversations.withLock({ Array($0.keys) }) {
             removeDeliveredNotifications(conversationAddress: visible)
         }
     }
 
     /// Where tapped notifications ask to go. The UI consumes this stream and
-    /// navigates. Each call starts a fresh subscription and ends any previous
-    /// one: the consuming task lives in the interface and restarts when the
-    /// interface is rebuilt, and a stream its cancelled predecessor had
-    /// terminated would swallow every later tap.
+    /// navigates. Each window with the tabs subscribes, naming its scene
+    /// session; a tap goes to the window the system brings forward for it,
+    /// or, where that one has no tabs, to the newest that does.
     ///
     /// A tap that arrives before anyone is subscribed is held rather than
     /// dropped. Tapping a notification is exactly what launches a terminated
     /// app, and this delegate is answering while the interface it routes
     /// through is still being built.
-    func navigationRequests() -> AsyncStream<Destination> {
+    func navigationRequests(sceneID: String) -> AsyncStream<Destination> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let id = UUID()
+            continuation.onTermination = { [tapState] _ in
+                tapState.withLock { state in
+                    state.subscribers.removeAll { $0.id == id }
+                }
+            }
             tapState.withLock { state in
-                state.continuation?.finish()
-                state.continuation = continuation
+                state.subscribers.append((id, sceneID, continuation))
                 if let pending = state.pending {
                     state.pending = nil
                     continuation.yield(pending)
@@ -139,14 +153,36 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
         }
     }
 
-    func setVisibleConversation(conversationAddress: String?) {
-        visibleConversation.withLock { $0 = conversationAddress }
+    /// Hands a tap to the window the system brought forward for it. Where
+    /// that window has no tabs—a conversation window—the newest window that
+    /// does takes the tap and is brought forward in its place.
+    @MainActor
+    private func deliver(_ destination: Destination, toScene targetID: String?) {
+        let elsewhere: String? = tapState.withLock { state in
+            if let target = state.subscribers.last(where: { $0.sceneID == targetID }) {
+                target.continuation.yield(destination)
+                return nil
+            }
+            guard let newest = state.subscribers.last else {
+                state.pending = destination
+                return nil
+            }
+            newest.continuation.yield(destination)
+            return targetID == nil ? nil : newest.sceneID
+        }
+        if let elsewhere,
+           let session = UIApplication.shared.openSessions.first(where: { $0.persistentIdentifier == elsewhere }) {
+            UIApplication.shared.requestSceneSessionActivation(session, userActivity: nil, options: nil)
+        }
+    }
+
+    /// A transcript of this conversation came on screen.
+    func showVisibleConversation(conversationAddress: String) {
+        visibleConversations.withLock { $0[conversationAddress, default: 0] += 1 }
         // Opening the transcript is also the moment its delivered
         // notifications go stale: everything they announce is now on screen,
         // and they should not linger in Notification Center as unread bait.
-        if let conversationAddress {
-            removeDeliveredNotifications(conversationAddress: conversationAddress)
-        }
+        removeDeliveredNotifications(conversationAddress: conversationAddress)
     }
 
     /// Withdraw delivered notifications for a conversation the user is now
@@ -177,15 +213,14 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
-    /// Clear only if this conversation is still the visible one. When the
-    /// user switches transcripts, the new view's appearance can precede the
-    /// old view's disappearance; the stale disappearance must not erase the
-    /// fresh state.
-    func clearVisibleConversation(ifMatching conversationAddress: String) {
-        visibleConversation.withLock { visible in
-            if visible == conversationAddress {
-                visible = nil
-            }
+    /// A transcript of this conversation went off screen. Counted, so the
+    /// order of one transcript's disappearance and another's appearance
+    /// does not matter: switching between two transcripts of one
+    /// conversation leaves it visible.
+    func hideVisibleConversation(conversationAddress: String) {
+        visibleConversations.withLock { visible in
+            guard let count = visible[conversationAddress] else { return }
+            visible[conversationAddress] = count > 1 ? count - 1 : nil
         }
     }
 
@@ -230,13 +265,13 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
     /// Post a notification for a durably persisted inbound message.
     ///
     /// `sender` names who sent it within a group conversation, where the
-    /// title is the channel and the body alone would not say who is talking.
+    /// title is the group and the body alone would not say who is talking.
     /// A direct message needs no sender: the title already is one. The
     /// identity parameters feed the communication styling—the sender's
     /// avatar and chat grouping—and the title/subtitle stay behind them as
     /// the fallback for anywhere that styling does not reach.
     ///
-    /// `channel` is what makes this a group message: it names the room, and
+    /// `group` is what makes this a group message: it names the room, and
     /// its badge becomes the icon, so the notification says where as well as
     /// who.
     ///
@@ -250,7 +285,7 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
         sender: String?,
         senderAddress: String?,
         senderHint: MeshNodeHint?,
-        channel: AvatarStyle?,
+        group: AvatarStyle?,
         offersReply: Bool,
         body: String
     ) {
@@ -273,7 +308,7 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             sender: sender,
             senderAddress: senderAddress,
             senderHint: senderHint,
-            channel: channel,
+            group: group,
             body: body
         )
         let request = UNNotificationRequest(
@@ -354,7 +389,7 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             title: undelivered
                 ? String(
                     localized: "Unable to deliver message to \(displayName)",
-                    comment: "Notification title: a message of ours did not reach this peer or channel."
+                    comment: "Notification title: a message of ours did not reach this peer or group."
                 )
                 : String(
                     localized: "Message to \(displayName) unconfirmed",
@@ -388,6 +423,36 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             alwaysPresent: true,
             aboutPeer: true
         )
+    }
+
+    /// Say that someone the user has not accepted sent a message.
+    ///
+    /// Nothing they wrote and no name they gave is shown: a request is from
+    /// a key anyone can mint, and its words are not the user's to be shown
+    /// unasked. One notification, replaced rather than added to, and
+    /// passive, so a stream of new keys cannot light the screen. The core
+    /// raises this at most once in ten minutes.
+    func postMessageRequests(count: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = String(
+            localized: "\(count) message requests",
+            comment: "Notification title: people the user has not accepted sent messages. Has plural variants; the singular reads \"New message request\"."
+        )
+        content.threadIdentifier = Self.requestsKey
+        content.interruptionLevel = .passive
+        content.userInfo = [Self.requestsKey: true]
+        let request = UNNotificationRequest(
+            identifier: Self.requestsKey,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                Self.logger.error(
+                    "Could not post requests notice: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
     }
 
     /// A notice about something other than a message, deliberately unlike
@@ -449,16 +514,16 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
         sender: String?,
         senderAddress: String?,
         senderHint: MeshNodeHint?,
-        channel: AvatarStyle?,
+        group: AvatarStyle?,
         body: String
     ) -> UNNotificationContent {
         let handle = senderAddress ?? conversationAddress
         // A group message shows the room it came from, not the face that
-        // spoke: the speaker is already the title, and the channel is the
+        // spoke: the speaker is already the title, and the group is the
         // one thing the phone's banner otherwise never says.
         let image: INImage?
-        if let channel {
-            image = avatarImage(channel, design: .rounded)
+        if let group {
+            image = avatarImage(group, design: .rounded)
         } else {
             image = senderHint.flatMap { avatarImage(.peer(hint: $0), design: .monospaced) }
         }
@@ -471,10 +536,10 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             customIdentifier: handle
         )
         let intent = INSendMessageIntent(
-            recipients: channel == nil ? nil : [Self.mePerson()],
+            recipients: group == nil ? nil : [Self.mePerson()],
             outgoingMessageType: .outgoingMessageText,
             content: body,
-            speakableGroupName: channel == nil
+            speakableGroupName: group == nil
                 ? nil
                 : INSpeakableString(spokenPhrase: displayName),
             conversationIdentifier: conversationAddress,
@@ -490,9 +555,9 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             // Styling titles the notification with whoever is speaking, which
             // is right, but it leaves the subtitle alone—and the subtitle
             // was carrying the speaker's name as the unstyled fallback. Left
-            // as-is, a channel message names the sender twice and the channel
+            // as-is, a group message names the sender twice and the group
             // not at all. The room belongs on that second line.
-            guard channel != nil,
+            guard group != nil,
                   let mutable = styled.mutableCopy() as? UNMutableNotificationContent
             else { return styled }
             mutable.subtitle = displayName
@@ -524,7 +589,7 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
     /// One avatar, drawn the way the app draws it, in UIKit strokes—
     /// notification content cannot host a SwiftUI view.
     ///
-    /// Always a circle, including for a channel, whose badge is a rounded
+    /// Always a circle, including for a group, whose badge is a rounded
     /// square everywhere else in the app. The system masks this image to a
     /// circle regardless, so drawing one is the difference between a shape
     /// that was meant and a square with its corners cut off.
@@ -590,8 +655,10 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
         let userInfo = notification.request.content.userInfo
         let conversationAddress = userInfo[Self.conversationAddressKey] as? String
         let alwaysPresent = userInfo[Self.alwaysPresentKey] as? Bool ?? false
-        let visible = visibleConversation.withLock { $0 }
-        if !alwaysPresent, let conversationAddress, conversationAddress == visible {
+        let isVisible = conversationAddress.map { address in
+            visibleConversations.withLock { $0[address] != nil }
+        } ?? false
+        if !alwaysPresent, isVisible {
             // The transcript is on screen; the message is already visible.
             completionHandler([])
         } else {
@@ -644,7 +711,9 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             }
             return
         }
-        let destination: Destination? = if let peerAddress = userInfo[Self.peerAddressKey] as? String {
+        let destination: Destination? = if userInfo[Self.requestsKey] as? Bool == true {
+            .requests
+        } else if let peerAddress = userInfo[Self.peerAddressKey] as? String {
             .peer(peerAddress)
         } else if let conversationAddress {
             .conversation(conversationAddress)
@@ -652,12 +721,9 @@ final class ChatNotificationService: NSObject, UNUserNotificationCenterDelegate,
             nil
         }
         if let destination {
-            tapState.withLock { state in
-                if let continuation = state.continuation {
-                    continuation.yield(destination)
-                } else {
-                    state.pending = destination
-                }
+            nonisolated(unsafe) let response = response
+            Task { @MainActor in
+                deliver(destination, toScene: response.targetScene?.session.persistentIdentifier)
             }
         }
         completionHandler()

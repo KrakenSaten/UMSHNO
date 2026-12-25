@@ -24,14 +24,14 @@ use std::{
 
 use embedded_hal_async::delay::DelayNs;
 use tokio::sync::{Notify, mpsc, oneshot};
-use umsh_core::{ChannelKey, ChannelTag, NodeHint, PayloadType, PublicKey};
+use umsh_core::{GroupKey, NodeHint, PayloadType, PublicKey, ShortGroupId};
 use umsh_crypto::{
     CryptoEngine, NodeIdentity,
     software::{SoftwareAes, SoftwareIdentity, SoftwareSha256},
 };
 use umsh_hal::{
-    Clock, CounterStore, KeyValueStore, Radio, RxBuffered, RxInfo, RxOrigin, Snr, TxError,
-    TxOptions,
+    CadPolicy, Clock, CounterStore, KeyValueStore, Radio, RxBuffered, RxInfo, RxOrigin, Snr,
+    TxError, TxOptions,
 };
 use umsh_mac::{
     Mac, MacHandle, OperatingPolicy, ReceivedPacketRef, RepeaterConfig, RepeaterMode,
@@ -40,17 +40,17 @@ use umsh_mac::{
 use umsh_node::meet::MeetCommand;
 use umsh_node::{
     Host, LocalNode, MacBackend, NodeCapabilities, NodeIdentityPayload, NodeIdentityProfile,
-    NodeRole, PfsSessionRecord, PfsStatus, PongMetadata, Transport,
+    NodeRole, PfsSessionRecord, PongMetadata, Transport,
     location::{MAX_PRECISION, NodeLocation},
 };
 use umsh_sync::AsyncRefCell;
-use umsh_text::chat::{ChannelRegistry, Seeds, TextSource};
+use umsh_text::chat::{GroupRegistry, Seeds, TextSource};
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{ArchiveResult, MAX_FRAME};
 use umsh_text::model::ConversationKey;
 use umsh_text::node_adapter::{
     self, BudgetQuery, Inbound, InboundText, RxSummary, TransmitPolicy, TransmitQueue,
-    WellKnownChannels, channel_send_options, payload_budget, with_flood_reach,
+    WellKnownGroups, group_send_options, payload_budget, with_flood_reach,
 };
 use umsh_ulcp::{frame, ids::prop, items};
 
@@ -60,7 +60,8 @@ use crate::mobile_chat::{
     MobileChatArchiveRecord, MobileChatArchiveResultKind, MobileChatCheckpointRecord,
     MobileChatComposeBatchRecord, MobileChatDeliveryRecord, MobileChatDirection,
     MobileChatMutationKind, MobileChatMutationRecord, MobileChatOriginalRef, MobileChatPartial,
-    MobileChatPresence, MobileChatRegardingRef, MobileChatRepeatRecord, MobileChatResendRecord,
+    MobileChatPartsRequestRecord, MobileChatPartsRequestState, MobileChatPresence,
+    MobileChatRegardingRef, MobileChatRepeatRecord, MobileChatResendRecord,
     MobileChatRxMetadataRecord, MobileChatSenderResolutionRecord, MobileChatState, NotInPlace,
 };
 use crate::store::{MobileAppStore, MobileChatChangesRecord};
@@ -68,11 +69,17 @@ use crate::ulcp::{MobileAnnouncementRecord, UlcpPropertyFrameRecord, UlcpSyncRec
 use crate::{MobileCounterStore, MobileError, MobileIdentity};
 
 mod chat_store;
+mod pfs;
+#[cfg(test)]
+mod refusal_tests;
+mod senders;
 
 #[cfg(test)]
 pub(crate) use chat_store::ChatStoreFaults;
 use chat_store::{ChatStore, ChatStoreCommand};
 pub use chat_store::{MobileChatSendError, MobileChatSendRequest};
+pub use pfs::{MobilePfsOutcome, MobilePfsPhase, MobilePfsSessionRecord};
+pub(crate) use senders::SENDERS;
 
 const MAX_FRAME_SIZE: usize = 256;
 const DEFAULT_FRAME_TIME_MS: u32 = 800;
@@ -119,11 +126,11 @@ pub enum MobileMeshError {
     SendFailed,
     ChatComposeFailed,
     ChatBatchMissing,
-    /// A channel key was not exactly 32 octets.
-    InvalidChannelKey,
-    /// The MAC's channel table is full.
-    ChannelCapacity,
-    /// The conversation address was malformed, or named a channel this
+    /// A group key was not exactly 32 octets.
+    InvalidGroupKey,
+    /// The MAC's group table is full.
+    GroupCapacity,
+    /// The conversation address was malformed, or named a group this
     /// session holds no key for.
     UnknownConversation,
     /// A shared location did not name a place: a non-finite or
@@ -154,8 +161,8 @@ impl fmt::Display for MobileMeshError {
             Self::SendFailed => "MESH_SEND_FAILED",
             Self::ChatComposeFailed => "MESH_CHAT_COMPOSE_FAILED",
             Self::ChatBatchMissing => "MESH_CHAT_BATCH_MISSING",
-            Self::InvalidChannelKey => "MESH_INVALID_CHANNEL_KEY",
-            Self::ChannelCapacity => "MESH_CHANNEL_CAPACITY",
+            Self::InvalidGroupKey => "MESH_INVALID_GROUP_KEY",
+            Self::GroupCapacity => "MESH_GROUP_CAPACITY",
             Self::UnknownConversation => "MESH_UNKNOWN_CONVERSATION",
             Self::InvalidLocation => "MESH_INVALID_LOCATION",
             Self::InvalidRequest => "MESH_INVALID_REQUEST",
@@ -189,9 +196,9 @@ pub struct MobileMeshPingEventRecord {
     /// recorded, so no count is claimed.
     pub hop_count: Option<u8>,
     /// Authenticated intermediate-repeater hints, the repeater nearest this
-    /// device first. The two endpoints are not included. Empty when the
-    /// response's trace lost hops in transit, since it would name only part
-    /// of the path.
+    /// device first. The two endpoints are not included. When the
+    /// response's trace lost hops in transit, only the nearest ones, and
+    /// `trace_truncated` says so.
     pub route_hints: Vec<Vec<u8>>,
     /// How each repeater in `route_hints` heard the node one step farther
     /// from this device, entry for entry. Empty unless the response carried
@@ -205,13 +212,72 @@ pub struct MobileMeshPingEventRecord {
     /// first attempt was lost on the way out or its acknowledgment on the
     /// way back.
     pub via_route_retry: bool,
+    /// Whether the response's trace lost the hops nearest the peer in
+    /// transit, so `route_hints` is not the whole path.
+    #[uniffi(default)]
+    pub trace_truncated: bool,
+    /// The way the ping went out, as the peer reported hearing it. Absent
+    /// when the peer answered with a bare acknowledgment, and on a ping
+    /// down an explicit path, which asks for no report.
+    #[uniffi(default)]
+    pub forward: Option<MobileMeshPingLegRecord>,
 }
 
-/// The record of a ping answered as `metadata` says. The record has no way
-/// to say its path is partial, so a trace that lost hops in transit is
-/// withheld rather than shown whole.
+/// One way a ping crossed, as its trace recorded it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileMeshPingLegRecord {
+    /// Radio links the leg crossed, counting the final one: a direct leg is
+    /// one hop. Absent when it was source-routed without a complete trace.
+    pub hop_count: Option<u8>,
+    /// The repeaters the trace names, nearest this device first. When the
+    /// trace lost hops in transit, only the ones nearest this device on the
+    /// way back, and the ones nearest the peer on the way out.
+    pub route_hints: Vec<Vec<u8>>,
+    /// How each repeater in `route_hints` heard the hop into it, entry for
+    /// entry, or empty when the trace carried no signal.
+    pub trace_signal: Vec<MobileTraceSignalRecord>,
+    /// Whether the trace lost the hops nearest the leg's sender in transit.
+    pub truncated: bool,
+    /// How the final hop's receiver heard it. Both are absent when it came
+    /// over a point-to-point link.
+    pub rssi_dbm: Option<i16>,
+    pub snr_centibels: Option<i16>,
+}
+
+impl From<&umsh_node::ForwardLeg> for MobileMeshPingLegRecord {
+    fn from(leg: &umsh_node::ForwardLeg) -> Self {
+        Self {
+            hop_count: leg.hop_count,
+            route_hints: leg.route_hints.iter().map(|hint| hint.0.to_vec()).collect(),
+            trace_signal: leg
+                .trace_signal
+                .iter()
+                .copied()
+                .map(MobileTraceSignalRecord::from)
+                .collect(),
+            truncated: leg.trace_truncated,
+            rssi_dbm: leg.rssi_dbm,
+            snr_centibels: leg.snr_centibels,
+        }
+    }
+}
+
+impl MobileMeshPingEventRecord {
+    /// The way back, as a leg.
+    pub(crate) fn back_leg(&self) -> MobileMeshPingLegRecord {
+        MobileMeshPingLegRecord {
+            hop_count: self.hop_count,
+            route_hints: self.route_hints.clone(),
+            trace_signal: self.trace_signal.clone(),
+            truncated: self.trace_truncated,
+            rssi_dbm: self.rssi_dbm,
+            snr_centibels: self.snr_centibels,
+        }
+    }
+}
+
+/// The record of a ping answered as `metadata` says.
 fn ping_reply_record(operation_id: u64, metadata: &PongMetadata) -> MobileMeshPingEventRecord {
-    let traced = !metadata.trace_truncated;
     MobileMeshPingEventRecord {
         operation_id,
         outcome: MobileMeshPingOutcome::Reply,
@@ -220,13 +286,11 @@ fn ping_reply_record(operation_id: u64, metadata: &PongMetadata) -> MobileMeshPi
         route_hints: metadata
             .route_hints
             .iter()
-            .filter(|_| traced)
             .map(|hint| hint.0.to_vec())
             .collect(),
         trace_signal: metadata
             .trace_signal
             .iter()
-            .filter(|_| traced)
             .copied()
             .map(MobileTraceSignalRecord::from)
             .collect(),
@@ -234,6 +298,8 @@ fn ping_reply_record(operation_id: u64, metadata: &PongMetadata) -> MobileMeshPi
         snr_centibels: metadata.snr_centibels,
         lqi: metadata.lqi,
         via_route_retry: metadata.via_route_retry,
+        trace_truncated: metadata.trace_truncated,
+        forward: metadata.forward.as_ref().map(MobileMeshPingLegRecord::from),
     }
 }
 
@@ -573,8 +639,8 @@ pub struct MobileMeshAdvertisementRecord {
     ///
     /// When `true` the claims are the sender's own, and an `Unsigned`
     /// bundle is trustworthy. When `false` the frame proves nothing about
-    /// who wrote the bundle, a channel's MIC included, since any member of
-    /// the channel holds its key; the platform must then require a `Valid`
+    /// who wrote the bundle, a group's MIC included, since any member of
+    /// the group holds its key; the platform must then require a `Valid`
     /// embedded signature before trusting any claim.
     pub source_authenticated: bool,
 }
@@ -1012,6 +1078,9 @@ pub struct MobileMeshSessionUpdateRecord {
     /// under a session with forward secrecy, when they changed since the
     /// last poll. A session starts with none.
     pub forward_secret_conversations: Option<Vec<String>>,
+    /// Each peer's session with forward secrecy, as this phone knows it,
+    /// when any changed since the last poll.
+    pub pfs_sessions: Option<Vec<MobilePfsSessionRecord>>,
     /// Add Peer's contact exchange, when it changed since the last poll.
     pub meet: Option<MobileMeetStateRecord>,
 }
@@ -1025,6 +1094,11 @@ pub struct MobileMeshOutboundFrameRecord {
     /// own the channel-access window the moment the received frame ends; clear
     /// for originated and forwarded traffic, which must listen before talking.
     pub nocca: bool,
+    /// With `nocca`, the time on the radio's reception clock before which
+    /// the transmission must begin to skip the check
+    /// (`TX_FLAG_NOCCA_UNTIL`); `None` leaves `nocca` unbounded. Pass it to
+    /// `MobileUlcpSession::transmit_raw`.
+    pub nocca_until: Option<u32>,
     /// This frame's transmit power in dBm, raised by the device to the
     /// least its radio can transmit; `None` sends at the configured power.
     /// Pass it to `MobileUlcpSession::transmit_raw`.
@@ -1046,6 +1120,10 @@ pub struct MobileMeshRxRecord {
     /// Seconds the frame spent queued before delivery; zero for a live
     /// reception.
     pub age_seconds: u32,
+    /// When the reception ended, on the radio's 32-bit reception clock;
+    /// `None` when the radio gives no time, and the frame then earns no
+    /// immediate reply.
+    pub rx_end_ms: Option<u32>,
 }
 
 /// One entry for the radio's host peer-key table (`PROP_HOST_PEER_KEYS`):
@@ -1079,16 +1157,19 @@ pub struct MobilePeerRegistrationRecord {
     pub mobile: bool,
 }
 
-/// One channel the platform hands the session at registration.
+/// One group the platform hands the session at registration.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct MobileChannelRegistrationRecord {
-    /// The 32-byte channel key.
+pub struct MobileGroupRegistrationRecord {
+    /// The 32-byte group key.
     pub key: Vec<u8>,
-    /// The user's flood-hop ceiling for this channel, or `None` for the
+    /// The user's flood-hop ceiling for this group, or `None` for the
     /// session-wide default. Whatever is asked, the well-known `public`
-    /// and `EMERGENCY` channels are held to the ceiling the protocol
+    /// and `EMERGENCY` groups are held to the ceiling the protocol
     /// fixes for them.
     pub max_flood_hops: Option<u8>,
+    /// The two-byte region code the group's floods are confined to, or
+    /// `None` to leave them unconfined.
+    pub region_code: Option<Vec<u8>>,
 }
 
 enum WorkerCommand {
@@ -1104,12 +1185,12 @@ enum WorkerCommand {
         peers: Vec<PublicKey>,
         response: oneshot::Sender<Result<(), MobileMeshError>>,
     },
-    RegisterChannels {
-        channels: Vec<(ChannelKey, Option<u8>)>,
+    RegisterGroups {
+        groups: Vec<(GroupKey, Option<u8>, Option<[u8; 2]>)>,
         response: oneshot::Sender<Result<(), MobileMeshError>>,
     },
-    RemoveChannelsByTag {
-        tags: Vec<ChannelTag>,
+    RemoveGroupsByShortId {
+        short_ids: Vec<ShortGroupId>,
         response: oneshot::Sender<Result<(), MobileMeshError>>,
     },
     Ping {
@@ -1182,7 +1263,7 @@ enum WorkerCommand {
     /// A response over the carriage its request arrived on.
     SendResponse {
         to: PublicKey,
-        channel: Option<ChannelKey>,
+        group: Option<GroupKey>,
         ack_mic: Option<[u8; 4]>,
         payload: Vec<u8>,
         response: oneshot::Sender<Result<(), MobileMeshError>>,
@@ -1236,6 +1317,18 @@ enum WorkerCommand {
     },
     SetFloodHops {
         settings: FloodHopSettings,
+        response: oneshot::Sender<()>,
+    },
+    AutomaticSecrecy {
+        peers: BTreeSet<[u8; 32]>,
+        response: oneshot::Sender<()>,
+    },
+    StartSecrecy {
+        peer: PublicKey,
+        response: oneshot::Sender<()>,
+    },
+    EndSecrecy {
+        peer: PublicKey,
         response: oneshot::Sender<()>,
     },
     PeerRoute {
@@ -1345,6 +1438,7 @@ enum MobileChatWorkerEvent {
     Mutation(MobileChatMutationRecord),
     Resent(MobileChatResendRecord),
     Aliased(MobileChatAliasRecord),
+    PartsRequest(MobileChatPartsRequestRecord),
     SenderResolution(MobileChatSenderResolutionRecord),
     Delivery(MobileChatDeliveryRecord),
     Repeats(MobileChatRepeatRecord),
@@ -1355,9 +1449,20 @@ enum MobileChatWorkerEvent {
 enum BridgeRadioError {
     Closed,
     FrameTooLarge,
-    /// The frame never aired: the platform rejected it or never reported
-    /// on it, or it was held back while a rejection was handled.
-    Rejected,
+    /// The frame did not leave the radio: the platform refused it, its
+    /// result never came, or a link-wide failure caught it first.
+    NotSent,
+}
+
+/// What became of a frame handed to the platform for transmission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransmitOutcome {
+    Sent,
+    /// The radio found the channel busy and did not send the frame. The
+    /// MAC decides when to try again, after hearing what held the channel.
+    ChannelBusy,
+    /// The frame was lost, with whatever was queued behind it.
+    Failed,
 }
 
 struct BridgeTransmitCompletions {
@@ -1380,7 +1485,7 @@ struct BridgeTransmitCompletions {
     /// never lose one and leave the bridge poisoned for good.
     failure_requested: AtomicBool,
     failure: tokio::sync::Notify,
-    pending: Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
+    pending: Mutex<BTreeMap<u64, oneshot::Sender<TransmitOutcome>>>,
     /// How long a transmit waits for its completion before failing it;
     /// [`TRANSMIT_COMPLETION_TIMEOUT`] outside tests.
     timeout: Option<Duration>,
@@ -1408,7 +1513,7 @@ impl BridgeTransmitCompletions {
     fn allocate(
         &self,
         generation: u64,
-        completion: oneshot::Sender<bool>,
+        completion: oneshot::Sender<TransmitOutcome>,
     ) -> Result<Option<u64>, BridgeRadioError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
         let mut pending = self.pending.lock().map_err(|_| BridgeRadioError::Closed)?;
@@ -1480,19 +1585,19 @@ impl BridgeTransmitCompletions {
     /// frame still waiting. A rejected frame fails the whole outbound batch,
     /// so a failure poisons before it releases the wait, keeping the MAC
     /// drain from dispatching the frames queued behind it.
-    fn report(&self, id: u64, transmitted: bool) -> bool {
-        if !transmitted && !self.poison_if_pending(id) {
+    fn report(&self, id: u64, outcome: TransmitOutcome) -> bool {
+        if outcome == TransmitOutcome::Failed && !self.poison_if_pending(id) {
             return false;
         }
-        self.complete(id, transmitted)
+        self.complete(id, outcome)
     }
 
-    fn complete(&self, id: u64, transmitted: bool) -> bool {
+    fn complete(&self, id: u64, outcome: TransmitOutcome) -> bool {
         self.pending
             .lock()
             .ok()
             .and_then(|mut pending| pending.remove(&id))
-            .is_some_and(|completion| completion.send(transmitted).is_ok())
+            .is_some_and(|completion| completion.send(outcome).is_ok())
     }
 
     fn fail_all(&self) {
@@ -1503,7 +1608,7 @@ impl BridgeTransmitCompletions {
             .map(|mut pending| core::mem::take(&mut *pending))
             .unwrap_or_default();
         for completion in completions.into_values() {
-            let _ = completion.send(false);
+            let _ = completion.send(TransmitOutcome::Failed);
         }
     }
 }
@@ -1534,10 +1639,15 @@ impl Radio for BridgeRadio {
         if data.len() > MAX_FRAME_SIZE {
             return Err(TxError::Io(BridgeRadioError::FrameTooLarge));
         }
-        // The MAC skips CAD only for immediate acks (channel-access.md
-        // § Immediate ACK Transmission); every other policy asks the
-        // device to listen before talking.
-        let nocca = matches!(options.cad, umsh_hal::CadPolicy::Skip);
+        // The MAC skips CAD only for an immediate reply before its deadline
+        // (UEP-0012 § Immediate Acknowledgment), which is on the radio's
+        // reception clock, so the radio judges it; every other policy asks
+        // the device to listen before talking.
+        let (nocca, nocca_until) = match options.cad {
+            CadPolicy::Skip => (true, None),
+            CadPolicy::SkipUntil { deadline_ms } => (true, Some(deadline_ms as u32)),
+            CadPolicy::Gate | CadPolicy::RetryFor { .. } => (false, None),
+        };
         let (completion_tx, completion_rx) = oneshot::channel();
         let generation = self.completions.generation();
         let Some(id) = self
@@ -1546,13 +1656,14 @@ impl Radio for BridgeRadio {
             .map_err(TxError::Io)?
         else {
             // A link-wide failure raced this send before it reached the
-            // platform: held back, it never aired.
-            return Err(TxError::Io(BridgeRadioError::Rejected));
+            // platform.
+            return Err(TxError::Io(BridgeRadioError::NotSent));
         };
         match self.outbound.send(MobileMeshOutboundFrameRecord {
             id,
             data: data.to_vec(),
             nocca,
+            nocca_until,
             power_dbm: options.power_dbm,
         }) {
             Ok(()) => {}
@@ -1560,11 +1671,11 @@ impl Radio for BridgeRadio {
             // rejected frame would, and so does the batch behind it.
             Err(std_mpsc::TrySendError::Full(_)) => {
                 self.completions.poison();
-                let _ = self.completions.complete(id, false);
-                return Err(TxError::Io(BridgeRadioError::Rejected));
+                let _ = self.completions.complete(id, TransmitOutcome::Failed);
+                return Err(TxError::Io(BridgeRadioError::NotSent));
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
-                let _ = self.completions.complete(id, false);
+                let _ = self.completions.complete(id, TransmitOutcome::Failed);
                 return Err(TxError::Io(BridgeRadioError::Closed));
             }
         }
@@ -1581,13 +1692,14 @@ impl Radio for BridgeRadio {
             None => Ok(completion_rx.await),
         };
         match completion {
-            Ok(Ok(true)) => Ok(()),
-            // The public completion API poisons the bridge before releasing
-            // this wait. The MAC drops a frame that fails this way and
-            // carries on, and it must not count it aired: a multicast it
-            // counted aired is finished, and stays sent whatever the worker
-            // later fails.
-            Ok(Ok(false)) => Err(TxError::Io(BridgeRadioError::Rejected)),
+            Ok(Ok(TransmitOutcome::Sent)) => Ok(()),
+            Ok(Ok(TransmitOutcome::ChannelBusy)) => Err(TxError::CadTimeout),
+            // The public completion API poisons the bridge, which fails the
+            // frames queued behind this one, before releasing this wait.
+            // This frame never aired, and the MAC drops it as such: a frame
+            // reported sent here would read as sent wherever no
+            // acknowledgment follows to say otherwise.
+            Ok(Ok(TransmitOutcome::Failed)) => Err(TxError::Io(BridgeRadioError::NotSent)),
             Ok(Err(_)) => Err(TxError::Io(BridgeRadioError::Closed)),
             // No report: treat it exactly as a rejected frame, the way
             // complete_outbound_frame does—poison, which suppresses the
@@ -1596,8 +1708,8 @@ impl Radio for BridgeRadio {
             // finds no ticket and is ignored.
             Err(_elapsed) => {
                 self.completions.poison();
-                let _ = self.completions.complete(id, false);
-                Err(TxError::Io(BridgeRadioError::Rejected))
+                let _ = self.completions.complete(id, TransmitOutcome::Failed);
+                Err(TxError::Io(BridgeRadioError::NotSent))
             }
         }
     }
@@ -1619,11 +1731,21 @@ impl Radio for BridgeRadio {
                     rssi: frame.record.rssi_dbm.unwrap_or(0),
                     snr: Snr::from_centibels(frame.record.snr_cb.unwrap_or(0)),
                     lqi: frame.record.lqi.and_then(core::num::NonZeroU8::new),
-                    origin: RxOrigin::Air,
+                    // A reception the device could not measure—one from a
+                    // LAN bearer, say—was not heard off the air here, and
+                    // earns no immediate acknowledgment.
+                    origin: if frame.record.snr_cb.is_none() {
+                        RxOrigin::Backhaul
+                    } else {
+                        RxOrigin::Air
+                    },
                     buffered: frame.record.was_buffered.then_some(RxBuffered {
                         age_s: frame.record.age_seconds,
                         acked: frame.record.was_acknowledged,
                     }),
+                    // The radio's clock is its reception clock, as wide as
+                    // `RX_END` carries it.
+                    rx_end_ms: frame.record.rx_end_ms.map(u64::from),
                 }))
             }
             Poll::Ready(None) => Poll::Ready(Err(BridgeRadioError::Closed)),
@@ -1761,17 +1883,25 @@ impl umsh_mac::Platform for MobilePlatform {
     type KeyValueStore = MemoryKeyValueStore;
 }
 
+/// How many sessions with forward secrecy the phone holds at once.
+const MOBILE_PFS_SESSIONS: usize = 8;
+
+/// Identity slots of the phone's in-memory MAC: its own identity, one per
+/// session with forward secrecy, and two for Meet (the open session, and
+/// one closed and still finishing its last frames).
+const MOBILE_MAC_IDENTITIES: usize = 1 + MOBILE_PFS_SESSIONS + 2;
+
 /// Peer capacity of the phone's in-memory MAC. The embedded default (16) is
 /// sized for microcontroller RAM; the app registers a peer per conversation
 /// plus every checkpointed stream, which can plausibly exceed it, and phone
 /// RAM is not the constraint.
 const MOBILE_MAC_PEERS: usize = 64;
 
-/// Channel capacity of the phone's in-memory MAC. The embedded default of 8
+/// Group capacity of the phone's in-memory MAC. The embedded default of 8
 /// is sized for microcontroller RAM and already spends two slots on the
-/// default `public` and `EMERGENCY` channels; per-channel replay state is a
-/// few hundred bytes, which phone RAM does not need to ration.
-const MOBILE_MAC_CHANNELS: usize = 32;
+/// Public and `EMERGENCY` groups; per-group replay state is a few hundred
+/// bytes, which phone RAM does not need to ration.
+const MOBILE_MAC_GROUPS: usize = 32;
 
 /// How many peers may have a manual path held at once. A person sets each
 /// one by hand, so this is far more than will be used.
@@ -1779,9 +1909,9 @@ const MOBILE_MAC_ROUTE_HOLDS: usize = 32;
 
 type MobileMac = Mac<
     MobilePlatform,
-    { umsh_mac::DEFAULT_IDENTITIES },
+    MOBILE_MAC_IDENTITIES,
     MOBILE_MAC_PEERS,
-    MOBILE_MAC_CHANNELS,
+    MOBILE_MAC_GROUPS,
     { umsh_mac::DEFAULT_ACKS },
     { umsh_mac::DEFAULT_TX },
     { umsh_mac::DEFAULT_FRAME },
@@ -1812,7 +1942,7 @@ pub struct MobileMeshSession {
     advertisements: Mutex<std_mpsc::Receiver<MobileMeshAdvertisementRecord>>,
     peer_heard: Arc<HeardSlot>,
     local_hints: Arc<Slot<Vec<Vec<u8>>>>,
-    forward_secret_conversations: Arc<Slot<Vec<String>>>,
+    forward_secret_conversations: Arc<Slot<SecrecyReport>>,
     meet_states: Arc<Slot<MobileMeetStateRecord>>,
     /// The longest frame's airtime at the radio's settings, in ms; 0 until
     /// the platform reports it.
@@ -1826,9 +1956,9 @@ pub struct MobileMeshSession {
     chat_store: OnceLock<ChatStore>,
     /// What stored chat effects changed since the last poll.
     chat_changes: Mutex<Option<MobileChatChangesRecord>>,
-    /// The key digest of each registered channel, by the address of its
-    /// group conversation: how a stored channel row is found from traffic.
-    channel_digests: Mutex<HashMap<String, String>>,
+    /// The key digest of each registered group, by the address of its
+    /// chat: how a stored group row is found from traffic.
+    group_digests: Mutex<HashMap<String, String>>,
     dropped: Arc<Dropped>,
     next_operation_id: Mutex<u64>,
     wake: Arc<WakeSignal>,
@@ -1841,6 +1971,27 @@ pub struct MobileMeshSession {
 }
 
 impl MobileMeshSession {
+    /// [`complete_outbound_frame`](Self::complete_outbound_frame), telling a
+    /// busy channel from a lost frame.
+    pub(crate) fn finish_outbound_frame(
+        &self,
+        frame_id: u64,
+        outcome: TransmitOutcome,
+    ) -> Result<(), MobileMeshError> {
+        if outcome == TransmitOutcome::Failed {
+            // A rejected frame fails the whole outbound batch. Poison before
+            // releasing this frame's wait so the MAC drain cannot dispatch
+            // the frames queued behind it (see fail_outbound_transmissions).
+            if self.commands.is_closed() || !self.transmit_completions.poison_if_pending(frame_id) {
+                return Err(MobileMeshError::SessionUnavailable);
+            }
+        }
+        self.transmit_completions
+            .complete(frame_id, outcome)
+            .then_some(())
+            .ok_or(MobileMeshError::SessionUnavailable)
+    }
+
     /// Ask for the missing parts of `partial`, a stored message that came
     /// in part. Returns the facade session and handle the message goes by
     /// from now on, or `None` when nothing could be asked.
@@ -1854,6 +2005,69 @@ impl MobileMeshSession {
                 partial: Box::new(partial),
                 response,
             })
+            .await
+            .map_err(|_| MobileMeshError::SessionUnavailable)?;
+        result
+            .await
+            .map_err(|_| MobileMeshError::SessionUnavailable)
+    }
+
+    /// Name the senders this phone's identity accepts, by address, and
+    /// whether it refuses the rest. While it refuses, their
+    /// acknowledgment-requested frames are declined unacknowledged and
+    /// their text is dropped; either way their conversations get only a
+    /// capped share of the chat engine. In effect for the next frame
+    /// heard. An address that does not parse names nobody.
+    pub(crate) fn set_sender_policy(&self, refuse_strangers: bool, accepted: &[String]) {
+        let accepted = accepted
+            .iter()
+            .filter_map(|address| decode_peer(address).ok())
+            .map(|key| key.0)
+            .collect();
+        SENDERS.set(&self.local_key, refuse_strangers, accepted);
+    }
+
+    /// Name the peers with Automatic PFS on: each direct message to them
+    /// goes under a session with forward secrecy unless the composer says
+    /// otherwise. An address that does not parse names nobody.
+    pub(crate) async fn set_automatic_secrecy(
+        &self,
+        peers: &[String],
+    ) -> Result<(), MobileMeshError> {
+        let peers = peers
+            .iter()
+            .filter_map(|address| decode_peer(address).ok())
+            .map(|key| key.0)
+            .collect();
+        self.worker(|response| WorkerCommand::AutomaticSecrecy { peers, response })
+            .await
+    }
+
+    /// Ask `address` for a session with forward secrecy, unless one is held
+    /// or asked for. How it goes arrives as `pfs_sessions`.
+    pub(crate) async fn start_secrecy(&self, address: &str) -> Result<(), MobileMeshError> {
+        let peer = decode_peer(address).map_err(|_| MobileMeshError::InvalidPeer)?;
+        self.worker(|response| WorkerCommand::StartSecrecy { peer, response })
+            .await
+    }
+
+    /// End the session with forward secrecy with `address`, or the request
+    /// for one. What waits on it fails, undelivered.
+    pub(crate) async fn end_secrecy(&self, address: &str) -> Result<(), MobileMeshError> {
+        let peer = decode_peer(address).map_err(|_| MobileMeshError::InvalidPeer)?;
+        self.worker(|response| WorkerCommand::EndSecrecy { peer, response })
+            .await
+    }
+
+    /// Send the worker the command `command` makes, and wait for its
+    /// answer.
+    async fn worker(
+        &self,
+        command: impl FnOnce(oneshot::Sender<()>) -> WorkerCommand,
+    ) -> Result<(), MobileMeshError> {
+        let (response, result) = oneshot::channel();
+        self.commands
+            .send(command(response))
             .await
             .map_err(|_| MobileMeshError::SessionUnavailable)?;
         result
@@ -1882,9 +2096,10 @@ impl MobileMeshSession {
         .await
     }
 
-    /// Send one traced ping to `peer`: a No-Op whose acknowledgment is the
-    /// answer. Without a `path` it pings the usual way; with one it sends
-    /// the ping down exactly that path, to test it without installing it.
+    /// Send one traced ping to `peer`, whose acknowledgment is the answer.
+    /// Without a `path` it pings the usual way, with a Route Report Request
+    /// that asks the peer how the ping went out; with one it sends a No-Op
+    /// down exactly that path, to test it without installing it.
     ///
     /// The ping ends with `Reply` when it is acknowledged and `TimedOut`
     /// when the MAC gives up on it, which is after its retries and its
@@ -1968,7 +2183,7 @@ impl MobileMeshSession {
     }
 
     /// Add one item to a multiple-value property on a device across the
-    /// mesh—a peer key, an administrator key, a channel key.
+    /// mesh—a peer key, an administrator key, a group key.
     pub fn begin_management_insert(
         &self,
         peer_address: String,
@@ -2389,11 +2604,11 @@ impl MobileMeshSession {
             .map_err(|_| MobileMeshError::SessionUnavailable)?
     }
 
-    /// Ask a channel member who is known only by their claimed hint to send
+    /// Ask a group member who is known only by their claimed hint to send
     /// their identity.
     ///
     /// A group message carries a 3-byte hint and nothing else, so there is no
-    /// address to unicast a request to. This goes out over the channel itself,
+    /// address to unicast a request to. This goes out over the group itself,
     /// filtered to that hint, and only the member it names answers—with a
     /// targeted unicast, since the request carries this phone's full address.
     ///
@@ -2487,7 +2702,7 @@ impl MobileMeshSession {
     ///
     /// `default_hops` is the ceiling on anything sent because somebody
     /// asked—messages, pings, identity and management requests, a manual
-    /// advertisement—and what a channel registered without a ceiling of
+    /// advertisement—and what a group registered without a ceiling of
     /// its own uses. `beacon_hops` is the budget on a scheduled beacon.
     /// Either may be zero, which reaches direct neighbors only; neither
     /// may exceed what the flood-hop field can carry. The session starts
@@ -2653,8 +2868,8 @@ impl MobileMeshSession {
     }
 
     /// Open Add Peer's contact exchange (`app-meet.md`) under a fresh
-    /// session key, ending any attempt in progress; Try again and Not now
-    /// call this too. `model` is this phone's platform id
+    /// session key, ending any attempt in progress; Try again calls this
+    /// too. `model` is this phone's platform id
     /// (`platforms.json`), which its Hellos carry. What Add Peer shows
     /// arrives as `MobileMeshSessionUpdateRecord::meet`.
     pub async fn open_meet(&self, model: u16) -> Result<(), MobileMeshError> {
@@ -2666,15 +2881,23 @@ impl MobileMeshSession {
         self.meet(MeetRequest::Close).await.map(|_| ())
     }
 
-    /// Ask the device listed as `device` to exchange contacts. Returns
-    /// whether the ask went out.
+    /// Accept the ask of the device listed as `device`, or else ask it to
+    /// exchange contacts, withdrawing this phone's earlier ask. Returns
+    /// whether `device` is now asked or accepted.
     pub async fn ask_to_exchange(&self, device: u32) -> Result<bool, MobileMeshError> {
         self.meet(MeetRequest::Ask { device }).await
     }
 
-    /// Answer the device that asked to exchange.
-    pub async fn answer_exchange(&self, accept: bool) -> Result<(), MobileMeshError> {
-        self.meet(MeetRequest::Answer { accept }).await.map(|_| ())
+    /// Decline the ask of the device listed as `device`. Returns whether
+    /// it had one. The session goes on.
+    pub async fn decline_exchange(&self, device: u32) -> Result<bool, MobileMeshError> {
+        self.meet(MeetRequest::Decline { device }).await
+    }
+
+    /// Withdraw this phone's own ask. Returns whether one was out. The
+    /// session goes on.
+    pub async fn withdraw_ask(&self) -> Result<bool, MobileMeshError> {
+        self.meet(MeetRequest::Withdraw).await
     }
 
     /// The holder found the codes the same, sending this phone's identity,
@@ -2781,56 +3004,61 @@ impl MobileMeshSession {
             .map_err(|_| MobileMeshError::SessionUnavailable)?
     }
 
-    /// Register channels with the live MAC so their traffic is accepted,
-    /// each with the flood-hop ceiling its group messages go out under.
+    /// Register groups with the live MAC so their traffic is accepted,
+    /// each with the flood-hop ceiling its messages go out under.
     ///
     /// Membership itself is persisted by the platform, which replays the whole
     /// joined set through this call when a session starts. Re-registering a
-    /// channel already held is harmless, and is how a changed ceiling
+    /// group already held is harmless, and is how a changed ceiling
     /// takes effect.
-    pub async fn register_channels(
+    pub async fn register_groups(
         &self,
-        channels: Vec<MobileChannelRegistrationRecord>,
+        groups: Vec<MobileGroupRegistrationRecord>,
     ) -> Result<(), MobileMeshError> {
-        let channels = channels
+        let groups = groups
             .into_iter()
-            .map(|channel| {
-                let hops = match channel.max_flood_hops {
+            .map(|group| {
+                let hops = match group.max_flood_hops {
                     Some(hops) if hops > umsh_mac::MAX_FLOOD_HOPS => {
                         return Err(MobileMeshError::InvalidRequest);
                     }
                     hops => hops,
                 };
-                Ok((decode_channel_key(channel.key)?, hops))
+                let region = group
+                    .region_code
+                    .map(|code| <[u8; 2]>::try_from(code.as_slice()))
+                    .transpose()
+                    .map_err(|_| MobileMeshError::InvalidRequest)?;
+                Ok((decode_group_key(group.key)?, hops, region))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let digests = channels
+        let digests = groups
             .iter()
-            .map(|(key, _)| (channel_conversation(key), channel_key_digest(key)))
+            .map(|(key, _, _)| (group_chat_address(key), group_key_digest(key)))
             .collect::<Vec<_>>();
         let (response, result) = oneshot::channel();
         self.commands
-            .send(WorkerCommand::RegisterChannels { channels, response })
+            .send(WorkerCommand::RegisterGroups { groups, response })
             .await
             .map_err(|_| MobileMeshError::SessionUnavailable)?;
         result
             .await
             .map_err(|_| MobileMeshError::SessionUnavailable)??;
-        self.channel_digests
+        self.group_digests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(digests);
         Ok(())
     }
 
-    /// Drop channel keys from the live MAC, so its traffic is no longer
+    /// Drop group keys from the live MAC, so their traffic is no longer
     /// decrypted. Idempotent, like [`Self::remove_peers`].
-    pub async fn remove_channels(&self, keys: Vec<Vec<u8>>) -> Result<(), MobileMeshError> {
-        let addresses = decode_channel_keys(keys)?
+    pub async fn remove_groups(&self, keys: Vec<Vec<u8>>) -> Result<(), MobileMeshError> {
+        let addresses = decode_group_keys(keys)?
             .iter()
-            .map(channel_conversation)
+            .map(group_chat_address)
             .collect();
-        self.remove_channels_by_address(addresses).await
+        self.remove_groups_by_address(addresses).await
     }
 
     pub fn receive(&self, frame: MobileMeshRxRecord) -> Result<(), MobileMeshError> {
@@ -2858,15 +3086,14 @@ impl MobileMeshSession {
         frame_id: u64,
         transmitted: bool,
     ) -> Result<(), MobileMeshError> {
-        // A failure needs the worker to cancel the batch it poisons (see
-        // fail_outbound_transmissions).
-        if !transmitted && self.commands.is_closed() {
-            return Err(MobileMeshError::SessionUnavailable);
-        }
-        self.transmit_completions
-            .report(frame_id, transmitted)
-            .then_some(())
-            .ok_or(MobileMeshError::SessionUnavailable)
+        self.finish_outbound_frame(
+            frame_id,
+            if transmitted {
+                TransmitOutcome::Sent
+            } else {
+                TransmitOutcome::Failed
+            },
+        )
     }
 
     pub async fn restore_chat(
@@ -2956,7 +3183,7 @@ impl MobileMeshSession {
     }
 
     /// Send a message into a conversation, addressed by a peer's address
-    /// or a channel's conversation address. The message is stored before
+    /// or a group's conversation address. The message is stored before
     /// anything goes on the air, and the send runs to its end even if the
     /// caller stops waiting. Needs a store attached.
     pub async fn send_chat(
@@ -3057,32 +3284,35 @@ impl MobileMeshSession {
         self.wake.set_listener(Some(listener));
     }
 
-    /// Drop channels from the live MAC by their conversation addresses: the
+    /// Drop groups from the live MAC by their conversation addresses: the
     /// session already holds each key under its address, so no key need be
-    /// read to let one go. [`Self::remove_channels`] comes here by key. A
-    /// channel the session does not hold is already gone. An address that
-    /// is not a channel's is `InvalidRequest`.
-    pub(crate) async fn remove_channels_by_address(
+    /// read to let one go. [`Self::remove_groups`] comes here by key. A
+    /// group the session does not hold is already gone. An address that
+    /// is not a group's is `InvalidRequest`.
+    pub(crate) async fn remove_groups_by_address(
         &self,
         addresses: Vec<String>,
     ) -> Result<(), MobileMeshError> {
-        let tags = addresses
+        let short_ids = addresses
             .iter()
             .map(|address| {
-                crate::mobile_chat::parse_channel_address(address)
+                crate::mobile_chat::parse_group_address(address)
                     .ok_or(MobileMeshError::InvalidRequest)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (response, result) = oneshot::channel();
         self.commands
-            .send(WorkerCommand::RemoveChannelsByTag { tags, response })
+            .send(WorkerCommand::RemoveGroupsByShortId {
+                short_ids,
+                response,
+            })
             .await
             .map_err(|_| MobileMeshError::SessionUnavailable)?;
         result
             .await
             .map_err(|_| MobileMeshError::SessionUnavailable)??;
         let mut digests = self
-            .channel_digests
+            .group_digests
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for address in addresses {
@@ -3150,7 +3380,11 @@ impl MobileMeshSession {
         let peer_heard_events = self.peer_heard.take();
         // Each report is whole, so only the latest matters.
         let local_destination_hints = self.local_hints.take();
-        let forward_secret_conversations = self.forward_secret_conversations.take();
+        let (forward_secret_conversations, pfs_sessions) = self
+            .forward_secret_conversations
+            .take()
+            .map(|report| (report.conversations, report.sessions))
+            .unzip();
         let meet = self.meet_states.take();
         for line in self.dropped.report() {
             log::warn!("{line}");
@@ -3169,9 +3403,16 @@ impl MobileMeshSession {
             chat_changes,
             local_destination_hints,
             forward_secret_conversations,
+            pfs_sessions,
             meet,
         }
     }
+}
+
+/// What the worker reports of forward secrecy, each part whole.
+struct SecrecyReport {
+    conversations: Vec<String>,
+    sessions: Vec<MobilePfsSessionRecord>,
 }
 
 impl MobileMeshSession {
@@ -3375,7 +3616,7 @@ impl MobileMeshSession {
         client_token: u32,
         request: ChatComposeRequest,
     ) -> Result<MobileChatComposeBatchRecord, MobileMeshError> {
-        // Resolved on the worker, which owns the channel registry an address
+        // Resolved on the worker, which owns the group registry an address
         // may need to be interpreted against.
         let (response, result) = oneshot::channel();
         self.commands
@@ -3455,13 +3696,13 @@ impl MobileMeshSession {
     }
 
     /// Send `payload`, its payload-type octet first, to `to` as a response
-    /// over the carriage its request arrived on: `channel` when that was a
-    /// blind unicast. `ack_mic` is the request's, so the response
+    /// over the carriage its request arrived on: `group` when that was a
+    /// group unicast. `ack_mic` is the request's, so the response
     /// acknowledges it should the standalone acknowledgment be lost.
     pub(crate) async fn send_response(
         &self,
         to: PublicKey,
-        channel: Option<ChannelKey>,
+        group: Option<GroupKey>,
         ack_mic: Option<[u8; 4]>,
         payload: Vec<u8>,
     ) -> Result<(), MobileMeshError> {
@@ -3469,7 +3710,7 @@ impl MobileMeshSession {
         self.commands
             .send(WorkerCommand::SendResponse {
                 to,
-                channel,
+                group,
                 ack_mic,
                 payload,
                 response,
@@ -3601,7 +3842,7 @@ impl MobileMeshSession {
             chat_ready,
             chat_store: OnceLock::new(),
             chat_changes: Mutex::new(None),
-            channel_digests: Mutex::new(HashMap::new()),
+            group_digests: Mutex::new(HashMap::new()),
             dropped,
             next_operation_id: Mutex::new(1),
             wake,
@@ -4312,7 +4553,7 @@ async fn run_worker(
     advertisements: NotifyingSender<MobileMeshAdvertisementRecord>,
     peer_heard: Arc<HeardSlot>,
     local_hints: Arc<Slot<Vec<Vec<u8>>>>,
-    forward_secret_conversations: Arc<Slot<Vec<String>>>,
+    forward_secret_conversations: Arc<Slot<SecrecyReport>>,
     meet_states: Arc<Slot<MobileMeetStateRecord>>,
     frame_ms: Arc<AtomicU32>,
     chat_events: NotifyingSender<MobileChatWorkerEvent>,
@@ -4371,9 +4612,13 @@ async fn run_worker(
     // Discover solicitation is dropped unheard. Device firmware runs
     // with the same setting.
     handle.set_auto_register_full_key_peers(true).await;
+    // Which of those senders the identity takes acknowledgment-requested
+    // frames from. Everyone, until the app core says otherwise.
+    handle.set_sender_admission(Some(&SENDERS)).await;
 
     let mut host = Host::new(handle);
     let node = host.add_node(identity_id);
+    node.set_max_pfs_sessions(MOBILE_PFS_SESSIONS);
     if repeater {
         node.enable_peer_repeaters_responder();
     }
@@ -4404,10 +4649,21 @@ async fn run_worker(
     });
     let secrecy = secrecy_changed.clone();
     let pfs_established_subscription = node.on_pfs_established(move |_| secrecy.set(true));
+    // How each peer's last session ended, or this phone's last request
+    // for one failed.
+    let mut pfs_book = pfs::PfsBook::default();
     let secrecy = secrecy_changed.clone();
-    let pfs_ended_subscription = node.on_pfs_ended(move |_| secrecy.set(true));
+    let mut ended = pfs_book.ended();
+    let pfs_ended_subscription = node.on_pfs_ended(move |peer, why| {
+        ended(peer, why);
+        secrecy.set(true);
+    });
     let secrecy = secrecy_changed.clone();
-    let pfs_failed_subscription = node.on_pfs_failed(move |_, _| secrecy.set(true));
+    let mut failed = pfs_book.failed();
+    let pfs_failed_subscription = node.on_pfs_failed(move |peer, why| {
+        failed(peer, why);
+        secrecy.set(true);
+    });
     // What this phone currently says about itself. The session starts
     // discoverable with no name and no location; the app pushes the
     // stored preferences via `set_discoverable` and
@@ -4426,7 +4682,7 @@ async fn run_worker(
         advertised_location,
     ));
     let mut chat = MobileChatState::new(local_key, chat_seeds());
-    let well_known = WellKnownChannels::derive();
+    let well_known = WellKnownGroups::derive();
     chat.set_well_known(well_known);
     // Registered before every other receive handler: dispatch stops at the
     // first handler that claims a packet, and presence is true of packets
@@ -4518,9 +4774,9 @@ async fn run_worker(
     // operations because its token count has to.
     let mut management = BTreeMap::<[u8; 32], ManagementLane<_>>::new();
     let mut chat_queue = TransmitQueue::new(MOBILE_CHAT_TRANSMIT_WINDOW);
-    // How each channel member was last reached, so an identity request can be
+    // How each group member was last reached, so an identity request can be
     // routed by evidence rather than flooded at the default budget.
-    let mut member_routes = BTreeMap::<(ChannelTag, [u8; 3]), MemberRoute>::new();
+    let mut member_routes = BTreeMap::<(ShortGroupId, [u8; 3]), MemberRoute>::new();
     let pending = Rc::new(RefCell::new(BTreeMap::<[u8; 32], u64>::new()));
     let pong_pending = pending.clone();
     let pong_events = events.clone();
@@ -4544,6 +4800,8 @@ async fn run_worker(
                 snr_centibels: None,
                 lqi: None,
                 via_route_retry: false,
+                trace_truncated: false,
+                forward: None,
             });
         }
     });
@@ -4685,7 +4943,14 @@ async fn run_worker(
     });
 
     let command_loop = async {
+        // The revision of the accepted senders the chat engine was last
+        // given; see `senders`.
+        let mut standing_seen = 0;
         loop {
+            if let Some((seen, accepted)) = SENDERS.accepted_since(&local_key, standing_seen) {
+                standing_seen = seen;
+                chat.facade.set_accepted(accepted, handle.now_ms().await);
+            }
             tokio::select! {
                 biased;
                 taken = worker_completions.failure_declared() => {
@@ -4737,33 +5002,34 @@ async fn run_worker(
                             }
                             let _ = response.send(Ok(()));
                         }
-                        Some(WorkerCommand::RegisterChannels { channels, response }) => {
+                        Some(WorkerCommand::RegisterGroups { groups, response }) => {
                             let mut result = Ok(());
-                            for (key, max_flood_hops) in channels {
-                                // Named and private channels are the same
+                            for (key, max_flood_hops, region_code) in groups {
+                                // Public and private groups are the same
                                 // thing here: the app already holds the
-                                // derived key either way.
-                                if node.join(&umsh_node::Channel::private(key, "")).await.is_err() {
-                                    result = Err(MobileMeshError::ChannelCapacity);
+                                // key either way.
+                                if node.join(&umsh_node::Group::private(key, "")).await.is_err() {
+                                    result = Err(MobileMeshError::GroupCapacity);
                                     break;
                                 }
-                                chat.facade.channels_mut().register(
-                                    crate::channel_tag(&key),
+                                chat.facade.groups_mut().register(
+                                    crate::derive_short_group_id(&key),
                                     key,
                                     max_flood_hops,
+                                    region_code,
                                 );
                             }
                             let _ = response.send(result);
                         }
-                        Some(WorkerCommand::RemoveChannelsByTag { tags, response }) => {
-                            for tag in tags {
+                        Some(WorkerCommand::RemoveGroupsByShortId { short_ids, response }) => {
+                            for short_id in short_ids {
                                 // Not held is success, as for peers. Only
-                                // a registered channel is joined.
-                                let Some(key) = chat.facade.channels().key(&tag) else {
+                                // a registered group is joined.
+                                let Some(key) = chat.facade.groups().key(&short_id) else {
                                     continue;
                                 };
-                                let _ = node.leave(&umsh_node::Channel::private(key, "")).await;
-                                chat.facade.channels_mut().remove(&tag);
+                                let _ = node.leave(&umsh_node::Group::private(key, "")).await;
+                                chat.facade.groups_mut().remove(&short_id);
                             }
                             let _ = response.send(Ok(()));
                         }
@@ -4790,12 +5056,17 @@ async fn run_worker(
                                     .with_trace()
                                     .with_mic_size(umsh_node::PING_MIC_SIZE)
                             });
+                            // The usual ping asks the peer how it went out.
+                            // A ping down an explicit path does not: a report
+                            // would teach the route it only tests.
                             let result = match (options, node.peer(peer).await) {
-                                (Ok(options), Ok(connection)) => connection
-                                    .ping(6, &options)
-                                    .await
-                                    .map(|_| ())
-                                    .map_err(|_| MobileMeshError::SendFailed),
+                                (Ok(options), Ok(connection)) => if path.is_none() {
+                                    connection.ping_with_report(6, &options).await
+                                } else {
+                                    connection.ping(6, &options).await
+                                }
+                                .map(|_| ())
+                                .map_err(|_| MobileMeshError::SendFailed),
                                 _ => Err(MobileMeshError::SendFailed),
                             };
                             if result.is_ok() {
@@ -4900,7 +5171,7 @@ async fn run_worker(
                         }
                         Some(WorkerCommand::SendResponse {
                             to,
-                            channel,
+                            group,
                             ack_mic,
                             payload,
                             response,
@@ -4910,7 +5181,7 @@ async fn run_worker(
                                 ..SendOptions::default()
                             };
                             let result = match node
-                                .send_response(&to, channel, &payload, options)
+                                .send_response(&to, group, &payload, options)
                                 .await
                             {
                                 Ok(_) if persist_counters().await => Ok(()),
@@ -4985,26 +5256,26 @@ async fn run_worker(
                             hint,
                             response,
                         }) => {
-                            let channel = chat
+                            let group = chat
                                 .parse_conversation_address(&conversation_address)
                                 .and_then(|conversation| match conversation {
-                                    ConversationKey::ChannelGroup { channel } => Some(channel),
+                                    ConversationKey::GroupChat { group } => Some(group),
                                     _ => None,
                                 });
-                            let result = match channel {
-                                Some(channel) => {
-                                    let route = member_routes.get(&(channel, hint.0)).cloned();
-                                    let reach = node_adapter::channel_reach(
-                                        chat.channels(),
+                            let result = match group {
+                                Some(group) => {
+                                    let route = member_routes.get(&(group, hint.0)).cloned();
+                                    let reach = node_adapter::group_reach(
+                                        chat.groups(),
                                         &well_known,
-                                        &channel,
+                                        &group,
                                         flood_hops.default_hops,
                                     );
-                                    request_identity_over_channel(
+                                    request_identity_over_group(
                                         &node,
-                                        chat.channels(),
+                                        chat.groups(),
                                         &well_known,
-                                        channel,
+                                        group,
                                         hint,
                                         route,
                                         reach,
@@ -5110,6 +5381,72 @@ async fn run_worker(
                             flood_hops = settings;
                             let _ = response.send(());
                         }
+                        Some(WorkerCommand::AutomaticSecrecy { peers, response }) => {
+                            if chat.automatic_secrecy(peers) {
+                                secrecy_changed.set(true);
+                                refresh_secrecy(
+                                    &node,
+                                    &mut chat,
+                                    &mut pfs_book,
+                                    &secrecy_changed,
+                                    &forward_secret_conversations,
+                                )
+                                .await;
+                            }
+                            let _ = response.send(());
+                        }
+                        Some(WorkerCommand::StartSecrecy { peer, response }) => {
+                            match chat
+                                .start_secrecy(&mut chat_queue, &node, peer, flood_hops.default_hops)
+                                .await
+                            {
+                                // A request spends a frame counter, as a frame does.
+                                Ok(true) => {
+                                    persist_counters().await;
+                                }
+                                Ok(false) => {}
+                                Err(why) => pfs_book.note_failure(&peer, why),
+                            }
+                            secrecy_changed.set(true);
+                            refresh_secrecy(
+                                &node,
+                                &mut chat,
+                                &mut pfs_book,
+                                &secrecy_changed,
+                                &forward_secret_conversations,
+                            )
+                            .await;
+                            let _ = response.send(());
+                        }
+                        Some(WorkerCommand::EndSecrecy { peer, response }) => {
+                            let phase = node.pfs_view(&peer).await.phase;
+                            if phase != umsh_node::PfsPhase::None {
+                                if matches!(phase, umsh_node::PfsPhase::Active { .. }) {
+                                    pfs_book.note(&peer, MobilePfsOutcome::EndedHere);
+                                }
+                                let now_ms = handle.now_ms().await;
+                                chat.end_secrecy(
+                                    &mut chat_queue,
+                                    &node,
+                                    peer,
+                                    flood_hops.default_hops,
+                                    now_ms,
+                                )
+                                .await;
+                                publish_chat_drain(chat.drain(), &mut chat_queue, &chat_events);
+                                persist_counters().await;
+                            }
+                            secrecy_changed.set(true);
+                            refresh_secrecy(
+                                &node,
+                                &mut chat,
+                                &mut pfs_book,
+                                &secrecy_changed,
+                                &forward_secret_conversations,
+                            )
+                            .await;
+                            let _ = response.send(());
+                        }
                         Some(WorkerCommand::SetDiscoverable { enabled, name, response }) => {
                             discoverable = enabled;
                             responder_name = name;
@@ -5207,7 +5544,7 @@ async fn run_worker(
                             } else if let Some(conversation) = conversation {
                                 let budget = chat_budget(
                                     &node,
-                                    chat.facade.channels(),
+                                    chat.facade.groups(),
                                     &chat_policy(flood_hops, well_known),
                                     Some(conversation),
                                 )
@@ -5217,6 +5554,7 @@ async fn run_worker(
                                 refresh_secrecy(
                                     &node,
                                     &mut chat,
+                                    &mut pfs_book,
                                     &secrecy_changed,
                                     &forward_secret_conversations,
                                 )
@@ -5317,7 +5655,7 @@ async fn run_worker(
                                 }
                             } else {
                                 // Either the address is malformed, or it names
-                                // a channel this session does not hold a key
+                                // a group this session does not hold a key
                                 // for—from here those are the same thing.
                                 Err(MobileMeshError::UnknownConversation)
                             };
@@ -5422,7 +5760,7 @@ async fn run_worker(
                         }) => {
                             let budget = chat_budget(
                                 &node,
-                                chat.facade.channels(),
+                                chat.facade.groups(),
                                 &chat_policy(flood_hops, well_known),
                                 chat.facade.lookup_conversation(request_id),
                             )
@@ -5498,6 +5836,15 @@ async fn run_worker(
                                     },
                                 ));
                             }
+                            if let Some((session_id, handle)) = asked {
+                                let _ = chat_events.send(MobileChatWorkerEvent::PartsRequest(
+                                    MobileChatPartsRequestRecord {
+                                        session_id,
+                                        handle,
+                                        state: MobileChatPartsRequestState::Asked,
+                                    },
+                                ));
+                            }
                             // Sent now rather than on the next timer.
                             chat.facade.tick(now_ms);
                             publish_chat_drain(chat.drain(), &mut chat_queue, &chat_events);
@@ -5549,12 +5896,21 @@ async fn run_worker(
                                     });
                                     asked
                                 }
-                                MeetRequest::Answer { accept } => {
+                                MeetRequest::Decline { device } => {
+                                    let mut declined = false;
                                     meeting.borrow_mut().with(|meeting, changed| {
-                                        meeting.answer(now_ms, accept, changed);
+                                        declined = meeting.decline(now_ms, device, changed);
                                         None
                                     });
-                                    true
+                                    declined
+                                }
+                                MeetRequest::Withdraw => {
+                                    let mut withdrawn = false;
+                                    meeting.borrow_mut().with(|meeting, changed| {
+                                        withdrawn = meeting.withdraw(now_ms, changed);
+                                        None
+                                    });
+                                    withdrawn
                                 }
                                 MeetRequest::Confirm { same: false } => {
                                     meeting.borrow_mut().with(|meeting, changed| {
@@ -5657,14 +6013,30 @@ async fn run_worker(
                             Some(value) => value,
                             None => handle.now_ms().await,
                         };
-                        // A channel left since the frame was copied out
+                        // A group left since the frame was copied out
                         // takes no more traffic.
-                        let Some(source) = text.source(chat.channels()) else {
+                        let Some(source) = text.source(chat.groups()) else {
                             continue;
                         };
                         let rx = rx_record(&text.rx);
-                        if let TextSource::ChannelGroup { channel, hint, .. } = source {
-                            remember_member_route(&mut member_routes, channel, hint, &rx);
+                        if let TextSource::GroupChat { group, hint, .. } = source {
+                            remember_member_route(&mut member_routes, group, hint, &rx);
+                        }
+                        // Text that requested no acknowledgment, from a
+                        // sender the identity refuses, goes no further. A
+                        // Group Chat's never does.
+                        if let TextSource::Direct { peer } | TextSource::GroupDirect { peer, .. } =
+                            source
+                            && SENDERS.declines_text(&local_key, &peer, text.rx.ack_requested)
+                        {
+                            log::debug!("dropped text from a sender not accepted");
+                            continue;
+                        }
+                        if let Some((seen, accepted)) =
+                            SENDERS.accepted_since(&local_key, standing_seen)
+                        {
+                            standing_seen = seen;
+                            chat.facade.set_accepted(accepted, handle.now_ms().await);
                         }
                         let _ = chat.facade.receive(source, &text.payload, received_at_ms);
                         let mut drain = chat.drain();
@@ -5692,6 +6064,7 @@ async fn run_worker(
                     refresh_secrecy(
                         &node,
                         &mut chat,
+                        &mut pfs_book,
                         &secrecy_changed,
                         &forward_secret_conversations,
                     )
@@ -5762,30 +6135,30 @@ async fn run_worker(
     }
 }
 
-/// Solicit one channel member's identity over the channel they were heard on.
+/// Solicit one group member's identity over the group they were heard on.
 ///
 /// The request is a multicast every member receives but only the filtered hint
 /// answers. Routing follows the evidence that member's own frames left: their
 /// trace route if one was observed, otherwise a flood budget no larger than
-/// the distance they were last heard from. `reach` is the channel's own
+/// the distance they were last heard from. `reach` is the group's own
 /// ceiling, which no observed distance raises.
-async fn request_identity_over_channel<M: MacBackend>(
+async fn request_identity_over_group<M: MacBackend>(
     node: &LocalNode<M>,
-    channels: &ChannelRegistry,
-    well_known: &WellKnownChannels,
-    channel: ChannelTag,
+    groups: &GroupRegistry,
+    well_known: &WellKnownGroups,
+    group: ShortGroupId,
     hint: NodeHint,
     route: Option<MemberRoute>,
     reach: u8,
 ) -> Result<(), MobileMeshError> {
     let (Some(key), Some(bound)) = (
-        channels.key(&channel),
-        node_adapter::bound_channel(node, channels, &channel),
+        groups.key(&group),
+        node_adapter::bound_group(node, groups, &group),
     ) else {
         return Err(MobileMeshError::UnknownConversation);
     };
-    let options = channel_identity_request_options(
-        channel_send_options(well_known, &key, reach),
+    let options = group_identity_request_options(
+        group_send_options(well_known, &key, reach, groups.region_code(&group)),
         route.as_ref(),
         reach,
     );
@@ -5796,11 +6169,11 @@ async fn request_identity_over_channel<M: MacBackend>(
         .map_err(|_| MobileMeshError::SendFailed)
 }
 
-/// Route an identity request on a channel by what the member's frames showed,
-/// starting from the channel's own `base` options and never flooding past
+/// Route an identity request on a group by what the member's frames showed,
+/// starting from the group's own `base` options and never flooding past
 /// `reach`. With nothing known about where the member is, the ask travels as
-/// far as the channel does.
-fn channel_identity_request_options(
+/// far as the group does.
+fn group_identity_request_options(
     base: SendOptions,
     route: Option<&MemberRoute>,
     reach: u8,
@@ -5827,9 +6200,13 @@ fn channel_identity_request_options(
         _ => base,
     };
     // Source-route construction and distance fallback can supply a budget.
-    // Apply a zero reach last so neither re-enables flooding.
+    // Apply a zero reach last so neither re-enables flooding, and a region
+    // has no flood left to confine.
     if reach == 0 {
-        options.no_flood()
+        SendOptions {
+            regions: umsh_core::RegionList::new(),
+            ..options.no_flood()
+        }
     } else {
         options
     }
@@ -5937,7 +6314,7 @@ fn chat_seeds() -> Seeds {
     }
 }
 
-fn chat_policy(flood_hops: FloodHopSettings, well_known: WellKnownChannels) -> TransmitPolicy {
+fn chat_policy(flood_hops: FloodHopSettings, well_known: WellKnownGroups) -> TransmitPolicy {
     TransmitPolicy {
         default_flood_hops: flood_hops.default_hops,
         well_known,
@@ -5949,12 +6326,12 @@ fn chat_policy(flood_hops: FloodHopSettings, well_known: WellKnownChannels) -> T
 /// would; what cannot be measured keeps the engine's default.
 async fn chat_budget<M: MacBackend>(
     node: &LocalNode<M>,
-    channels: &ChannelRegistry,
+    groups: &GroupRegistry,
     policy: &TransmitPolicy,
     conversation: Option<ConversationKey>,
 ) -> usize {
     let Some(query) =
-        conversation.and_then(|conversation| BudgetQuery::new(channels, policy, conversation))
+        conversation.and_then(|conversation| BudgetQuery::new(groups, policy, conversation))
     else {
         return MAX_FRAME;
     };
@@ -5995,8 +6372,8 @@ async fn drive_meet<M: MacBackend>(
                     .borrow_mut()
                     .with(|meeting, changed| meeting.opened(now_ms, session, changed));
             }
-            Some(MeetCommand::Send { to, frame }) => {
-                let _ = node.send_meet(to.as_ref(), &frame).await;
+            Some(MeetCommand::Send { to, frame, last }) => {
+                let _ = node.send_meet(to.as_ref(), &frame, last).await;
             }
             Some(MeetCommand::Close) => node.close_meet().await,
         }
@@ -6041,29 +6418,45 @@ async fn pump_chat<M: MacBackend>(
     sent + asked
 }
 
-/// The peers `node` holds a session with forward secrecy with now.
-async fn held_secrecy<M: MacBackend>(node: &LocalNode<M>) -> BTreeSet<[u8; 32]> {
-    let mut held = BTreeSet::new();
-    for record in node.pfs_session_records(None).await {
-        if let Ok(PfsStatus::Active { .. }) = node.pfs_status(&record.peer).await {
-            held.insert(record.peer.0);
-        }
-    }
-    held
-}
-
-/// Takes again which peers a session with forward secrecy is held with, once
-/// `changed` says that may have changed, and reports the conversations whose
-/// next message goes under one when they changed.
+/// Takes again where each peer's session with forward secrecy stands, once
+/// `changed` says that may have changed, and reports it, with the
+/// conversations whose next message goes under one.
 async fn refresh_secrecy<M: MacBackend>(
     node: &LocalNode<M>,
     chat: &mut MobileChatState,
+    book: &mut pfs::PfsBook,
     changed: &Cell<bool>,
-    report: &Slot<Vec<String>>,
+    report: &Slot<SecrecyReport>,
 ) {
-    if changed.replace(false) && chat.hold_secrecy(held_secrecy(node).await) {
-        report.set(chat.forward_secret_conversations());
+    if !changed.replace(false) {
+        return;
     }
+    let views = node.pfs_views().await;
+    chat.hold_secrecy(
+        views
+            .iter()
+            .filter(|(_, view)| matches!(view.phase, umsh_node::PfsPhase::Active { .. }))
+            .map(|(peer, _)| peer.0)
+            .collect(),
+    );
+    let sessions = book.sessions(&views, unix_ms());
+    if let Some((conversations, sessions)) =
+        book.changed(chat.forward_secret_conversations(), sessions)
+    {
+        report.set(SecrecyReport {
+            conversations,
+            sessions,
+        });
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Publish a drain's records, and queue its frames for the radio.
@@ -6087,6 +6480,9 @@ fn publish_chat_drain(
     }
     for resolution in drain.resolutions {
         let _ = events.send(MobileChatWorkerEvent::SenderResolution(resolution));
+    }
+    for request in drain.parts_requests {
+        let _ = events.send(MobileChatWorkerEvent::PartsRequest(request));
     }
 }
 
@@ -6115,7 +6511,9 @@ fn attach_rx_metadata(mutations: &mut [MobileChatMutationRecord], rx: &MobileCha
                     && mutation.presence == MobileChatPresence::Present
             }
             MobileChatMutationKind::UpdateBody => true,
-            MobileChatMutationKind::Edit | MobileChatMutationKind::Delete => false,
+            MobileChatMutationKind::Edit
+            | MobileChatMutationKind::Delete
+            | MobileChatMutationKind::Placeholder => false,
         };
         if describes_receipt {
             mutation.rx = Some(rx.clone());
@@ -6123,16 +6521,16 @@ fn attach_rx_metadata(mutations: &mut [MobileChatMutationRecord], rx: &MobileCha
     }
 }
 
-/// Remember how a channel member was last reached, so a later request to them
+/// Remember how a group member was last reached, so a later request to them
 /// can be routed by evidence instead of by a default flood budget.
 fn remember_member_route(
-    routes: &mut BTreeMap<(ChannelTag, [u8; 3]), MemberRoute>,
-    channel: ChannelTag,
+    routes: &mut BTreeMap<(ShortGroupId, [u8; 3]), MemberRoute>,
+    group: ShortGroupId,
     hint: NodeHint,
     rx: &MobileChatRxMetadataRecord,
 ) {
     routes.insert(
-        (channel, hint.0),
+        (group, hint.0),
         MemberRoute {
             hop_count: rx.hop_count,
             route_hints: rx.route_hints.clone(),
@@ -6145,7 +6543,7 @@ fn remember_member_route(
 /// budget is one less than the distance the frame was heard from—and at
 /// least one, since a budget of zero forwards nowhere. With no distance
 /// observed, it is `ceiling`, and no distance raises it past `ceiling`: a
-/// member heard from farther away than the channel reaches is asked only as
+/// member heard from farther away than the group reaches is asked only as
 /// far as it does.
 fn flood_budget(hop_count: Option<u8>, ceiling: u8) -> u8 {
     hop_count
@@ -6153,7 +6551,7 @@ fn flood_budget(hop_count: Option<u8>, ceiling: u8) -> u8 {
         .unwrap_or(ceiling)
 }
 
-/// What the last frame from a channel member showed about reaching them.
+/// What the last frame from a group member showed about reaching them.
 #[derive(Clone)]
 struct MemberRoute {
     hop_count: Option<u8>,
@@ -6165,24 +6563,24 @@ fn decode_peer(address: &str) -> Result<PublicKey, MobileError> {
     Ok(PublicKey(bytes))
 }
 
-fn decode_channel_key(key: Vec<u8>) -> Result<ChannelKey, MobileMeshError> {
+fn decode_group_key(key: Vec<u8>) -> Result<GroupKey, MobileMeshError> {
     <[u8; 32]>::try_from(key.as_slice())
-        .map(ChannelKey)
-        .map_err(|_| MobileMeshError::InvalidChannelKey)
+        .map(GroupKey)
+        .map_err(|_| MobileMeshError::InvalidGroupKey)
 }
 
-fn decode_channel_keys(keys: Vec<Vec<u8>>) -> Result<Vec<ChannelKey>, MobileMeshError> {
-    keys.into_iter().map(decode_channel_key).collect()
+fn decode_group_keys(keys: Vec<Vec<u8>>) -> Result<Vec<GroupKey>, MobileMeshError> {
+    keys.into_iter().map(decode_group_key).collect()
 }
 
-/// The address of a channel's group conversation.
-fn channel_conversation(key: &ChannelKey) -> String {
-    crate::mobile_chat::channel_address(crate::channel_tag(key))
+/// The address of a group's chat.
+fn group_chat_address(key: &GroupKey) -> String {
+    crate::mobile_chat::group_address(crate::derive_short_group_id(key))
 }
 
-/// The digest a stored channel row is found by: the key's SHA-256, in
+/// The digest a stored group row is found by: the key's SHA-256, in
 /// lowercase hex.
-fn channel_key_digest(key: &ChannelKey) -> String {
+fn group_key_digest(key: &GroupKey) -> String {
     use std::fmt::Write as _;
     use umsh_crypto::Sha256Provider as _;
 
@@ -6225,6 +6623,8 @@ fn emit_ping_outcome(
         snr_centibels: None,
         lqi: None,
         via_route_retry: false,
+        trace_truncated: false,
+        forward: None,
     });
 }
 
@@ -6248,11 +6648,18 @@ mod tests {
         assert_eq!(bridged.snr_centibels, None);
     }
 
-    /// A complete trace is reported hop for hop; one that lost hops in
-    /// transit is withheld, keeping the hop count, so it is never drawn as
-    /// the whole path.
+    /// The measurements of an answer that carried nothing, for a test to
+    /// fill in: whatever fields the node's features give it are left as
+    /// they are.
+    fn unanswered_pong() -> PongMetadata {
+        PongMetadata::from_path(0, &Default::default(), None, None, false)
+    }
+
+    /// A trace that lost hops in transit keeps the hops it has and says
+    /// it lost the rest, with the hop count, so it is never drawn as the
+    /// whole path.
     #[test]
-    fn a_truncated_ping_trace_is_withheld() {
+    fn a_truncated_ping_trace_keeps_its_nearest_hints_and_says_so() {
         let metadata = |trace_truncated, hop_count| PongMetadata {
             round_trip_ms: 900,
             hop_count,
@@ -6262,18 +6669,68 @@ mod tests {
             rssi_dbm: Some(-90),
             snr_centibels: Some(40),
             lqi: None,
-            via_route_retry: false,
+            ..unanswered_pong()
         };
         let whole = ping_reply_record(7, &metadata(false, Some(2)));
         assert_eq!(whole.route_hints, [vec![0xA1, 0x01]]);
         assert_eq!(whole.trace_signal.len(), 1);
+        assert!(!whole.trace_truncated);
         for hop_count in [Some(5), None] {
             let partial = ping_reply_record(7, &metadata(true, hop_count));
-            assert!(partial.route_hints.is_empty());
-            assert!(partial.trace_signal.is_empty());
+            assert_eq!(partial.route_hints, [vec![0xA1, 0x01]]);
+            assert_eq!(partial.trace_signal.len(), 1);
+            assert!(partial.trace_truncated);
             assert_eq!(partial.hop_count, hop_count);
             assert_eq!(partial.rssi_dbm, Some(-90));
         }
+    }
+
+    /// The way out a Route Report carried rides the record whole: the
+    /// hints in the order the ping crossed them, and how the peer heard it.
+    #[test]
+    fn a_reported_way_out_rides_the_ping_record() {
+        let pong = PongMetadata {
+            round_trip_ms: 900,
+            hop_count: Some(1),
+            forward: Some(umsh_node::ForwardLeg {
+                hop_count: Some(3),
+                route_hints: vec![
+                    umsh_core::RepeaterHint([0xA1, 0x01]),
+                    umsh_core::RepeaterHint([0xB2, 0x02]),
+                ],
+                trace_signal: vec![
+                    umsh_core::options::HopSignal::new(-104, 35),
+                    umsh_core::options::HopSignal::POINT_TO_POINT,
+                ],
+                trace_truncated: true,
+                rssi_dbm: Some(-99),
+                snr_centibels: Some(70),
+                accepted: true,
+            }),
+            ..unanswered_pong()
+        };
+        let forward = ping_reply_record(7, &pong).forward.unwrap();
+        assert_eq!(forward.hop_count, Some(3));
+        assert_eq!(forward.route_hints, [vec![0xA1, 0x01], vec![0xB2, 0x02]]);
+        assert_eq!(
+            forward.trace_signal,
+            [
+                MobileTraceSignalRecord {
+                    rssi_dbm: Some(-104),
+                    snr_centibels: Some(35),
+                },
+                MobileTraceSignalRecord {
+                    rssi_dbm: None,
+                    snr_centibels: None,
+                },
+            ]
+        );
+        assert!(forward.truncated);
+        assert_eq!(
+            (forward.rssi_dbm, forward.snr_centibels),
+            (Some(-99), Some(70))
+        );
+        assert_eq!(ping_reply_record(7, &unanswered_pong()).forward, None);
     }
 
     /// A reply that answered only the Route Retry says so: the first
@@ -6290,6 +6747,7 @@ mod tests {
             snr_centibels: None,
             lqi: None,
             via_route_retry,
+            ..unanswered_pong()
         };
         assert!(ping_reply_record(7, &metadata(true)).via_route_retry);
         assert!(!ping_reply_record(7, &metadata(false)).via_route_retry);
@@ -6615,9 +7073,10 @@ mod tests {
         assert_eq!(asked_in_order, keys);
     }
 
-    /// The identity card: capabilities, firmware version, name and model
-    /// in a single exchange, which is what every later screen is planned
-    /// against and what caching it saves on every reopen.
+    /// The identity card: capabilities, firmware version, name, model and
+    /// the host it serves in a single exchange, which is what every later
+    /// screen is planned against and what caching it saves on every
+    /// reopen.
     #[test]
     fn the_identity_card_is_one_exchange() {
         let card = crate::ulcp::ulcp_card_properties();
@@ -6627,7 +7086,7 @@ mod tests {
 
         crawl.receive(&are_reply(&card)).unwrap();
         assert!(crawl.pending.is_empty(), "one exchange covered the card");
-        assert_eq!(crawl.answers.len(), 4);
+        assert_eq!(crawl.answers.len(), card.len());
         assert!(crawl.next_request().unwrap().is_none());
     }
 
@@ -6787,7 +7246,7 @@ mod tests {
         decode_peer(&address(identity)).unwrap().0[..3].to_vec()
     }
 
-    async fn channel_session(name: &str) -> Arc<MobileMeshSession> {
+    async fn group_session(name: &str) -> Arc<MobileMeshSession> {
         let directory = tempfile::tempdir().unwrap();
         let store =
             MobileCounterStore::new(directory.path().join(name).display().to_string()).unwrap();
@@ -6797,43 +7256,44 @@ mod tests {
     }
 
     /// Keys as the platform registers them, each at the default reach.
-    fn channel_registrations(keys: Vec<Vec<u8>>) -> Vec<MobileChannelRegistrationRecord> {
+    fn group_registrations(keys: Vec<Vec<u8>>) -> Vec<MobileGroupRegistrationRecord> {
         keys.into_iter()
-            .map(|key| MobileChannelRegistrationRecord {
+            .map(|key| MobileGroupRegistrationRecord {
                 key,
                 max_flood_hops: None,
+                region_code: None,
             })
             .collect()
     }
 
     #[tokio::test]
-    async fn channel_registration_is_idempotent_and_reversible() {
-        let session = channel_session("channels").await;
+    async fn group_registration_is_idempotent_and_reversible() {
+        let session = group_session("groups").await;
         let key = vec![0x5au8; 32];
 
         session
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        // Re-registering an already-joined channel restates the current
+        // Re-registering an already-joined group restates the current
         // state, which is what a session-start replay does.
         session
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        session.remove_channels(vec![key.clone()]).await.unwrap();
-        // Leaving a channel that is not joined is likewise not an error.
-        session.remove_channels(vec![key.clone()]).await.unwrap();
+        session.remove_groups(vec![key.clone()]).await.unwrap();
+        // Leaving a group that is not joined is likewise not an error.
+        session.remove_groups(vec![key.clone()]).await.unwrap();
         // And the key can come back afterwards.
         session
-            .register_channels(channel_registrations(vec![key]))
+            .register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
     }
 
     #[tokio::test]
     async fn flood_hop_settings_are_bounded_by_the_wire_field() {
-        let session = channel_session("floodhops").await;
+        let session = group_session("floodhops").await;
         session.set_flood_hops(0, 0).await.unwrap();
         session
             .set_flood_hops(umsh_mac::MAX_FLOOD_HOPS, umsh_mac::MAX_FLOOD_HOPS)
@@ -6853,60 +7313,61 @@ mod tests {
         );
         assert_eq!(
             session
-                .register_channels(vec![MobileChannelRegistrationRecord {
+                .register_groups(vec![MobileGroupRegistrationRecord {
                     key: vec![0x5a; 32],
                     max_flood_hops: Some(umsh_mac::MAX_FLOOD_HOPS + 1),
+                    region_code: None,
                 }])
                 .await,
             Err(MobileMeshError::InvalidRequest)
         );
     }
 
-    /// A channel's reach is what the user set for it, else the session
-    /// default—and the well-known channels never exceed what the protocol
+    /// A group's reach is what the user set for it, else the session
+    /// default—and the well-known groups never exceed what the protocol
     /// fixes for them, whatever was asked.
     #[test]
-    fn channel_reach_honors_registered_ceiling_and_protocol_ceiling() {
+    fn group_reach_honors_registered_ceiling_and_protocol_ceiling() {
         let settings = FloodHopSettings {
             default_hops: 10,
             beacon_hops: 5,
         };
-        let private_key = ChannelKey([0x11; 32]);
-        let private_tag = crate::channel_tag(&private_key);
-        let public_key = *umsh_node::Channel::named(WellKnownChannels::PUBLIC_NAME)
+        let private_key = GroupKey([0x11; 32]);
+        let private_id = crate::derive_short_group_id(&private_key);
+        let public_key = *umsh_node::Group::public(WellKnownGroups::PUBLIC_NAME)
             .unwrap()
             .key();
-        let public_tag = crate::channel_tag(&public_key);
-        let emergency_key = *umsh_node::Channel::named(WellKnownChannels::EMERGENCY_NAME)
+        let public_id = crate::derive_short_group_id(&public_key);
+        let emergency_key = *umsh_node::Group::public(WellKnownGroups::EMERGENCY_NAME)
             .unwrap()
             .key();
-        let emergency_tag = crate::channel_tag(&emergency_key);
+        let emergency_id = crate::derive_short_group_id(&emergency_key);
 
-        let well_known = WellKnownChannels::derive();
-        let reach = |registry: &ChannelRegistry, tag: &ChannelTag| {
-            node_adapter::channel_reach(registry, &well_known, tag, settings.default_hops)
+        let well_known = WellKnownGroups::derive();
+        let reach = |registry: &GroupRegistry, group: &ShortGroupId| {
+            node_adapter::group_reach(registry, &well_known, group, settings.default_hops)
         };
 
-        let mut registry = ChannelRegistry::default();
-        registry.register(private_tag, private_key, None);
-        registry.register(public_tag, public_key, Some(12));
-        registry.register(emergency_tag, emergency_key, None);
+        let mut registry = GroupRegistry::default();
+        registry.register(private_id, private_key, None, None);
+        registry.register(public_id, public_key, Some(12), None);
+        registry.register(emergency_id, emergency_key, None, None);
 
-        assert_eq!(reach(&registry, &private_tag), 10);
+        assert_eq!(reach(&registry, &private_id), 10);
         assert_eq!(
-            reach(&registry, &public_tag),
-            node_adapter::WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS
+            reach(&registry, &public_id),
+            node_adapter::WELL_KNOWN_GROUP_MAX_FLOOD_HOPS
         );
         assert_eq!(
-            reach(&registry, &emergency_tag),
-            node_adapter::WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS
+            reach(&registry, &emergency_id),
+            node_adapter::WELL_KNOWN_GROUP_MAX_FLOOD_HOPS
         );
 
-        registry.register(private_tag, private_key, Some(3));
-        assert_eq!(reach(&registry, &private_tag), 3);
+        registry.register(private_id, private_key, Some(3), None);
+        assert_eq!(reach(&registry, &private_id), 3);
         // Below the protocol ceiling, the user's own choice stands.
-        registry.register(public_tag, public_key, Some(2));
-        assert_eq!(reach(&registry, &public_tag), 2);
+        registry.register(public_id, public_key, Some(2), None);
+        assert_eq!(reach(&registry, &public_id), 2);
     }
 
     #[test]
@@ -6917,25 +7378,36 @@ mod tests {
         // budget of zero would forward nowhere at all.
         assert_eq!(flood_budget(Some(1), 10), 1);
         assert_eq!(flood_budget(Some(4), 10), 3);
-        // Farther than the channel reaches: asked only as far as it does.
+        // Farther than the group reaches: asked only as far as it does.
         assert_eq!(flood_budget(Some(15), 10), 10);
         assert_eq!(flood_budget(Some(11), 10), 10);
     }
 
-    fn default_group_keys() -> (WellKnownChannels, ChannelKey, ChannelKey, ChannelKey) {
-        let well_known = WellKnownChannels::derive();
+    fn default_group_keys() -> (WellKnownGroups, GroupKey, GroupKey, GroupKey) {
+        let well_known = WellKnownGroups::derive();
         let public = well_known.public;
         let emergency = well_known.emergency;
-        (well_known, public, emergency, ChannelKey([0x11; 32]))
+        (well_known, public, emergency, GroupKey([0x11; 32]))
+    }
+
+    /// A group's region confines its floods, except on `EMERGENCY`, which
+    /// is never confined.
+    #[test]
+    fn emergency_is_never_confined_to_a_region() {
+        let (well_known, public, emergency, private) = default_group_keys();
+        for (key, confined) in [(public, true), (private, true), (emergency, false)] {
+            let options = group_send_options(&well_known, &key, 5, Some([0x12, 0x34]));
+            assert_eq!(!options.regions.is_empty(), confined);
+        }
     }
 
     /// A member heard from farther than a default group reaches is asked no
     /// farther than it does, whether the request floods on the observed
     /// distance or falls back to it from a route too long to carry.
     #[test]
-    fn channel_identity_request_never_floods_past_the_channel_reach() {
+    fn group_identity_request_never_floods_past_the_group_reach() {
         let (well_known, public, emergency, private) = default_group_keys();
-        let reach = node_adapter::WELL_KNOWN_CHANNEL_MAX_FLOOD_HOPS;
+        let reach = node_adapter::WELL_KNOWN_GROUP_MAX_FLOOD_HOPS;
         for key in [public, emergency, private] {
             for route in [
                 MemberRoute {
@@ -6948,8 +7420,8 @@ mod tests {
                     route_hints: vec![vec![1, 2]; 16],
                 },
             ] {
-                let options = channel_identity_request_options(
-                    channel_send_options(&well_known, &key, reach),
+                let options = group_identity_request_options(
+                    group_send_options(&well_known, &key, reach, None),
                     Some(&route),
                     reach,
                 );
@@ -6960,10 +7432,10 @@ mod tests {
     }
 
     /// `EMERGENCY` carries the request in the clear, as every send there;
-    /// other channels keep it encrypted. Every channel names us in full, and
+    /// other groups keep it encrypted. Every group names us in full, and
     /// routing never changes either.
     #[test]
-    fn channel_identity_request_is_unencrypted_only_on_emergency() {
+    fn group_identity_request_is_unencrypted_only_on_emergency() {
         let (well_known, public, emergency, private) = default_group_keys();
         for (key, encrypted) in [(public, true), (emergency, false), (private, true)] {
             for route in [
@@ -6981,8 +7453,8 @@ mod tests {
                     route_hints: vec![vec![1, 2]; 16],
                 }),
             ] {
-                let options = channel_identity_request_options(
-                    channel_send_options(&well_known, &key, 10),
+                let options = group_identity_request_options(
+                    group_send_options(&well_known, &key, 10, None),
                     route.as_ref(),
                     10,
                 );
@@ -6993,7 +7465,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_identity_discovery_respects_zero_flood_setting_with_learned_routes() {
+    fn group_identity_discovery_respects_zero_flood_setting_with_learned_routes() {
         for route in [
             None,
             Some(MemberRoute {
@@ -7011,8 +7483,8 @@ mod tests {
             }),
         ] {
             let (well_known, public, _, _) = default_group_keys();
-            let options = channel_identity_request_options(
-                channel_send_options(&well_known, &public, 0),
+            let options = group_identity_request_options(
+                group_send_options(&well_known, &public, 0, None),
                 route.as_ref(),
                 0,
             );
@@ -7030,25 +7502,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_keys_must_be_full_length() {
-        let session = channel_session("shortkey").await;
+    async fn group_keys_must_be_full_length() {
+        let session = group_session("shortkey").await;
         assert_eq!(
             session
-                .register_channels(channel_registrations(vec![vec![0x01; 31]]))
+                .register_groups(group_registrations(vec![vec![0x01; 31]]))
                 .await,
-            Err(MobileMeshError::InvalidChannelKey)
+            Err(MobileMeshError::InvalidGroupKey)
         );
         assert_eq!(
-            session.remove_channels(vec![Vec::new()]).await,
-            Err(MobileMeshError::InvalidChannelKey)
+            session.remove_groups(vec![Vec::new()]).await,
+            Err(MobileMeshError::InvalidGroupKey)
         );
     }
 
     #[tokio::test]
-    async fn the_phone_mac_holds_more_channels_than_the_embedded_default() {
-        let session = channel_session("capacity").await;
+    async fn the_phone_mac_holds_more_groups_than_the_embedded_default() {
+        let session = group_session("capacity").await;
         // Distinct keys, one per slot the phone advertises.
-        let keys: Vec<Vec<u8>> = (0..MOBILE_MAC_CHANNELS)
+        let keys: Vec<Vec<u8>> = (0..MOBILE_MAC_GROUPS)
             .map(|index| {
                 let mut key = vec![0u8; 32];
                 key[0] = index as u8;
@@ -7056,18 +7528,16 @@ mod tests {
                 key
             })
             .collect();
-        assert!(keys.len() > umsh_mac::DEFAULT_CHANNELS);
+        assert!(keys.len() > umsh_mac::DEFAULT_GROUPS);
         session
-            .register_channels(channel_registrations(keys))
+            .register_groups(group_registrations(keys))
             .await
             .unwrap();
 
         let overflow = vec![vec![0xFFu8; 32]];
         assert_eq!(
-            session
-                .register_channels(channel_registrations(overflow))
-                .await,
-            Err(MobileMeshError::ChannelCapacity)
+            session.register_groups(group_registrations(overflow)).await,
+            Err(MobileMeshError::GroupCapacity)
         );
     }
 
@@ -7114,6 +7584,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -7126,6 +7597,18 @@ mod tests {
                 assert_eq!(event.rssi_dbm, Some(-42));
                 assert_eq!(event.snr_centibels, Some(90));
                 assert_eq!(event.lqi, None);
+                // Bob answered with a Route Report: how it heard the ping.
+                assert_eq!(
+                    event.forward,
+                    Some(MobileMeshPingLegRecord {
+                        hop_count: Some(1),
+                        route_hints: Vec::new(),
+                        trace_signal: Vec::new(),
+                        truncated: false,
+                        rssi_dbm: Some(-40),
+                        snr_centibels: Some(100),
+                    })
+                );
                 break;
             }
 
@@ -7145,6 +7628,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -7156,11 +7640,36 @@ mod tests {
     /// Drive one authenticated ping between the two sessions to completion,
     /// shuttling frames both ways.
     async fn complete_ping(alice: &MobileMeshSession, bob: &MobileMeshSession, target: String) {
-        let operation = alice.ping(target, None).unwrap();
+        ping_along(alice, bob, target, None).await;
+    }
+
+    /// Drive one authenticated ping, along `path` when one is given, to its
+    /// answer.
+    async fn ping_along(
+        alice: &MobileMeshSession,
+        bob: &MobileMeshSession,
+        target: String,
+        path: Option<MobileMeshExplicitPath>,
+    ) -> MobileMeshPingEventRecord {
+        ping_noting_sources(alice, bob, target, path).await.0
+    }
+
+    /// Drive one authenticated ping as [`ping_along`] does, and say for
+    /// each frame Alice sent whether it named her by her full key.
+    async fn ping_noting_sources(
+        alice: &MobileMeshSession,
+        bob: &MobileMeshSession,
+        target: String,
+        path: Option<MobileMeshExplicitPath>,
+    ) -> (MobileMeshPingEventRecord, Vec<bool>) {
+        let operation = alice.ping(target, path).unwrap();
+        let mut sources = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let alice_update = alice.poll_update();
             for frame in alice_update.outbound_frames {
+                let header = umsh_core::PacketHeader::parse(&frame.data).unwrap();
+                sources.push(header.fcf.full_source());
                 alice.complete_outbound_frame(frame.id, true).unwrap();
                 bob.receive(MobileMeshRxRecord {
                     data: frame.data,
@@ -7170,13 +7679,14 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
             if let Some(event) = alice_update.ping_events.into_iter().next() {
                 assert_eq!(event.operation_id, operation);
                 assert_eq!(event.outcome, MobileMeshPingOutcome::Reply);
-                break;
+                return (event, sources);
             }
             let bob_update = bob.poll_update();
             for frame in bob_update.outbound_frames {
@@ -7190,12 +7700,82 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
             assert!(Instant::now() < deadline, "ping did not complete");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A peer that has never heard of Alice answers her first ping, which
+    /// names her in full; once it has acknowledged her, her hint does.
+    #[tokio::test]
+    async fn a_first_ping_names_us_in_full_and_a_stranger_answers_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let alice_store =
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap();
+        let bob_store =
+            MobileCounterStore::new(directory.path().join("bob").display().to_string()).unwrap();
+        let alice = MobileMeshSession::start(identity(7), alice_store)
+            .await
+            .unwrap();
+        let bob_identity = identity(9);
+        let bob = MobileMeshSession::start(bob_identity.clone(), bob_store)
+            .await
+            .unwrap();
+
+        let (_, first) = ping_noting_sources(&alice, &bob, address(&bob_identity), None).await;
+        assert!(first.iter().all(|full| *full), "{first:?}");
+        let (_, second) = ping_noting_sources(&alice, &bob, address(&bob_identity), None).await;
+        assert!(second.iter().all(|full| !*full), "{second:?}");
+    }
+
+    /// The usual ping asks how it went out; a ping down an explicit path
+    /// is a plain No-Op, whose answer teaches nothing about the path it
+    /// tests.
+    #[tokio::test]
+    async fn a_ping_reads_the_way_out_and_a_path_ping_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let alice_identity = identity(25);
+        let bob_identity = identity(27);
+        let alice_store =
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap();
+        let bob_store =
+            MobileCounterStore::new(directory.path().join("bob").display().to_string()).unwrap();
+        let alice = MobileMeshSession::start(alice_identity.clone(), alice_store)
+            .await
+            .unwrap();
+        let bob = MobileMeshSession::start(bob_identity.clone(), bob_store)
+            .await
+            .unwrap();
+        alice
+            .register_peers(vec![stationary(address(&bob_identity))])
+            .await
+            .unwrap();
+        bob.register_peers(vec![stationary(address(&alice_identity))])
+            .await
+            .unwrap();
+        // A peer that has sent nothing holds no counter reservation to
+        // seal a report with, and answers with a bare ack instead. Bob
+        // sends first, as a peer on the air has.
+        complete_ping(&bob, &alice, address(&alice_identity)).await;
+
+        let usual = ping_along(&alice, &bob, address(&bob_identity), None).await;
+        let forward = usual.forward.expect("the usual ping asks for a report");
+        assert_eq!(forward.hop_count, Some(1));
+        assert_eq!(
+            (forward.rssi_dbm, forward.snr_centibels),
+            (Some(-40), Some(100))
+        );
+
+        let direct = MobileMeshExplicitPath {
+            hints: Vec::new(),
+            flood_hops: 0,
+        };
+        let tested = ping_along(&alice, &bob, address(&bob_identity), Some(direct)).await;
+        assert_eq!(tested.forward, None);
     }
 
     #[tokio::test]
@@ -7580,6 +8160,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         })
         .unwrap();
 
@@ -7695,6 +8276,129 @@ mod tests {
         );
     }
 
+    /// Shuttle frames between `asker` and `answerer` until an identity from
+    /// `answerer_address` reaches `asker`.
+    fn shuttle_until_identity(
+        asker: &MobileMeshSession,
+        answerer: &MobileMeshSession,
+        answerer_address: &str,
+    ) -> MobileMeshAdvertisementRecord {
+        let deliver = |to: &MobileMeshSession, data: Vec<u8>| {
+            to.receive(MobileMeshRxRecord {
+                data,
+                rssi_dbm: Some(-40),
+                lqi: None,
+                snr_cb: Some(100),
+                was_buffered: false,
+                was_acknowledged: false,
+                age_seconds: 0,
+                rx_end_ms: Some(0),
+            })
+            .unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let asker_update = asker.poll_update();
+            for frame in asker_update.outbound_frames {
+                asker.complete_outbound_frame(frame.id, true).unwrap();
+                deliver(answerer, frame.data);
+            }
+            if let Some(event) = asker_update
+                .advertisement_events
+                .into_iter()
+                .find(|event| event.peer_address == answerer_address)
+            {
+                return event;
+            }
+            let answerer_update = answerer.poll_update();
+            for frame in answerer_update.outbound_frames {
+                answerer.complete_outbound_frame(frame.id, true).unwrap();
+                deliver(asker, frame.data);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no identity reply reached the asker"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A targeted Request identity reaches a peer that has never stored the
+    /// asker's key: the request names the asker in full, so the peer can
+    /// open it and answer.
+    #[tokio::test]
+    async fn a_stranger_answers_a_targeted_identity_request_end_to_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let alice_identity = identity(25);
+        let bob_identity = identity(27);
+        let alice = MobileMeshSession::new_with_virtual_time(
+            alice_identity,
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let bob = MobileMeshSession::new_with_virtual_time(
+            bob_identity.clone(),
+            MobileCounterStore::new(directory.path().join("bob").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        bob.set_discoverable(true, Some("Bob's phone".into()))
+            .await
+            .unwrap();
+
+        let bob_address = address(&bob_identity);
+        alice.request_identity(bob_address.clone()).await.unwrap();
+        let event = shuttle_until_identity(&alice, &bob, &bob_address);
+        assert!(event.source_authenticated);
+        let payload = umsh_node::NodeIdentityPayload::from_bytes(&event.payload).unwrap();
+        assert_eq!(payload.name.as_deref(), Some("Bob's phone"));
+    }
+
+    /// A group member answers an ask by its hint from a member that has
+    /// never stored its key: the answer names the member in full, so the
+    /// asker can open it.
+    #[tokio::test]
+    async fn a_group_identity_request_reaches_an_unknown_asker_end_to_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let alice_identity = identity(29);
+        let bob_identity = identity(31);
+        let alice = MobileMeshSession::new_with_virtual_time(
+            alice_identity,
+            MobileCounterStore::new(directory.path().join("alice").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let bob = MobileMeshSession::new_with_virtual_time(
+            bob_identity.clone(),
+            MobileCounterStore::new(directory.path().join("bob").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        bob.set_discoverable(true, Some("Bob's phone".into()))
+            .await
+            .unwrap();
+        let key = vec![0x5Du8; 32];
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
+        alice
+            .register_groups(group_registrations(vec![key.clone()]))
+            .await
+            .unwrap();
+        bob.register_groups(group_registrations(vec![key]))
+            .await
+            .unwrap();
+
+        alice
+            .request_identity_by_hint(conversation, hint_of(&bob_identity))
+            .await
+            .unwrap();
+        let bob_address = address(&bob_identity);
+        let event = shuttle_until_identity(&alice, &bob, &bob_address);
+        assert!(event.source_authenticated);
+        let payload = umsh_node::NodeIdentityPayload::from_bytes(&event.payload).unwrap();
+        assert_eq!(payload.name.as_deref(), Some("Bob's phone"));
+    }
+
     /// The whole discover loop between two strangers: Alice's zero-hop
     /// broadcast ask reaches Bob, Bob's default-on responder answers with
     /// a jittered authenticated unicast carrying his full source key, and
@@ -7755,6 +8459,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -7775,6 +8480,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -7813,6 +8519,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -7942,6 +8649,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -7967,6 +8675,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -8018,6 +8727,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -8039,6 +8749,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -8106,6 +8817,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -8182,6 +8894,7 @@ mod tests {
                 was_buffered: false,
                 was_acknowledged: false,
                 age_seconds: 0,
+                rx_end_ms: Some(0),
             })
             .unwrap();
             // Each frame is taken in before the next arrives.
@@ -8263,6 +8976,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
                 }
@@ -8366,6 +9080,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -8570,6 +9285,7 @@ mod tests {
                 was_buffered: false,
                 was_acknowledged: false,
                 age_seconds: 0,
+                rx_end_ms: None,
             })
             .unwrap();
 
@@ -8651,6 +9367,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: None,
                 })
                 .unwrap();
             assert!(Instant::now() < deadline, "the command queue never filled");
@@ -8701,7 +9418,7 @@ mod tests {
                 tokio::task::yield_now().await;
             };
             // What complete_outbound_frame does with a rejection.
-            assert!(completions.report(id, false));
+            assert!(completions.report(id, TransmitOutcome::Failed));
         };
         let (sent, ()) = tokio::join!(radio.transmit(&[1, 2, 3], TxOptions::default()), platform);
         assert!(
@@ -8716,6 +9433,53 @@ mod tests {
             "a held-back frame was sent"
         );
         assert!(frames.lock().unwrap().try_recv().is_err());
+    }
+
+    /// A frame that met a busy channel comes back from the MAC, the same
+    /// one, until it is sent or the MAC gives it up. The session goes on
+    /// either way.
+    #[tokio::test]
+    async fn a_busy_channel_is_tried_again_by_the_mac() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            MobileCounterStore::new(directory.path().join("busy").display().to_string()).unwrap();
+        let session = MobileMeshSession::new_with_virtual_time(identity(67), store)
+            .await
+            .unwrap();
+        let peer = identity(68);
+        let next_frame = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(frame) = session.poll_update().outbound_frames.into_iter().next() {
+                    return frame;
+                }
+                assert!(Instant::now() < deadline, "no frame came");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        session.ping(address(&peer), None).unwrap();
+        let first = next_frame();
+        session
+            .finish_outbound_frame(first.id, TransmitOutcome::ChannelBusy)
+            .unwrap();
+        for _ in 2..umsh_mac::MAX_CAD_ATTEMPTS {
+            let again = next_frame();
+            assert_eq!(again.data, first.data);
+            session
+                .finish_outbound_frame(again.id, TransmitOutcome::ChannelBusy)
+                .unwrap();
+        }
+        let last = next_frame();
+        session
+            .finish_outbound_frame(last.id, TransmitOutcome::ChannelBusy)
+            .unwrap();
+
+        session.ping(address(&peer), None).unwrap();
+        let other = next_frame();
+        assert_ne!(other.data, first.data, "the first was given up");
+        session
+            .finish_outbound_frame(other.id, TransmitOutcome::Sent)
+            .unwrap();
     }
 
     /// A frame the platform never reports on fails at the completion
@@ -8799,7 +9563,7 @@ mod tests {
         // What `BridgeRadio::transmit` does when the wait times out, and
         // then the worker once it has cancelled the batch.
         completions.poison();
-        assert!(completions.complete(stuck, false));
+        assert!(completions.complete(stuck, TransmitOutcome::Failed));
         completions.clear_poison(completions.failure_declared().await);
 
         let (completion, mut in_flight_wait) = oneshot::channel();
@@ -8809,14 +9573,14 @@ mod tests {
             .unwrap();
         let generation = completions.generation();
 
-        assert!(!completions.report(stuck, false), "it finds no ticket");
+        assert!(!completions.report(stuck, TransmitOutcome::Failed), "it finds no ticket");
         assert!(!completions.is_poisoned());
         assert_eq!(completions.generation(), generation);
         assert!(in_flight_wait.try_recv().is_err(), "still in flight");
 
         // The frame in flight is still the platform's to report.
-        assert!(completions.report(in_flight, true));
-        assert_eq!(in_flight_wait.try_recv(), Ok(true));
+        assert!(completions.report(in_flight, TransmitOutcome::Sent));
+        assert_eq!(in_flight_wait.try_recv(), Ok(TransmitOutcome::Sent));
     }
 
     /// A failure reported for a frame still waiting poisons the bridge
@@ -8831,11 +9595,11 @@ mod tests {
             .unwrap();
         let generation = completions.generation();
 
-        assert!(completions.report(id, false));
+        assert!(completions.report(id, TransmitOutcome::Failed));
         assert!(completions.is_poisoned());
         assert_eq!(completions.generation(), generation + 1);
-        assert_eq!(wait.try_recv(), Ok(false));
-        assert!(!completions.report(id, false), "reported once");
+        assert_eq!(wait.try_recv(), Ok(TransmitOutcome::Failed));
+        assert!(!completions.report(id, TransmitOutcome::Failed), "reported once");
     }
 
     /// The virtual-time seam: with the worker runtime's clock paused, the
@@ -9190,6 +9954,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -9206,6 +9971,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -9288,6 +10054,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -9309,6 +10076,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -9430,6 +10198,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -9449,6 +10218,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -9531,14 +10301,86 @@ mod tests {
         }
     }
 
-    /// A group message crosses two real sessions over a shared channel key.
+    /// A group's region confines its messages: the multicast floods
+    /// carrying the region the group was registered with, and a group
+    /// registered again without one floods unconfined.
+    #[tokio::test]
+    async fn a_group_message_carries_the_group_region() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = MobileMeshSession::start(
+            identity(63),
+            MobileCounterStore::new(directory.path().join("region").display().to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let key = vec![0x5Du8; 32];
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
+
+        let sent_region = |region: Option<Vec<u8>>, text: &'static str| {
+            let session = &session;
+            let key = key.clone();
+            let conversation = conversation.clone();
+            async move {
+                session
+                    .register_groups(vec![MobileGroupRegistrationRecord {
+                        key,
+                        max_flood_hops: None,
+                        region_code: region,
+                    }])
+                    .await
+                    .unwrap();
+                let batch = session
+                    .compose_text(conversation, 1, text.to_owned())
+                    .await
+                    .unwrap();
+                session.commit_chat_batch(batch.batch_id).await.unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Some(frame) = session.poll_update().outbound_frames.into_iter().next() {
+                        session.complete_outbound_frame(frame.id, true).unwrap();
+                        let header = umsh_core::PacketHeader::parse(&frame.data).unwrap();
+                        assert_eq!(header.packet_type(), umsh_core::PacketType::Multicast);
+                        assert!(header.flood_hops.is_some(), "a group message floods");
+                        let options = umsh_core::ParsedOptions::extract(
+                            &frame.data,
+                            header.options_range.clone(),
+                        )
+                        .unwrap();
+                        return options.region;
+                    }
+                    assert!(Instant::now() < deadline, "group message never queued");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        assert_eq!(
+            sent_region(Some(vec![0x78, 0x53]), "regroup at the ridge").await,
+            Some(umsh_core::RegionOption::List(umsh_core::RegionList::one([
+                0x78, 0x53
+            ])))
+        );
+        assert_eq!(sent_region(None, "anywhere at all").await, None);
+        assert_eq!(
+            session
+                .register_groups(vec![MobileGroupRegistrationRecord {
+                    key: key.clone(),
+                    max_flood_hops: None,
+                    region_code: Some(vec![0x78]),
+                }])
+                .await,
+            Err(MobileMeshError::InvalidRequest)
+        );
+    }
+
+    /// A group message crosses two real sessions over a shared group key.
     ///
     /// Multicast has no acknowledgment, so the sender's terminal state is
     /// `Sent`; the receiver attributes the message to a claimed hint and,
     /// because group sends carry the full source, resolves that hint to a
     /// real address it can name.
     #[tokio::test]
-    async fn a_channel_group_message_crosses_two_sessions() {
+    async fn a_group_chat_message_crosses_two_sessions() {
         let directory = tempfile::tempdir().unwrap();
         let alice_identity = identity(61);
         let bob_identity = identity(62);
@@ -9557,13 +10399,13 @@ mod tests {
         .unwrap();
 
         let key = vec![0x5Cu8; 32];
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         assert!(conversation.starts_with("ch:"));
         alice
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        bob.register_channels(channel_registrations(vec![key]))
+        bob.register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
 
@@ -9596,6 +10438,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -9666,7 +10509,7 @@ mod tests {
     /// together: what leaves carries no encryption, and a frame that arrives
     /// encrypted is refused however well it authenticates. The refused frame
     /// here is byte-for-byte the payload the accepted one carries, sealed
-    /// under the same channel key by the same sender—encryption is the only
+    /// under the same group key by the same sender—encryption is the only
     /// difference between the message that is shown and the message that is
     /// not.
     #[tokio::test]
@@ -9694,15 +10537,15 @@ mod tests {
         .await
         .unwrap();
 
-        let key = crate::inspect_channel_name(WellKnownChannels::EMERGENCY_NAME.to_owned())
+        let key = crate::inspect_group_name(WellKnownGroups::EMERGENCY_NAME.to_owned())
             .unwrap()
             .key;
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         alice
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        bob.register_channels(channel_registrations(vec![key.clone()]))
+        bob.register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
 
@@ -9715,10 +10558,9 @@ mod tests {
 
         // Collect what Alice puts on the air. A message this short is one
         // frame; anything else the session emits is not a multicast on this
-        // channel and is filtered out below.
+        // group and is filtered out below.
         let engine = CryptoEngine::new(SoftwareAes, SoftwareSha256);
-        let channel_keys =
-            engine.derive_channel_keys(&crate::channel_key_from_bytes(&key).unwrap());
+        let group_keys = engine.derive_group_keys(&crate::group_key_from_bytes(&key).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut frame = None;
         while frame.is_none() {
@@ -9728,7 +10570,7 @@ mod tests {
                     Ok(header) => header,
                     Err(_) => continue,
                 };
-                if header.channel == Some(channel_keys.channel_id)
+                if header.group == Some(group_keys.group_hint)
                     && header.packet_type() == umsh_core::PacketType::Multicast
                 {
                     frame = Some((outbound.data, header));
@@ -9751,9 +10593,9 @@ mod tests {
         );
 
         // Half two: the same payload, from the same sender, under the same
-        // channel key—encrypted. It authenticates perfectly and must still
+        // group key—encrypted. It authenticates perfectly and must still
         // be refused. An earlier frame counter keeps it ahead of the real
-        // frame in the channel's replay window, so the genuine copy that
+        // frame in the group's replay window, so the genuine copy that
         // follows is judged on its own merits.
         let payload = {
             let mut opened = frame.clone();
@@ -9762,8 +10604,8 @@ mod tests {
                     &mut opened,
                     &header,
                     &PairwiseKeys {
-                        k_enc: channel_keys.k_enc,
-                        k_mic: channel_keys.k_mic,
+                        k_enc: group_keys.k_enc,
+                        k_mic: group_keys.k_mic,
                     },
                     None,
                 )
@@ -9777,7 +10619,7 @@ mod tests {
         let alice_key = decode_peer(&address(&alice_identity)).unwrap();
         let mut buf = [0u8; 256];
         let mut forged = PacketBuilder::new(&mut buf)
-            .multicast(channel_keys.channel_id)
+            .multicast(group_keys.group_hint)
             .source_full(&alice_key)
             .frame_counter(sec_info.frame_counter - 1)
             .encrypted()
@@ -9789,8 +10631,8 @@ mod tests {
             .seal_packet(
                 &mut forged,
                 &PairwiseKeys {
-                    k_enc: channel_keys.k_enc,
-                    k_mic: channel_keys.k_mic,
+                    k_enc: group_keys.k_enc,
+                    k_mic: group_keys.k_mic,
                 },
             )
             .unwrap();
@@ -9805,6 +10647,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         })
         .unwrap();
 
@@ -9823,7 +10666,7 @@ mod tests {
             refusal = crate::logging::capture::containing("dropped")
                 .into_iter()
                 .map(|record| record.message)
-                .find(|line| line.contains("emergency-channel"));
+                .find(|line| line.contains("emergency-group"));
             assert!(
                 Instant::now() < deadline,
                 "the encrypted copy was not refused"
@@ -9841,6 +10684,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         })
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -9923,6 +10767,7 @@ mod tests {
                 was_buffered: false,
                 was_acknowledged: false,
                 age_seconds: 0,
+                rx_end_ms: Some(0),
             }
         };
 
@@ -9989,6 +10834,97 @@ mod tests {
         }
     }
 
+    /// A peer with Automatic PFS on is reported as one whose next message
+    /// goes under a session with forward secrecy, with none held. Starting
+    /// a session reports it starting, asked for here; ending the request
+    /// reports none, and no session ended.
+    #[tokio::test]
+    async fn automatic_pfs_and_a_started_session_are_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let alice_identity = identity(86);
+        let alice = MobileMeshSession::start(
+            alice_identity,
+            MobileCounterStore::new(directory.path().join("pfs-page").display().to_string())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let carol_key = *SoftwareIdentity::from_secret_bytes(&[87; 32]).public_key();
+        let carol = encode_peer_address(&carol_key);
+        alice
+            .register_peers(vec![stationary(carol.clone())])
+            .await
+            .unwrap();
+        // The latest of each report, and how many frames went, across
+        // polls; each frame is completed as the radio would.
+        let mut conversations = None;
+        let mut sessions = None;
+        let mut sent = 0;
+        type Want<'a> =
+            &'a dyn Fn(&Option<Vec<String>>, &Option<Vec<MobilePfsSessionRecord>>, usize) -> bool;
+        let mut reported = |want: Want<'_>, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let update = alice.poll_update();
+                for outbound in &update.outbound_frames {
+                    alice.complete_outbound_frame(outbound.id, true).unwrap();
+                    sent += 1;
+                }
+                if update.forward_secret_conversations.is_some() {
+                    conversations = update.forward_secret_conversations;
+                }
+                if update.pfs_sessions.is_some() {
+                    sessions = update.pfs_sessions;
+                }
+                if want(&conversations, &sessions, sent) {
+                    return (conversations.clone(), sessions.clone());
+                }
+                assert!(Instant::now() < deadline, "{what} was not reported");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        alice
+            .set_automatic_secrecy(std::slice::from_ref(&carol))
+            .await
+            .unwrap();
+        let (conversations, sessions) = reported(
+            &|conversations, _, _| conversations.is_some(),
+            "Automatic PFS",
+        );
+        assert_eq!(conversations, Some(vec![carol.clone()]));
+        assert_eq!(sessions, Some(Vec::new()));
+
+        alice.start_secrecy(&carol).await.unwrap();
+        // The request goes before anything is ended.
+        let (_, sessions) = reported(
+            &|_, sessions, sent| sent > 0 && sessions.as_ref().is_some_and(|s| !s.is_empty()),
+            "the request",
+        );
+        let session = &sessions.unwrap()[0];
+        assert_eq!(session.address, carol);
+        assert_eq!(session.phase, MobilePfsPhase::Starting);
+        assert!(session.started_here);
+        assert_eq!(session.last, None);
+
+        alice.end_secrecy(&carol).await.unwrap();
+        let (conversations, _) = reported(
+            &|_, sessions, _| sessions.as_ref().is_some_and(Vec::is_empty),
+            "the end",
+        );
+        assert_eq!(
+            conversations,
+            Some(vec![carol.clone()]),
+            "Automatic PFS stays on"
+        );
+
+        alice.set_automatic_secrecy(&[]).await.unwrap();
+        reported(
+            &|conversations, _, _| conversations.as_ref().is_some_and(Vec::is_empty),
+            "Automatic PFS off",
+        );
+    }
+
     /// While a session with forward secrecy is held with a peer, their
     /// conversation is reported as one whose next message goes under it,
     /// and a message composed then says so and goes under it. One composed
@@ -10039,6 +10975,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         };
         let from_carol = |counter: u32, command: &MacCommand<'_>| {
             let mut body = [0u8; 80];
@@ -10471,6 +11408,7 @@ mod tests {
                 was_buffered: false,
                 was_acknowledged: false,
                 age_seconds: 0,
+                rx_end_ms: Some(0),
             })
             .unwrap();
 
@@ -10512,7 +11450,7 @@ mod tests {
 
     /// `public` chat is shown only with its sender's full key.
     ///
-    /// The channel key is public knowledge, so membership proves nothing
+    /// The group key is public knowledge, so membership proves nothing
     /// about who wrote a message; the full key is what lets the reader check.
     /// The refused frame is the payload the accepted one carries, sealed under
     /// the same key by the same sender, naming them only by hint.
@@ -10541,15 +11479,15 @@ mod tests {
         .await
         .unwrap();
 
-        let key = crate::inspect_channel_name(WellKnownChannels::PUBLIC_NAME.to_owned())
+        let key = crate::inspect_group_name(WellKnownGroups::PUBLIC_NAME.to_owned())
             .unwrap()
             .key;
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         alice
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        bob.register_channels(channel_registrations(vec![key.clone()]))
+        bob.register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
 
@@ -10561,11 +11499,10 @@ mod tests {
         alice.commit_chat_batch(batch.batch_id).await.unwrap();
 
         let engine = CryptoEngine::new(SoftwareAes, SoftwareSha256);
-        let channel_keys =
-            engine.derive_channel_keys(&crate::channel_key_from_bytes(&key).unwrap());
+        let group_keys = engine.derive_group_keys(&crate::group_key_from_bytes(&key).unwrap());
         let pairwise = PairwiseKeys {
-            k_enc: channel_keys.k_enc,
-            k_mic: channel_keys.k_mic,
+            k_enc: group_keys.k_enc,
+            k_mic: group_keys.k_mic,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut frame = None;
@@ -10576,7 +11513,7 @@ mod tests {
                     Ok(header) => header,
                     Err(_) => continue,
                 };
-                if header.channel == Some(channel_keys.channel_id)
+                if header.group == Some(group_keys.group_hint)
                     && header.packet_type() == umsh_core::PacketType::Multicast
                 {
                     frame = Some((outbound.data, header));
@@ -10603,7 +11540,7 @@ mod tests {
         let hint = NodeHint([alice_key.0[0], alice_key.0[1], alice_key.0[2]]);
         let mut buf = [0u8; 256];
         let mut forged = PacketBuilder::new(&mut buf)
-            .multicast(channel_keys.channel_id)
+            .multicast(group_keys.group_hint)
             .source_hint(hint)
             .frame_counter(sec_info.frame_counter)
             .encrypted()
@@ -10620,6 +11557,7 @@ mod tests {
             was_buffered: false,
             was_acknowledged: false,
             age_seconds: 0,
+            rx_end_ms: Some(0),
         };
         // Before the frame: until a capture is installed, nothing is
         // logged, and the worker may judge it at once.
@@ -10641,7 +11579,7 @@ mod tests {
             refusal = crate::logging::capture::containing("dropped")
                 .into_iter()
                 .map(|record| record.message)
-                .find(|line| line.contains("public-channel"));
+                .find(|line| line.contains("Public-group"));
             assert!(
                 Instant::now() < deadline,
                 "the hint-only copy was not refused"
@@ -10666,17 +11604,17 @@ mod tests {
 
     /// Repair still works once emergency traffic stops being encrypted.
     ///
-    /// A resend request goes out channel-addressed and, on `EMERGENCY`, in
+    /// A resend request goes out group-addressed and, on `EMERGENCY`, in
     /// the clear, so it is a frame the receiving gate now judges: were the
     /// two halves of the rule out of step, a dropped fragment there could
     /// never be recovered and a long emergency message would never assemble.
     ///
     /// It also covers group repair as such, which nothing else does: it is
     /// the only test where a member has to ask for a fragment and get it.
-    /// Bob has not spoken on the channel, so the gap waits for him to ask,
+    /// Bob has not spoken on the group, so the gap waits for him to ask,
     /// which he does as soon as it may be asked for.
     /// Two separate faults used to stop that dead—the requester could not
-    /// address a channel member it had never registered as a peer, and the
+    /// address a group member it had never registered as a peer, and the
     /// sender refused to serve any frame still sitting in `in_flight`, which
     /// a multicast never left. Either one alone leaves this failing.
     ///
@@ -10704,15 +11642,15 @@ mod tests {
         .await
         .unwrap();
 
-        let key = crate::inspect_channel_name(WellKnownChannels::EMERGENCY_NAME.to_owned())
+        let key = crate::inspect_group_name(WellKnownGroups::EMERGENCY_NAME.to_owned())
             .unwrap()
             .key;
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         alice
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        bob.register_channels(channel_registrations(vec![key]))
+        bob.register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
 
@@ -10763,6 +11701,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -10801,6 +11740,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -10844,9 +11784,9 @@ mod tests {
         .unwrap();
 
         let key = vec![0x3Eu8; 32];
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         session
-            .register_channels(channel_registrations(vec![key]))
+            .register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
 
@@ -10877,6 +11817,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
                 echoed += 1;
@@ -10966,6 +11907,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -10989,11 +11931,11 @@ mod tests {
         );
     }
 
-    /// Composing needs a channel this session actually holds: an address for
-    /// an unregistered key, and an address for a channel that was left, are
+    /// Composing needs a group this session actually holds: an address for
+    /// an unregistered key, and an address for a group that was left, are
     /// both refused rather than silently sent nowhere.
     #[tokio::test]
-    async fn composing_to_an_unheld_channel_is_refused() {
+    async fn composing_to_an_unheld_group_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let session = MobileMeshSession::start(
             identity(63),
@@ -11003,7 +11945,7 @@ mod tests {
         .unwrap();
 
         let key = vec![0x77u8; 32];
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         assert_eq!(
             session
                 .compose_text(conversation.clone(), 1, "hello".to_owned())
@@ -11012,13 +11954,13 @@ mod tests {
         );
 
         session
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
         let batch = session
             .compose_text(conversation.clone(), 2, "hello".to_owned())
             .await
-            .expect("a joined channel composes");
+            .expect("a joined group composes");
         // Rejected rather than committed: this test is about which addresses
         // resolve, and an uncommitted batch would block the next compose.
         session
@@ -11026,7 +11968,7 @@ mod tests {
             .await
             .unwrap();
 
-        session.remove_channels(vec![key]).await.unwrap();
+        session.remove_groups(vec![key]).await.unwrap();
         assert_eq!(
             session
                 .compose_text(conversation, 3, "hello".to_owned())
@@ -11222,6 +12164,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -11238,6 +12181,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -11275,10 +12219,10 @@ mod tests {
         assert!(rx.source_authenticated);
     }
 
-    /// A repeater overheard carrying a channel message is reported against
+    /// A repeater overheard carrying a group message is reported against
     /// the message, though no acknowledgment is ever coming for it.
     #[tokio::test]
-    async fn an_overheard_forward_of_a_channel_message_is_reported() {
+    async fn an_overheard_forward_of_a_group_message_is_reported() {
         let directory = tempfile::tempdir().unwrap();
         let alice_identity = identity(73);
         let alice = MobileMeshSession::start(
@@ -11289,9 +12233,9 @@ mod tests {
         .await
         .unwrap();
         let key = vec![0x9Bu8; 32];
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         alice
-            .register_channels(channel_registrations(vec![key]))
+            .register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
         let batch = alice
@@ -11317,7 +12261,7 @@ mod tests {
                 // frame with a flood hop spent.
                 let mut forwarded = frame.data;
                 let header = umsh_core::PacketHeader::parse(&forwarded).unwrap();
-                let hops = header.flood_hops.expect("a channel message floods");
+                let hops = header.flood_hops.expect("a group message floods");
                 forwarded[1] = hops.decremented().0;
                 alice
                     .receive(MobileMeshRxRecord {
@@ -11328,6 +12272,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -11350,7 +12295,7 @@ mod tests {
     /// as the signal to release the next fragment: every fragment has to reach
     /// the air on transmission alone.
     #[tokio::test]
-    async fn a_fragmented_channel_group_message_arrives_whole() {
+    async fn a_fragmented_group_chat_message_arrives_whole() {
         let directory = tempfile::tempdir().unwrap();
         let alice_identity = identity(71);
         let bob_identity = identity(72);
@@ -11370,12 +12315,12 @@ mod tests {
         .unwrap();
 
         let key = vec![0x9Au8; 32];
-        let conversation = crate::channel_conversation_address(key.clone()).unwrap();
+        let conversation = crate::group_conversation_address(key.clone()).unwrap();
         alice
-            .register_channels(channel_registrations(vec![key.clone()]))
+            .register_groups(group_registrations(vec![key.clone()]))
             .await
             .unwrap();
-        bob.register_channels(channel_registrations(vec![key]))
+        bob.register_groups(group_registrations(vec![key]))
             .await
             .unwrap();
 
@@ -11411,6 +12356,7 @@ mod tests {
                     was_buffered: false,
                     was_acknowledged: false,
                     age_seconds: 0,
+                    rx_end_ms: Some(0),
                 })
                 .unwrap();
             }
@@ -11431,6 +12377,7 @@ mod tests {
                         was_buffered: false,
                         was_acknowledged: false,
                         age_seconds: 0,
+                        rx_end_ms: Some(0),
                     })
                     .unwrap();
             }
@@ -11462,7 +12409,7 @@ mod tests {
     }
 
     /// Two phones together, each with Add Peer open, exchange contacts:
-    /// one asks, the other agrees, both see one code and press Same, and
+    /// one asks, the other asks it back, both see one code and press Same, and
     /// each ends with the other's signed identity and nothing saved. Every
     /// frame either sends goes at the exchange's low power, a Hello is
     /// never taken for a peer, and the radio's filter learns the session
@@ -11536,6 +12483,7 @@ mod tests {
                                 was_buffered: false,
                                 was_acknowledged: false,
                                 age_seconds: 0,
+                                rx_end_ms: Some(0),
                             })
                             .unwrap();
                     }
@@ -11571,10 +12519,23 @@ mod tests {
         assert!(alice.ask_to_exchange(listed.id).await.unwrap());
         air(
             &mut seen,
-            &|seen| matches!(exchange(&seen[1]), Some(MobileMeetExchange::Asked { .. })),
+            &|seen| {
+                seen[1]
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| !state.askers.is_empty())
+            },
             "Bob to be asked",
         );
-        bob.answer_exchange(true).await.unwrap();
+        // Being asked occupies nothing: Bob is still idle, and Alice's row
+        // says she asks.
+        let bob_sees = seen[1].state.as_ref().unwrap();
+        assert_eq!(bob_sees.exchange, MobileMeetExchange::Idle);
+        let alice_at_bob = bob_sees.devices[0];
+        assert!(alice_at_bob.asks);
+        assert_eq!(bob_sees.askers, vec![alice_at_bob.id]);
+        // Asking back accepts.
+        assert!(bob.ask_to_exchange(alice_at_bob.id).await.unwrap());
         air(
             &mut seen,
             &|seen| {
@@ -11619,6 +12580,155 @@ mod tests {
             );
             assert_eq!(seen.heard_peers, 0, "a session key was taken for a peer");
         }
+    }
+
+    /// Two phones ask a third at once: both asks wait on its rows, in the
+    /// order they came, while it stays idle. Its holder taps the second,
+    /// whose exchange begins; the first is told Busy and keeps its session
+    /// open.
+    #[tokio::test]
+    async fn two_phones_ask_a_third_at_once() {
+        use crate::meet::{MobileMeetEnd, MobileMeetExchange};
+
+        const MODELS: [u16; 3] = [0xFE00, 0xFE01, 0xFE02];
+        let directory = tempfile::tempdir().unwrap();
+        let mut phones = Vec::new();
+        for (seed, name) in [(93, "ask-ana"), (94, "ask-ben"), (95, "ask-cam")] {
+            let directory = directory.path().join(name);
+            phones.push(
+                MobileMeshSession::start(
+                    identity(seed),
+                    MobileCounterStore::new(directory.display().to_string()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let [ana, ben, cam] = [&phones[0], &phones[1], &phones[2]];
+
+        let mut seen: [Option<MobileMeetStateRecord>; 3] = [None, None, None];
+        // Every frame any phone sends reaches the other two, until `done`
+        // holds of what each shows.
+        let air = |seen: &mut [Option<MobileMeetStateRecord>; 3],
+                   done: &dyn Fn(&[Option<MobileMeetStateRecord>; 3]) -> bool,
+                   what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(seen) {
+                for (at, phone) in phones.iter().enumerate() {
+                    let update = phone.poll_update();
+                    if let Some(state) = update.meet {
+                        seen[at] = Some(state);
+                    }
+                    for outbound in update.outbound_frames {
+                        phone.complete_outbound_frame(outbound.id, true).unwrap();
+                        for (to, other) in phones.iter().enumerate() {
+                            if to == at {
+                                continue;
+                            }
+                            other
+                                .receive(MobileMeshRxRecord {
+                                    data: outbound.data.clone(),
+                                    rssi_dbm: Some(-60),
+                                    lqi: None,
+                                    snr_cb: Some(80),
+                                    was_buffered: false,
+                                    was_acknowledged: false,
+                                    age_seconds: 0,
+                                    rx_end_ms: Some(0),
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let state = |seen: &[Option<MobileMeetStateRecord>; 3], at: usize| {
+            seen[at].clone().expect("a meet state")
+        };
+        // The id `at` lists the phone of `model` under.
+        let id_of = |seen: &[Option<MobileMeetStateRecord>; 3], at: usize, model: u16| {
+            state(seen, at)
+                .devices
+                .iter()
+                .find(|device| device.model == model)
+                .expect("listed")
+                .id
+        };
+
+        for (phone, model) in [ana, ben, cam].into_iter().zip(MODELS) {
+            phone.open_meet(model).await.unwrap();
+        }
+        air(
+            &mut seen,
+            &|seen| {
+                seen.iter()
+                    .all(|seen| seen.as_ref().is_some_and(|state| state.devices.len() == 2))
+            },
+            "each to list the other two",
+        );
+
+        assert!(
+            ana.ask_to_exchange(id_of(&seen, 0, MODELS[1]))
+                .await
+                .unwrap()
+        );
+        air(
+            &mut seen,
+            &|seen| {
+                seen[1]
+                    .as_ref()
+                    .is_some_and(|state| state.askers.len() == 1)
+            },
+            "Ana's ask to reach Ben",
+        );
+        assert!(
+            cam.ask_to_exchange(id_of(&seen, 2, MODELS[1]))
+                .await
+                .unwrap()
+        );
+        air(
+            &mut seen,
+            &|seen| {
+                seen[1]
+                    .as_ref()
+                    .is_some_and(|state| state.askers.len() == 2)
+            },
+            "Cam's ask to reach Ben",
+        );
+        let ben_sees = state(&seen, 1);
+        let (ana_at_ben, cam_at_ben) = (id_of(&seen, 1, MODELS[0]), id_of(&seen, 1, MODELS[2]));
+        assert_eq!(ben_sees.askers, vec![ana_at_ben, cam_at_ben]);
+        assert!(ben_sees.devices.iter().all(|device| device.asks));
+        assert_eq!(ben_sees.exchange, MobileMeetExchange::Idle);
+        assert!(matches!(
+            state(&seen, 0).exchange,
+            MobileMeetExchange::Asking { device } if device.model == MODELS[1]
+        ));
+
+        assert!(ben.ask_to_exchange(cam_at_ben).await.unwrap());
+        air(
+            &mut seen,
+            &|seen| {
+                [1, 2].iter().all(|&at| {
+                    seen[at].as_ref().is_some_and(|state| {
+                        matches!(state.exchange, MobileMeetExchange::Comparing { .. })
+                    })
+                }) && seen[0]
+                    .as_ref()
+                    .is_some_and(|state| state.ask_ended.is_some())
+            },
+            "Ben and Cam to compare, and Ana to be told",
+        );
+        let ana_sees = state(&seen, 0);
+        let ended = ana_sees.ask_ended.unwrap();
+        assert_eq!(ended.reason, MobileMeetEnd::Busy);
+        assert_eq!(ended.device.model, MODELS[1]);
+        assert_eq!(ended.seq, 0);
+        assert_eq!(ana_sees.exchange, MobileMeetExchange::Idle);
+        assert_eq!(ana_sees.device, None);
+        assert!(state(&seen, 1).askers.is_empty());
     }
 
     struct NeverWoken;

@@ -4,7 +4,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import com.voria.umsh.core.UlcpManageCategory
-import com.voria.umsh.features.channels.ChannelKeyText
+import com.voria.umsh.features.groups.GroupKeyText
+import com.voria.umsh.features.peers.nodepicker.NodePickerRequest
 import com.voria.umsh.features.regions.RegionRequest
 import com.voria.umsh.features.regions.RegionsOutcome
 import com.voria.umsh.features.remotemanagement.ManageTarget
@@ -175,16 +176,85 @@ class ShellStateTest {
         assertEquals(listOf(UmshKey.ConversationsRoot), stack(Destination.Conversations).toList())
     }
 
+    @Test
+    fun enterAddressExitsCloseAddPeerToo() {
+        shell.select(Destination.Peers)
+        shell.openAddPeer(Destination.Peers)
+        val addPeer = UmshKey.AddPeer(Destination.Peers)
+        shell.openEnterAddress(addPeer, prefill = null)
+        assertEquals(
+            listOf(UmshKey.PeersRoot, addPeer, UmshKey.EnterAddress(Destination.Peers)),
+            stack(Destination.Peers).toList(),
+        )
+        assertEquals(UmshKey.EnterAddress(Destination.Peers), shell.shownTop)
+
+        // A page: it takes Add peer's place, and Enter address goes with it.
+        shell.leaveAddPeerForPage(addPeer, "node")
+        assertEquals(listOf(UmshKey.PeersRoot, UmshKey.PeerPage("node", Destination.Peers)), stack(Destination.Peers).toList())
+
+        // A conversation, from New message's Add peer.
+        shell.openAddPeer(Destination.Conversations)
+        val fromConversations = UmshKey.AddPeer(Destination.Conversations)
+        shell.openEnterAddress(fromConversations, prefill = null)
+        shell.leaveAddPeerForConversation(fromConversations, "node")
+        assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("node")), stack(Destination.Conversations).toList())
+
+        // This phone's own identity.
+        shell.select(Destination.Peers)
+        shell.openAddPeer(Destination.Peers)
+        shell.openEnterAddress(addPeer, prefill = null)
+        shell.leaveAddPeerForIdentity(addPeer, twoPane = false)
+        assertEquals(listOf(UmshKey.PeersRoot), stack(Destination.Peers).toList())
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.YourIdentity), stack(Destination.Settings).toList())
+    }
+
+    @Test
+    fun aScannedLinkOpensEnterAddressPrefilledAndBackIsAddPeer() {
+        shell.select(Destination.Peers)
+        shell.openAddPeer(Destination.Peers)
+        val addPeer = UmshKey.AddPeer(Destination.Peers)
+        shell.openScanner(ScanTarget.AddPeer, Destination.Peers)
+        shell.deliverScan(UmshKey.Scanner(ScanTarget.AddPeer, Destination.Peers), "umsh:n:x")
+        // The tile's own scan: not the field's, nor a root's.
+        assertEquals(null, shell.takeScan(ScanTarget.AddPeerField, Destination.Peers))
+        assertEquals(null, shell.takeScan(ScanTarget.Root, Destination.Peers))
+        val link = shell.takeScan(ScanTarget.AddPeer, Destination.Peers)!!
+        shell.openEnterAddress(addPeer, prefill = link)
+        assertEquals(
+            listOf(UmshKey.PeersRoot, addPeer, UmshKey.EnterAddress(Destination.Peers, "umsh:n:x")),
+            stack(Destination.Peers).toList(),
+        )
+        assertTrue(shell.pop())
+        assertEquals(addPeer, shell.shownTop)
+
+        // A private invitation's key stays out of the key, which is saved state (§3.8).
+        val invitation = "umsh:gk:" + "A".repeat(43)
+        shell.openEnterAddress(addPeer, prefill = invitation)
+        val enter = shell.shownTop as UmshKey.EnterAddress
+        assertFalse(enter.toString().contains(invitation))
+        assertEquals(invitation, GroupKeyText.open(enter.prefill!!))
+    }
+
+    @Test
+    fun theExchangeDoesNotFollowOverEnterAddress() {
+        shell.select(Destination.Peers)
+        shell.openAddPeer(Destination.Peers)
+        shell.openEnterAddress(UmshKey.AddPeer(Destination.Peers), prefill = null)
+        shell.followMeet(MeetStep.Comparing)
+        shell.followMeet(MeetStep.Exchanged("kestrel"))
+        assertEquals(UmshKey.EnterAddress(Destination.Peers), stack(Destination.Peers).last())
+    }
+
     // --- The exchange page follows the exchange (nearby-exchange.svg) -----
 
     @Test
-    fun anAttemptUnderWayPushesTheExchangeOverAddPeerOnce() {
+    fun comparingPushesTheCodePageOverAddPeerOnce() {
         shell.select(Destination.Peers)
         shell.openAddPeer(Destination.Peers)
         shell.followMeet(MeetStep.None)
         assertEquals(listOf(UmshKey.PeersRoot, UmshKey.AddPeer(Destination.Peers)), stack(Destination.Peers).toList())
-        shell.followMeet(MeetStep.UnderWay)
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
+        shell.followMeet(MeetStep.Comparing)
         assertEquals(
             listOf(UmshKey.PeersRoot, UmshKey.AddPeer(Destination.Peers), UmshKey.Exchange(Destination.Peers)),
             stack(Destination.Peers).toList(),
@@ -192,12 +262,12 @@ class ShellStateTest {
     }
 
     @Test
-    fun anAttemptOverClosesTheExchangeAndOnlyIt() {
+    fun leavingTheCodesClosesTheCodePageAndOnlyIt() {
         shell.openAddPeer(Destination.Conversations)
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
         shell.followMeet(MeetStep.None)
         assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.AddPeer(Destination.Conversations)), stack(Destination.Conversations).toList())
-        // Add peer itself stays: the exchange never closes it.
+        // Add peer itself stays: an ending shows on its radar.
         shell.followMeet(MeetStep.None)
         assertEquals(UmshKey.AddPeer(Destination.Conversations), stack(Destination.Conversations).last())
     }
@@ -206,7 +276,7 @@ class ShellStateTest {
     fun contactsCrossedReplaceAddPeerAndTheExchangeWithThePage() {
         shell.select(Destination.Peers)
         shell.openAddPeer(Destination.Peers)
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
         shell.followMeet(MeetStep.Exchanged("kestrel"))
         assertEquals(listOf(UmshKey.PeersRoot, UmshKey.PeerPage("kestrel", Destination.Peers)), stack(Destination.Peers).toList())
         // Asked over Add peer, answered there, exchanged before the page was pushed: the same.
@@ -231,12 +301,12 @@ class ShellStateTest {
         shell.openRadioDetail()
         assertEquals(UmshKey.RadioDetail, shell.shownTop)
         // Nothing is pushed under Radio Detail.
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
         shell.followMeet(MeetStep.Exchanged("kestrel"))
         assertEquals(listOf(UmshKey.PeersRoot, UmshKey.AddPeer(Destination.Peers)), stack(Destination.Peers).toList())
         shell.popAppPage()
         assertEquals(UmshKey.AddPeer(Destination.Peers), shell.shownTop)
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
         assertEquals(UmshKey.Exchange(Destination.Peers), stack(Destination.Peers).last())
     }
 
@@ -246,7 +316,7 @@ class ShellStateTest {
         stack(Destination.Peers).addAll(listOf(UmshKey.AddPeer(Destination.Peers), UmshKey.Exchange(Destination.Peers)))
         shell.openAddPeer(Destination.Conversations)
         shell.push(Destination.Conversations, UmshKey.YourIdentity)
-        shell.followMeet(MeetStep.UnderWay)
+        shell.followMeet(MeetStep.Comparing)
         shell.followMeet(MeetStep.None)
         shell.followMeet(MeetStep.Exchanged("kestrel"))
         assertEquals(
@@ -330,68 +400,68 @@ class ShellStateTest {
     }
 
     @Test
-    fun aChannelLinkOpensJoinChannelOverSettingsChannels() {
+    fun aGroupLinkOpensJoinGroupOverSettingsGroups() {
         stack(Destination.Settings).add(UmshKey.Notifications)
         shell.appStack.add(UmshKey.RadioDetail)
 
-        shell.openChannelLink("umsh:gs:hike-club")
+        shell.openGroupLink("umsh:gs:hike-club")
 
         assertEquals(Destination.Settings, shell.selected)
-        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Channels), stack(Destination.Settings).toList())
-        assertEquals(listOf(UmshKey.Shell, UmshKey.ChannelJoin("umsh:gs:hike-club", opening = 1)), shell.appStack.toList())
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Groups), stack(Destination.Settings).toList())
+        assertEquals(listOf(UmshKey.Shell, UmshKey.GroupJoin("umsh:gs:hike-club", opening = 1)), shell.appStack.toList())
         // The same link again is a new page, not the one it replaces (whose field may have been edited).
-        shell.openChannelLink("umsh:gs:hike-club")
-        assertEquals(listOf(UmshKey.Shell, UmshKey.ChannelJoin("umsh:gs:hike-club", opening = 2)), shell.appStack.toList())
-        // A join from Settings stays there; New channel chat's opens the conversation.
-        shell.leaveChannelJoin(UmshKey.ChannelJoin("umsh:gs:hike-club", opening = 2), null)
+        shell.openGroupLink("umsh:gs:hike-club")
+        assertEquals(listOf(UmshKey.Shell, UmshKey.GroupJoin("umsh:gs:hike-club", opening = 2)), shell.appStack.toList())
+        // A join from Settings stays there; New group chat's opens the conversation.
+        shell.leaveGroupJoin(UmshKey.GroupJoin("umsh:gs:hike-club", opening = 2), null)
         assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
         assertEquals(Destination.Settings, shell.selected)
-        shell.openChannelJoin(forChat = true)
-        shell.leaveChannelJoin(UmshKey.ChannelJoin(forChat = true), "chat")
+        shell.openGroupJoin(forChat = true)
+        shell.leaveGroupJoin(UmshKey.GroupJoin(forChat = true), "chat")
         assertEquals(Destination.Conversations, shell.selected)
         assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("chat")), stack(Destination.Conversations).toList())
         assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
 
         // A private invitation's key stays out of the key, which is saved state (§3.8).
         val invitation = "umsh:gk:" + "A".repeat(43)
-        shell.openChannelLink(invitation)
-        val join = shell.appStack.last() as UmshKey.ChannelJoin
+        shell.openGroupLink(invitation)
+        val join = shell.appStack.last() as UmshKey.GroupJoin
         assertFalse(join.input!!.contains(invitation))
         assertFalse(join.toString().contains(invitation))
-        assertEquals(invitation, ChannelKeyText.open(join.input!!))
+        assertEquals(invitation, GroupKeyText.open(join.input!!))
     }
 
     @Test
-    fun aCreatedChannelOpensOnItsPageAboveChannels() {
-        shell.openChannelCreate()
-        shell.openChannelCreate()
-        assertEquals(listOf(UmshKey.Shell, UmshKey.ChannelCreate), shell.appStack.toList())
+    fun aCreatedGroupOpensOnItsPageAboveGroups() {
+        shell.openGroupCreate()
+        shell.openGroupCreate()
+        assertEquals(listOf(UmshKey.Shell, UmshKey.GroupCreate), shell.appStack.toList())
 
-        shell.leaveChannelCreate("A")
+        shell.leaveGroupCreate("A")
 
         assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
         assertEquals(Destination.Settings, shell.selected)
-        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Channels, UmshKey.ChannelPage("A")), stack(Destination.Settings).toList())
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Groups, UmshKey.GroupPage("A")), stack(Destination.Settings).toList())
     }
 
     @Test
-    fun aLeftChannelsPageClosesWithWhatIsAboveIt() {
-        stack(Destination.Settings).addAll(listOf(UmshKey.Channels, UmshKey.ChannelPage("left"), Above("sheet")))
-        shell.closeChannelPagesNotIn(setOf("kept"))
-        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Channels), stack(Destination.Settings).toList())
-        shell.openChannelPage("kept")
-        shell.closeChannelPagesNotIn(setOf("kept"))
-        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Channels, UmshKey.ChannelPage("kept")), stack(Destination.Settings).toList())
+    fun aLeftGroupsPageClosesWithWhatIsAboveIt() {
+        stack(Destination.Settings).addAll(listOf(UmshKey.Groups, UmshKey.GroupPage("left"), Above("sheet")))
+        shell.closeGroupPagesNotIn(setOf("kept"))
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Groups), stack(Destination.Settings).toList())
+        shell.openGroupPage("kept")
+        shell.closeGroupPagesNotIn(setOf("kept"))
+        assertEquals(listOf(UmshKey.SettingsRoot, UmshKey.Groups, UmshKey.GroupPage("kept")), stack(Destination.Settings).toList())
     }
 
-    /** Conversation info above its thread, the channel's page above that; Conversation there returns to the thread. */
+    /** Conversation info above its thread, the group's page above that; Conversation there returns to the thread. */
     @Test
-    fun conversationInfoAndItsChannelPageStackAboveTheThread() {
+    fun conversationInfoAndItsGroupPageStackAboveTheThread() {
         shell.openDetail(Destination.Conversations, UmshKey.Thread("ch:a"))
         shell.openConversationInfo("ch:a")
         shell.openConversationInfo("ch:a")
-        shell.openChannelPageFromInfo("A")
-        val page = UmshKey.ChannelPage("A", Destination.Conversations)
+        shell.openGroupPageFromInfo("A")
+        val page = UmshKey.GroupPage("A", Destination.Conversations)
         assertEquals(
             listOf(UmshKey.ConversationsRoot, UmshKey.Thread("ch:a"), UmshKey.ConversationInfo("ch:a"), page),
             stack(Destination.Conversations).toList(),
@@ -399,10 +469,10 @@ class ShellStateTest {
         shell.openConversationFrom(page, "ch:a")
         assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("ch:a")), stack(Destination.Conversations).toList())
 
-        // Left from its page there: the page closes with the channel, the thread and its info with the conversation.
+        // Left from its page there: the page closes with the group, the thread and its info with the conversation.
         shell.openConversationInfo("ch:a")
-        shell.openChannelPageFromInfo("A")
-        shell.closeChannelPagesNotIn(emptySet())
+        shell.openGroupPageFromInfo("A")
+        shell.closeGroupPagesNotIn(emptySet())
         assertEquals(
             listOf(UmshKey.ConversationsRoot, UmshKey.Thread("ch:a"), UmshKey.ConversationInfo("ch:a")),
             stack(Destination.Conversations).toList(),
@@ -411,12 +481,33 @@ class ShellStateTest {
         assertEquals(listOf(UmshKey.ConversationsRoot), stack(Destination.Conversations).toList())
     }
 
-    /** From Settings, the channel page's Conversation opens the conversation on Conversations. */
+    /** Requests' notification opens it on Conversations; a request gone closes its thread; accepting opens the conversation. */
     @Test
-    fun aSettingsChannelPagesConversationOpensOnConversations() {
+    fun messageRequestsOpenAboveTheListAndCloseWhenGone() {
         shell.select(Destination.Settings)
-        shell.openChannelPage("A")
-        shell.openConversationFrom(UmshKey.ChannelPage("A"), "ch:a")
+        shell.appStack.add(UmshKey.RadioDetail)
+        shell.openMessageRequests()
+        assertEquals(Destination.Conversations, shell.selected)
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        shell.push(Destination.Conversations, UmshKey.RequestThread("stranger"))
+        assertEquals(
+            listOf(UmshKey.ConversationsRoot, UmshKey.MessageRequests, UmshKey.RequestThread("stranger")),
+            stack(Destination.Conversations).toList(),
+        )
+        shell.closeRequestThread(UmshKey.RequestThread("stranger"))
+        assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.MessageRequests), stack(Destination.Conversations).toList())
+
+        shell.push(Destination.Conversations, UmshKey.RequestThread("stranger"))
+        shell.openConversation("stranger")
+        assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("stranger")), stack(Destination.Conversations).toList())
+    }
+
+    /** From Settings, the group page's Conversation opens the conversation on Conversations. */
+    @Test
+    fun aSettingsGroupPagesConversationOpensOnConversations() {
+        shell.select(Destination.Settings)
+        shell.openGroupPage("A")
+        shell.openConversationFrom(UmshKey.GroupPage("A"), "ch:a")
         assertEquals(Destination.Conversations, shell.selected)
         assertEquals(listOf(UmshKey.ConversationsRoot, UmshKey.Thread("ch:a")), stack(Destination.Conversations).toList())
     }
@@ -773,5 +864,63 @@ class ShellStateTest {
         assertTrue(shell.holdsOrphanedResults)
         shell.closeOrphanedResults()
         assertEquals(null, shell.result(SETUP_FORM_ORIGIN))
+    }
+
+    /**
+     * Add administrators from Peer nodes: the picker opens above the shell
+     * once, and what it chose waits for that page alone, which takes it
+     * once, naming the list it is for.
+     */
+    @Test
+    fun chosenNodesGoBackToThePageThatOpenedThePicker() {
+        val target = ManageTarget.Peer("tallac")
+        val page = UmshKey.ManageCategory(target, UlcpManageCategory.PEER_NODES, Destination.Peers)
+        stack(Destination.Peers).add(page)
+        val request = NodePickerRequest(chosen = setOf("pat"), excluded = setOf("tallac"), limit = 8)
+        shell.openNodePicker(page.resultOrigin, NodePickerUse.DeviceAdministrators, request)
+        shell.openNodePicker(page.resultOrigin, NodePickerUse.DeviceAdministrators, request)
+        val picker = UmshKey.NodePicker(page.resultOrigin, NodePickerUse.DeviceAdministrators, listOf("pat"), listOf("tallac"), 8)
+        assertEquals(listOf(UmshKey.Shell, picker), shell.appStack.toList())
+        assertFalse(shell.holdsOrphanedResults)
+
+        // A code scanned for its search comes back to it, not to the page.
+        shell.openScanner(ScanTarget.NodePickerField, Destination.Peers)
+        shell.deliverScan(UmshKey.Scanner(ScanTarget.NodePickerField, Destination.Peers), "umsh:n:x")
+        assertEquals(picker, shell.appStack.last())
+        assertEquals(null, shell.result(page.resultOrigin))
+        assertEquals("umsh:n:x", shell.takeScan(ScanTarget.NodePickerField, Destination.Peers))
+
+        shell.deliverNodes(picker, listOf("alex", "bea"))
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+        assertFalse(shell.holdsOrphanedResults)
+        val nodes = PendingResult.Nodes(page.resultOrigin, NodePickerUse.DeviceAdministrators, listOf("alex", "bea"))
+        assertEquals(nodes, shell.takeResult(page.resultOrigin))
+        assertEquals(null, shell.takeResult(page.resultOrigin))
+    }
+
+    /** A node picker goes with the page that opened it, and with the device the setup flow let go. */
+    @Test
+    fun aNodePickerGoesWithWhatOpenedIt() {
+        val target = ManageTarget.Radio("link-1")
+        val page = UmshKey.ManageCategory(target, UlcpManageCategory.PEER_NODES, Destination.Settings)
+        stack(Destination.Settings).addAll(listOf(UmshKey.RadioDetail, page))
+        shell.openNodePicker(page.resultOrigin, NodePickerUse.DevicePeers, NodePickerRequest())
+        shell.closeRadioManagementNotFor("link-2")
+        assertTrue(shell.holdsOrphanedResults)
+        shell.closeOrphanedResults()
+        assertEquals(listOf(UmshKey.Shell), shell.appStack.toList())
+
+        shell.openDeviceSetup()
+        shell.openNodePicker(SETUP_FORM_ORIGIN, NodePickerUse.DeviceAdministrators, NodePickerRequest())
+        assertFalse(shell.holdsOrphanedResults)
+        shell.closeSetupPages()
+        assertEquals(listOf(UmshKey.Shell, UmshKey.DeviceSetup), shell.appStack.toList())
+    }
+
+    @Test
+    fun theNodePickerKeyRoundTrips() {
+        val json = kotlinx.serialization.json.Json
+        val key: UmshKey = UmshKey.NodePicker("manage/Peers/peer:x/PEER_NODES", NodePickerUse.DevicePeers, listOf("a", "b"), listOf("c"), 8)
+        assertEquals(key, json.decodeFromString(UmshKey.serializer(), json.encodeToString(UmshKey.serializer(), key)))
     }
 }

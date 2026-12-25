@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -38,11 +37,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
+import com.voria.umsh.designsystem.DetailPane
 import com.voria.umsh.designsystem.UmshScaffold
 import com.voria.umsh.designsystem.UmshTopAppBar
 import com.voria.umsh.designsystem.rememberListJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.voria.umsh.designsystem.ReflowingRow
 
 /**
  * Every zone this phone knows, for a device that belongs somewhere other
@@ -58,36 +59,39 @@ fun TimeZoneListScreen(rule: String, onBack: () -> Unit, onChosen: (String) -> U
         value = withContext(Dispatchers.Default) { TimeZoneList.all(locale, join = join) }
     }
     var query by rememberSaveable { mutableStateOf("") }
-    UmshScaffold(
-        topBar = { UmshTopAppBar(stringResource(R.string.manage_time_zone), onBack = onBack) },
-        modifier = Modifier.testTag(Tags.MANAGE_ZONES),
-    ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 600.dp).fillMaxWidth()) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text(stringResource(R.string.manage_time_zone_search)) },
-                    leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(Tags.MANAGE_ZONE_SEARCH),
-                )
-                val all = zones
-                if (all == null) {
-                    Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                    return@Column
-                }
-                val shown = if (query.isBlank()) all else all.filter { it.matches(query.trim(), locale) }
-                if (shown.isEmpty()) {
-                    Text(
-                        stringResource(R.string.manage_time_zone_none),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
+    // Beside a list, a card like every management page (D21).
+    DetailPane {
+        UmshScaffold(
+            topBar = { UmshTopAppBar(stringResource(R.string.manage_time_zone), onBack = onBack) },
+            modifier = Modifier.testTag(Tags.MANAGE_ZONES),
+        ) { padding ->
+            Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                Column(Modifier.widthIn(max = 600.dp).fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text(stringResource(R.string.manage_time_zone_search)) },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(Tags.MANAGE_ZONE_SEARCH),
                     )
-                }
-                LazyColumn(Modifier.fillMaxSize()) {
-                    itemsIndexed(shown, key = { _, zone -> "${zone.name}\n${zone.rule}" }) { index, zone ->
-                        ZoneRow(zone, chosen = zone.rule == rule, tag = Tags.manageZone(index)) { onChosen(zone.rule) }
+                    val all = zones
+                    if (all == null) {
+                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                        return@Column
+                    }
+                    val shown = if (query.isBlank()) all else all.filter { it.matches(query.trim(), locale) }
+                    if (shown.isEmpty()) {
+                        Text(
+                            stringResource(R.string.manage_time_zone_none),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        itemsIndexed(shown, key = { _, zone -> "${zone.name}\n${zone.rule}" }) { index, zone ->
+                            ZoneRow(zone, chosen = zone.rule == rule, tag = Tags.manageZone(index)) { onChosen(zone.rule) }
+                        }
                     }
                 }
             }
@@ -98,14 +102,18 @@ fun TimeZoneListScreen(rule: String, onBack: () -> Unit, onChosen: (String) -> U
 @Composable
 private fun ZoneRow(zone: DeviceTimeZone, chosen: Boolean, tag: String, onClick: () -> Unit) {
     val locale = EditorText.locale()
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(zone.name) },
         supportingContent = zone.citiesText?.let { cities ->
             { Text(cities, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         },
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(ValueFormats.utcOffset(zone.offsetMinutes, locale), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    ValueFormats.utcOffset(zone.offsetMinutes, locale),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
                 Icon(
                     painterResource(R.drawable.ic_check),
                     contentDescription = null,

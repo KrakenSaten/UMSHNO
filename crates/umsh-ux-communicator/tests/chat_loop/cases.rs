@@ -9,18 +9,21 @@ use umsh_ux_communicator::input::{self, Arrow, Input};
 use umsh_ux_communicator::keyboard::{Latch, Modifier};
 use umsh_ux_communicator::picker::Pick;
 use umsh_ux_communicator::model::{
-    BatteryReading, ChannelAccess, Charge, GaugeReading, ChannelEntry, ChatKind, ClockSource, Delivery, Details, Direction, Ending, Exchange,
+    BatteryReading, GroupAccess, Charge, GaugeReading, GaugeSetup, GroupEntry, ChatKind, ClockSource, Delivery, Details, Direction, Ending, Exchange,
     ExchangeEnd, FoundKind,
     Glance, ListingAsk, Node as _, NodeEvent, Notice, Presence, Profile, Reaction, Rule, Section, Shareable, State,
     brightness_level,
 };
+use umsh_ux_communicator::model::DiscoverFilter;
+use umsh_ux_communicator::model::{BatteryControl, ChargeMode, GaugeProfile};
+use umsh_ux_communicator::nav::PeersMenu;
 use umsh_ux_communicator::nav::{
     ChatMenu, DevicePage, EditOver, EditRow, MemberFrom, PickRow, RouteDraft, Screen, Unsent, keys,
 };
 use umsh_ux_communicator::model::Cue;
 use umsh_ux_communicator::model::WifiStatus;
 use umsh_ux_communicator::model::{LoraChoice, SPREADING_FACTORS, TRANSMIT_LIMITS};
-use umsh_ux_communicator::model::{Leg, PeerRoute, PingView, RouteKind, route_text};
+use umsh_ux_communicator::model::{Leg, PeerRoute, PingReply, PingView, RouteKind, Way, route_text};
 use umsh_ux_communicator::shell::{Interface, Shell};
 use umsh_ux_communicator::{fixture, ui, zones};
 
@@ -521,17 +524,129 @@ fn show_peer_offers_to_save_a_chats_unsaved_peer() {
     hold(&mut app);
     assert_eq!(focus(app.state()), Some(keys::CHAT_SHOW));
     run(&mut app, &[Input::Press]);
-    let (member, _) = shown_member(app.state());
-    assert_eq!(member.sender.name.as_str(), "Ridge Medic");
-    assert!(member.address.is_some());
-    assert!(!member.saved);
-    assert_eq!(focus(app.state()), Some(keys::SAVE_PEER));
+    let detail = peer_detail(app.state());
+    assert_eq!(detail.advertised.as_deref(), Some("Ridge Medic"));
+    assert!(!detail.saved);
+    assert_eq!(focus(app.state()), Some(keys::PEER_SAVE));
     run(&mut app, &[Input::Press]);
-    assert!(shown_member(app.state()).0.saved);
-    assert_eq!(focus(app.state()), Some(keys::MESSAGE_MEMBER));
+    assert!(peer_detail(app.state()).saved);
+    assert_eq!(focus(app.state()), Some(keys::PEER_MESSAGE));
     // Message goes back to the chat it came from.
     run(&mut app, &[Input::Press]);
     assert_in_conversation(app.state(), RIDGE);
+}
+
+/// Every key focus reaches on the screen shown, turning both ways.
+fn reachable(app: &mut impl Interface) -> Vec<FocusKey> {
+    let mut passed = Vec::new();
+    for step in [1, -1] {
+        let mut seen = Vec::new();
+        while !seen.contains(&focus(app.state())) {
+            seen.push(focus(app.state()));
+            run(app, &[Input::Turn(step)]);
+        }
+        passed.extend(seen.into_iter().flatten());
+    }
+    passed
+}
+
+/// Shows the page of the unsaved peer at the other end of Ridge Medic's
+/// chat.
+fn show_ridge(app: &mut impl Interface) -> umsh_ux_communicator::model::PeerId {
+    assert_eq!(focus(app.state()), Some(keys::chat(RIDGE)));
+    hold(app);
+    run(app, &[Input::Press]);
+    match app.state().screen() {
+        Screen::Peer { peer, .. } => *peer,
+        other => panic!("expected a peer, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unsaved_peers_page_offers_save_but_not_forget_or_pfs() {
+    let mut app = app!();
+    show_ridge(&mut app);
+    let keys = reachable(&mut app);
+    for shown in [
+        keys::PEER_MESSAGE,
+        keys::PEER_SAVE,
+        keys::PEER_CODE,
+        keys::PEER_SHARE,
+        keys::PEER_ALIAS,
+        keys::PEER_ROUTE,
+        keys::PEER_PING,
+        keys::PEER_IDENTITY,
+    ] {
+        assert!(keys.contains(&shown), "{shown:?} missing from {keys:?}");
+    }
+    for hidden in [keys::PEER_FORGET, keys::PEER_SECRECY, keys::PEER_PFS] {
+        assert!(!keys.contains(&hidden), "{hidden:?} shown");
+    }
+}
+
+#[test]
+fn naming_an_unsaved_peer_saves_them() {
+    let mut app = app!();
+    let saved = app.state().peer_count();
+    let peer = show_ridge(&mut app);
+    turn_to(&mut app, keys::PEER_ALIAS);
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &typed("Medic"));
+    run(&mut app, &[Input::Enter]);
+    assert!(peer_detail(app.state()).saved);
+    assert_eq!(app.state().peer(peer).unwrap().name.as_str(), "Medic");
+    assert_eq!(app.state().peer_count(), saved + 1);
+    assert!(!reachable(&mut app).contains(&keys::PEER_SAVE));
+}
+
+#[test]
+fn a_group_sender_opens_their_page_and_backspace_returns() {
+    let mut app = app!();
+    view_member(&mut app, 1);
+    turn_to(&mut app, keys::MEMBER_OPEN_PEER);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(shown_name(app.state()), "Sam");
+    assert!(!peer_detail(app.state()).saved);
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Member { .. }));
+    assert_eq!(focus(app.state()), Some(keys::MEMBER_OPEN_PEER));
+}
+
+#[test]
+fn saving_or_forgetting_a_group_sender_from_their_page_shows_on_their_member_page() {
+    let mut app = app!();
+    view_member(&mut app, 1);
+    let saved = |state: &State| match state.screen() {
+        Screen::Member { member, .. } => member.saved,
+        other => panic!("expected a member, got {other:?}"),
+    };
+    assert!(!saved(app.state()));
+    turn_to(&mut app, keys::MEMBER_OPEN_PEER);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::PEER_SAVE);
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &[Input::Backspace]);
+    assert!(saved(app.state()));
+    assert!(!reachable(&mut app).contains(&keys::SAVE_PEER));
+
+    turn_to(&mut app, keys::MEMBER_OPEN_PEER);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::PEER_FORGET);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::FORGET_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Member { .. }));
+    assert!(!saved(app.state()));
+}
+
+#[test]
+fn an_unsaved_peer_let_go_closes_their_page() {
+    let mut app = app!();
+    let peer = show_ridge(&mut app);
+    app.state_mut().apply(NodeEvent::PeerRemoved(peer), 0);
+    // Back where Show opened it from.
+    assert!(matches!(app.state().screen(), Screen::Chats { .. }));
+    assert_eq!(focus(app.state()), Some(keys::CHAT_SHOW));
 }
 
 #[test]
@@ -561,22 +676,22 @@ fn deleting_a_chat_asks_first_and_then_removes_it() {
 }
 
 #[test]
-fn holding_the_wheel_on_a_channel_opens_its_menu_to_show_it() {
+fn holding_the_wheel_on_a_group_opens_its_menu_to_show_it() {
     let mut app = app!();
     turn_to(&mut app, keys::chat(TRAIL_CREW));
     assert!(matches!(
         app.state().chat(TRAIL_CREW).expect("chat exists").kind,
-        ChatKind::Channel { .. }
+        ChatKind::Group { .. }
     ));
     hold(&mut app);
     assert_eq!(chat_menu(app.state()), Some(ChatMenu::Open(TRAIL_CREW)));
     assert_eq!(focus(app.state()), Some(keys::CHAT_SHOW));
     run(&mut app, &[Input::Press]);
-    assert!(matches!(app.state().screen(), Screen::Channel { chat, .. } if *chat == TRAIL_CREW));
+    assert!(matches!(app.state().screen(), Screen::Group { chat, .. } if *chat == TRAIL_CREW));
 }
 
 #[test]
-fn leaving_a_channel_from_its_menu_asks_first() {
+fn leaving_a_group_from_its_menu_asks_first() {
     let mut app = app!();
     turn_to(&mut app, keys::chat(TRAIL_CREW));
     hold(&mut app);
@@ -589,12 +704,12 @@ fn leaving_a_channel_from_its_menu_asks_first() {
 }
 
 #[test]
-fn clearing_a_channels_messages_asks_first_and_keeps_the_chat() {
+fn clearing_a_groups_messages_asks_first_and_keeps_the_chat() {
     let mut app = app!();
     turn_to(&mut app, keys::chat(TRAIL_CREW));
     hold(&mut app);
     run(&mut app, &[Input::Press]);
-    assert!(matches!(app.state().screen(), Screen::Channel { chat, .. } if *chat == TRAIL_CREW));
+    assert!(matches!(app.state().screen(), Screen::Group { chat, .. } if *chat == TRAIL_CREW));
     let messages = app.state().node.message_count(TRAIL_CREW);
     assert!(messages > 0);
     turn_to(&mut app, keys::CLEAR_MESSAGES);
@@ -609,9 +724,9 @@ fn clearing_a_channels_messages_asks_first_and_keeps_the_chat() {
     turn_to(&mut app, keys::CLEAR_CONFIRM);
     run(&mut app, &[Input::Press]);
     assert_eq!(app.state().node.message_count(TRAIL_CREW), 0);
-    assert!(matches!(app.state().screen(), Screen::Channel { chat, .. } if *chat == TRAIL_CREW));
+    assert!(matches!(app.state().screen(), Screen::Group { chat, .. } if *chat == TRAIL_CREW));
     // The row is gone; the next one is focused.
-    assert_eq!(focus(app.state()), Some(keys::CHANNEL_LEAVE));
+    assert_eq!(focus(app.state()), Some(keys::GROUP_LEAVE));
     let summary = app.state().chat(TRAIL_CREW).expect("the chat stays");
     assert!(summary.preview.is_empty());
     assert!(!summary.unread);
@@ -649,23 +764,23 @@ fn clearing_an_unsaved_peers_messages_focuses_the_row_above() {
     assert_eq!(focus(app.state()), Some(keys::chat(RIDGE)));
     hold(&mut app);
     run(&mut app, &[Input::Press]);
-    let (member, _) = shown_member(app.state());
-    assert!(!member.saved && !member.forwards);
+    let detail = peer_detail(app.state());
+    assert!(!detail.saved && !detail.forwards);
     assert!(app.state().node.message_count(RIDGE) > 0);
     turn_to(&mut app, keys::CLEAR_MESSAGES);
     run(&mut app, &[Input::Press]);
     turn_to(&mut app, keys::CLEAR_CONFIRM);
     run(&mut app, &[Input::Press]);
     assert_eq!(app.state().node.message_count(RIDGE), 0);
-    // Clear is last; Save peer was above it.
-    assert_eq!(focus(app.state()), Some(keys::SAVE_PEER));
+    // Clear is last; Refresh identity was above it.
+    assert_eq!(focus(app.state()), Some(keys::PEER_IDENTITY));
     let summary = app.state().chat(RIDGE).expect("the chat stays");
     assert!(summary.preview.is_empty());
     assert_eq!(draft(app.state(), RIDGE), RIDGE_DRAFT);
 }
 
 #[test]
-fn a_channel_member_offers_no_clear() {
+fn a_group_member_offers_no_clear() {
     let mut app = app!();
     view_member(&mut app, 1);
     assert!(matches!(
@@ -745,6 +860,13 @@ fn more_reacts_with_any_emoji_from_the_picker() {
     run(&mut app, &typed("<3"));
     run(&mut app, &[Input::Enter]);
     assert_eq!(reactions(app.state(), ANSWER), [(Reaction::Heart, 2, true)]);
+}
+
+#[test]
+fn infinity_reacts_as_the_infinity_sign() {
+    for cluster in ["\u{267E}\u{FE0F}", "\u{267E}", "\u{221E}"] {
+        assert_eq!(Reaction::of(cluster), Reaction::Infinity);
+    }
 }
 
 #[test]
@@ -879,10 +1001,7 @@ fn my_messages_details_list_the_repeaters_that_carried_it() {
     // A known one opens as the node it is.
     scroll_to(&mut app, keys::repeater(0));
     run(&mut app, &[Input::Press]);
-    assert_eq!(
-        shown_member(app.state()).0.sender.name.as_str(),
-        "Riverbend Camp"
-    );
+    assert_eq!(shown_name(app.state()), "Riverbend Camp");
 }
 
 #[test]
@@ -1088,7 +1207,7 @@ fn a_draft_begun_under_forward_secrecy_keeps_it() {
     open_chat(&mut app, STATES);
     run(&mut app, &typed("On my way"));
     assert!(app.state().chat(STATES).unwrap().composes_secret());
-    store.end_secrecy();
+    store.end_states_secrecy();
     input::events(&mut app, tick(0));
     let summary = app.state().chat(STATES).unwrap();
     assert!(!summary.forward_secret);
@@ -1204,23 +1323,116 @@ fn a_muted_chat_does_not_call_for_attention() {
     let store = store();
     let mut app = app!(store);
     run(&mut app, &[Input::Press]);
-    // The public channel is muted.
+    // The Public group is muted.
     assert!(!arrive_in(&mut app, store, 4, "Mill Creek is clear", 0));
     assert_eq!(app.state().banner, None);
     assert_eq!(app.state().chats[0].id, 4);
 }
 
+// ─── Requests ────────────────────────────────────────────────────────
+
+/// A stranger's message opens a request, and returns it, taken in at
+/// `now`; returns too whether it called for attention.
+fn request_arrives(
+    app: &mut impl Interface,
+    store: &fixture::Store,
+    text: &str,
+    now: u64,
+) -> (u32, bool) {
+    let chat = store.request_arrives(text);
+    (chat, input::events(app, now))
+}
+
+#[test]
+fn a_request_calls_for_no_attention_and_sounds_softly_once() {
+    let store = store();
+    let mut app = app!(store);
+    // Anywhere but the list, another chat's message shows a banner.
+    open_chat(&mut app, RIDGE);
+    let unread = app.state().unread_chats();
+    let (chat, noticed) = request_arrives(&mut app, store, "Hello?", tick(1000));
+    assert!(!noticed);
+    assert_eq!(app.state().banner, None);
+    assert_eq!(app.state_mut().take_cue(), Some(Cue::InChat));
+    assert_eq!(app.state().unread_chats(), unread);
+    assert!(app.state().chat(chat).is_some_and(|c| c.request));
+    // A later message in it arrives as a change, and makes no sound.
+    store.request_continues(chat, "Anyone?");
+    assert!(!input::events(&mut app, tick(1000)));
+    assert_eq!(app.state_mut().take_cue(), None);
+    assert_eq!(app.state().banner, None);
+}
+
+#[test]
+fn requests_while_dark_are_listed_once_and_lock_nothing() {
+    let store = store();
+    let mut app = app!(store);
+    app.state_mut().screen_off(5000);
+    request_arrives(&mut app, store, "Hello?", 5100);
+    assert!(!app.state().lock.locked);
+    request_arrives(&mut app, store, "Hi there", 5200);
+    let requests: Vec<_> = app.state().arrived.iter().filter(|a| a.request).collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(app.state().arrived.len(), 1);
+    // An ordinary message still locks, and is listed beside them.
+    assert!(arrive_in(&mut app, store, RIDGE, "Coffee's on", 5300));
+    assert!(app.state().lock.locked);
+    assert_eq!(app.state().arrived.len(), 2);
+    app.finalize_view();
+}
+
+#[test]
+fn requests_head_the_list_and_are_saved_or_deleted_there() {
+    let store = store();
+    let mut app = app!(store);
+    let (first, _) = request_arrives(&mut app, store, "Hello?", tick(1000));
+    let (second, _) = request_arrives(&mut app, store, "Hi there", tick(1000));
+    let node = app.state().node;
+    assert_eq!(node.request_count(), 2);
+    assert!((0..node.chat_count()).all(|i| ![Some(first), Some(second)].contains(&node.chat_at(i))));
+
+    // Requests heads the list, and opens them, the newest first.
+    turn_to(&mut app, keys::REQUESTS);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Requests { .. }));
+    assert_eq!(focus(app.state()), Some(keys::chat(second)));
+    run(&mut app, &[Input::Press]);
+    assert_in_conversation(app.state(), second);
+    assert!(app.state().chat(second).is_some_and(|c| c.request));
+
+    // Save takes it up: it joins the chats.
+    app.state_mut().save_request();
+    assert!(!input::events(&mut app, tick(1000)));
+    assert!(!app.state().chat(second).unwrap().request);
+    assert_eq!(app.state().node.request_count(), 1);
+    app.finalize_view();
+
+    // Delete removes the other, and with none left, the list is back.
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Requests { .. }));
+    turn_to(&mut app, keys::chat(first));
+    run(&mut app, &[Input::Press]);
+    assert_in_conversation(app.state(), first);
+    turn_to(&mut app, keys::REQUEST_DELETE);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().node.request_count(), 0);
+    assert!(app.state().node.chat(first).is_none());
+    assert!(matches!(app.state().screen(), Screen::Chats { .. }));
+    // Requests no longer heads the list.
+    assert_ne!(focus(app.state()), Some(keys::REQUESTS));
+}
+
 // ─── Sounds ──────────────────────────────────────────────────────────
 
 #[test]
-fn a_direct_message_and_a_channel_message_each_sound_their_own() {
+fn a_direct_message_and_a_group_message_each_sound_their_own() {
     let store = store();
     let mut app = app!(store);
     assert_eq!(app.state_mut().take_cue(), None);
     assert!(arrive_in(&mut app, store, PAT, "Got it", tick(1000)));
     assert_eq!(app.state_mut().take_cue(), Some(Cue::Direct));
     assert!(arrive_in(&mut app, store, TRAIL_CREW, "Heading up", tick(1000)));
-    assert_eq!(app.state_mut().take_cue(), Some(Cue::Channel));
+    assert_eq!(app.state_mut().take_cue(), Some(Cue::Group));
     assert_eq!(app.state_mut().take_cue(), None);
 }
 
@@ -1228,7 +1440,7 @@ fn a_direct_message_and_a_channel_message_each_sound_their_own() {
 fn a_muted_chat_makes_no_sound() {
     let store = store();
     let mut app = app!(store);
-    // The public channel is muted.
+    // The Public group is muted.
     arrive_in(&mut app, store, 4, "Mill Creek is clear", tick(1000));
     assert_eq!(app.state_mut().take_cue(), None);
 }
@@ -1562,7 +1774,30 @@ fn turning_with_alt_held_while_locked_sets_brightness_not_the_bar() {
 }
 
 #[test]
-fn a_channel_send_ends_at_sent() {
+fn a_let_go_while_locked_turns_toward_unlocking_again() {
+    let mut app = app!();
+    let level = |app: &App| brightness_level(app.state().node.brightness());
+    let before = level(&app);
+    lock(&mut app);
+    quick(
+        &mut app,
+        &[
+            Input::Modifier {
+                modifier: Modifier::Alt,
+                down: true,
+            },
+            Input::LetGo,
+            Input::Turn(2),
+        ],
+    );
+    assert_eq!(level(&app), before);
+    if BOARD.controls.unlock == Unlock::TurnThenPress {
+        assert_eq!(app.state().lock.steps, 2);
+    }
+}
+
+#[test]
+fn a_group_send_ends_at_sent() {
     let mut app = app!();
     open_chat(&mut app, TRAIL_CREW);
     run(&mut app, &[Input::Enter]);
@@ -1735,15 +1970,15 @@ fn joined_chat(state: &State) -> u32 {
 }
 
 #[test]
-fn an_invitation_offers_joining_first_and_join_opens_the_channel() {
+fn an_invitation_offers_joining_first_and_join_opens_the_group() {
     let mut app = app!();
     to_invite(&mut app);
     run(&mut app, &[Input::Press]);
     assert_eq!(focus(app.state()), Some(keys::JOIN));
     run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().screen(), Screen::Join { .. }));
-    assert_eq!(focus(app.state()), Some(keys::JOIN_CHANNEL));
-    // Nothing is joined until Join channel.
+    assert_eq!(focus(app.state()), Some(keys::JOIN_GROUP));
+    // Nothing is joined until Join group.
     let before = app.state().chats.len();
     run(&mut app, &[Input::Backspace]);
     assert_eq!(app.state().chats.len(), before);
@@ -1756,13 +1991,13 @@ fn an_invitation_offers_joining_first_and_join_opens_the_channel() {
     assert_eq!(summary.name.as_str(), "Base Camp");
     assert_eq!(
         summary.kind,
-        ChatKind::Channel {
-            access: ChannelAccess::Private
+        ChatKind::Group {
+            access: GroupAccess::Private
         }
     );
     assert_eq!(app.state().chats.first().map(|c| c.id), Some(chat));
 
-    // Joining again opens the same channel.
+    // Joining again opens the same group.
     run(&mut app, &[Input::Backspace]);
     to_invite(&mut app);
     run(&mut app, &[Input::Press, Input::Press, Input::Press]);
@@ -1771,7 +2006,7 @@ fn an_invitation_offers_joining_first_and_join_opens_the_channel() {
 }
 
 #[test]
-fn a_channel_joined_can_be_called_something_else_here() {
+fn a_group_joined_can_be_called_something_else_here() {
     let mut app = app!();
     to_invite(&mut app);
     run(&mut app, &[Input::Press, Input::Press]);
@@ -1780,7 +2015,7 @@ fn a_channel_joined_can_be_called_something_else_here() {
     run(&mut app, &[Input::Backspace; 4]);
     run(&mut app, &typed("Hut"));
     run(&mut app, &[Input::Enter]);
-    turn_to(&mut app, keys::JOIN_CHANNEL);
+    turn_to(&mut app, keys::JOIN_GROUP);
     run(&mut app, &[Input::Press]);
     let chat = joined_chat(app.state());
     assert_eq!(
@@ -1804,8 +2039,8 @@ fn emergency_is_open_and_its_sends_end_at_sent() {
         .kind;
     assert_eq!(
         kind,
-        ChatKind::Channel {
-            access: ChannelAccess::Clear
+        ChatKind::Group {
+            access: GroupAccess::Clear
         }
     );
     assert!(kind.is_open());
@@ -1852,7 +2087,7 @@ fn the_first_message_on_emergency_waits_on_the_warning() {
     assert_eq!(messages(app.state()).len(), before, "nothing went");
 
     // Cancel, as Backspace and pressing twice in one place are, sends
-    // nothing and leaves the channel, keeping the draft.
+    // nothing and leaves the group, keeping the draft.
     run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().screen(), Screen::Chats { .. }));
     let draft = app.state().chat(EMERGENCY).map(|c| c.draft.text().to_owned());
@@ -1864,7 +2099,7 @@ fn the_first_message_on_emergency_waits_on_the_warning() {
     certify(&mut app);
     assert_eq!(messages(app.state()).len(), before + 1);
 
-    // Once certified, EMERGENCY is like any other channel.
+    // Once certified, EMERGENCY is like any other group.
     run(&mut app, &[Input::Enter]);
     run(&mut app, &typed("Crew on scene"));
     run(&mut app, &[Input::Enter]);
@@ -1983,7 +2218,7 @@ fn pressing_a_missing_message_asks_for_it() {
 }
 
 #[test]
-fn backspace_on_the_warning_leaves_the_channel() {
+fn backspace_on_the_warning_leaves_the_group() {
     let mut app = app!();
     open_chat(&mut app, EMERGENCY);
     run(&mut app, &[Input::Enter]);
@@ -2046,6 +2281,7 @@ fn enter_an_address_unlocks_message_once_the_address_is_whole() {
     use umsh_ux_communicator::model::PeerEntry;
     let mut app = app!();
     open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
     run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().screen(), Screen::EnterAddress { .. }));
     assert_eq!(focus(app.state()), Some(keys::PEER_FIELD));
@@ -2084,6 +2320,7 @@ fn enter_an_address_reads_an_invitation_and_refuses_what_is_not_an_address() {
     use umsh_ux_communicator::model::PeerEntry;
     let mut app = app!();
     open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
     run(&mut app, &[Input::Press]);
     run(
         &mut app,
@@ -2098,7 +2335,7 @@ fn enter_an_address_reads_an_invitation_and_refuses_what_is_not_an_address() {
     assert_eq!(app.state().peer_entry(), PeerEntry::Invalid);
 }
 
-/// Opens Add peer from the Peers list, on Nearby.
+/// Opens Add peer from the Peers list.
 fn open_nearby(app: &mut impl Interface) {
     run(app, &[Input::Backspace]);
     turn_to(app, keys::rail(Section::Peers));
@@ -2114,46 +2351,60 @@ fn other_holder(app: &mut impl Interface, store: &fixture::Store, step: fixture:
     input::events(app, tick(100));
 }
 
+/// Whether the device listed as `id` asks us.
+fn asks(state: &State, id: u32) -> bool {
+    state.meet.devices.iter().any(|d| d.id == id && d.asks)
+}
+
 #[test]
-fn nearby_lists_devices_by_model_and_color_alone() {
+fn add_peer_lists_devices_and_focuses_the_first() {
     let mut app = app!();
     open_nearby(&mut app);
     let meet = &app.state().meet;
     assert!(meet.own_color.is_some());
     assert_eq!(meet.exchange, Exchange::Idle);
     assert_eq!(meet.devices.len(), 2);
-    assert_eq!(focus(app.state()), Some(keys::ENTER_ADDRESS));
-    turn_to(&mut app, keys::nearby(1));
+    // The first to appear.
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    turn_to(&mut app, keys::nearby(2));
     // Leaving Add peer closes its session.
     run(&mut app, &[Input::Backspace]);
     assert_eq!(app.state().meet.exchange, Exchange::Closed);
 }
 
 #[test]
-fn a_focused_device_going_out_of_reach_leaves_focus_in_the_list() {
+fn a_focused_device_going_out_of_reach_moves_focus_clockwise() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
-    turn_to(&mut app, keys::nearby(1));
-    store.meet_loses(1);
+    store.meet_hears(1);
     input::events(&mut app, tick(100));
-    assert_eq!(app.state().meet.devices.len(), 1);
+    // Clockwise from the top: 2 (upper right), 3 (east), 1 (lower left).
+    turn_to(&mut app, keys::nearby(3));
+    store.meet_loses(3);
+    input::events(&mut app, tick(100));
     assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
-    // The row that took its place.
-    assert_eq!(focus(app.state()), Some(keys::nearby(2)));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
     run(&mut app, &[Input::Press]);
-    assert!(matches!(app.state().meet.exchange, Exchange::Asking(_)));
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 1));
 }
 
 #[test]
-fn an_exchange_asked_for_opens_on_its_card_and_goes_on_to_the_code() {
+fn an_ask_takes_focus_and_a_press_accepts_it_then_its_reveal_opens_the_code() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
     other_holder(&mut app, store, fixture::MeetStep::Asks);
-    assert!(matches!(app.state().meet.exchange, Exchange::Asked(_)));
-    assert_eq!(focus(app.state()), Some(keys::EXCHANGE_ACCEPT));
+    assert!(asks(app.state(), 1));
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
     run(&mut app, &[Input::Press]);
+    // Accepted, the radar waits for the asker to go on.
+    assert!(matches!(app.state().meet.exchange, Exchange::Accepted(d) if d.id == 1));
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    other_holder(&mut app, store, fixture::MeetStep::Reveals);
     assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
     assert!(matches!(
         app.state().meet.exchange,
@@ -2163,18 +2414,26 @@ fn an_exchange_asked_for_opens_on_its_card_and_goes_on_to_the_code() {
 }
 
 #[test]
-fn not_now_stays_on_nearby_under_a_new_color() {
+fn backspace_turns_an_ask_down_and_stays() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
     let before = app.state().meet.own_color;
     other_holder(&mut app, store, fixture::MeetStep::Asks);
-    turn_to(&mut app, keys::EXCHANGE_DECLINE);
-    run(&mut app, &[Input::Press]);
+    run(&mut app, &[Input::Backspace]);
     assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
     assert_eq!(app.state().meet.exchange, Exchange::Idle);
-    assert_ne!(app.state().meet.own_color, before);
-    assert_eq!(focus(app.state()), Some(keys::ENTER_ADDRESS));
+    assert!(!asks(app.state(), 1));
+    // Declining keeps the session.
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.grow, None);
+    assert_eq!(app.state().meet_view.notice, None);
+    // A second Backspace right after does not leave by surprise.
+    quick(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), 1);
+    assert_eq!(app.state().meet.exchange, Exchange::Closed);
 }
 
 #[test]
@@ -2183,11 +2442,13 @@ fn same_on_both_sides_opens_the_unsaved_peer_on_message() {
     let mut app = app!(store);
     let saved = app.state().peer_count();
     open_nearby(&mut app);
-    turn_to(&mut app, keys::nearby(1));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
     run(&mut app, &[Input::Press]);
-    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
+    // Waiting stays on the radar: the code opens once there is one.
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
     assert!(matches!(app.state().meet.exchange, Exchange::Asking(_)));
     other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
     assert_eq!(focus(app.state()), Some(keys::SAME));
     run(&mut app, &[Input::Press]);
     assert!(matches!(
@@ -2195,18 +2456,9 @@ fn same_on_both_sides_opens_the_unsaved_peer_on_message() {
         Exchange::Comparing { sent: true, .. }
     ));
     other_holder(&mut app, store, fixture::MeetStep::Same);
-    match app.state().screen() {
-        Screen::Member {
-            from: MemberFrom::Known,
-            member,
-            ..
-        } => {
-            assert_eq!(member.sender.name.as_str(), "Kit Moreno");
-            assert!(!member.saved);
-        }
-        other => panic!("expected the unsaved peer, got {other:?}"),
-    }
-    assert_eq!(focus(app.state()), Some(keys::MESSAGE_MEMBER));
+    assert_eq!(shown_name(app.state()), "Kit Moreno");
+    assert!(!peer_detail(app.state()).saved);
+    assert_eq!(focus(app.state()), Some(keys::PEER_MESSAGE));
     assert_eq!(app.state().meet.exchange, Exchange::Closed);
     assert_eq!(app.state().peer_count(), saved);
     // Back goes to the Peers list, not to Add peer.
@@ -2216,60 +2468,73 @@ fn same_on_both_sides_opens_the_unsaved_peer_on_message() {
 }
 
 #[test]
-fn different_ends_the_exchange_and_try_again_draws_a_new_color() {
+fn different_shows_a_notice_then_reopens_under_a_new_color() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
     let before = app.state().meet.own_color;
     other_holder(&mut app, store, fixture::MeetStep::Asks);
     run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Reveals);
     turn_to(&mut app, keys::DIFFERENT);
     run(&mut app, &[Input::Press]);
     assert_eq!(
         app.state().meet.exchange,
         Exchange::Ended(ExchangeEnd::Different)
     );
-    assert_eq!(focus(app.state()), Some(keys::TRY_AGAIN));
-    run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    let notice = app.state().meet_view.notice.expect("a notice");
+    assert_eq!(notice.end, ExchangeEnd::Different);
+    assert_eq!(app.state().next_deadline(), Some(notice.until));
+    input::expire(&mut app, notice.until);
+    assert_eq!(app.state().meet_view.notice, None);
     assert_eq!(app.state().meet.exchange, Exchange::Idle);
     assert_ne!(app.state().meet.own_color, before);
+    assert_eq!(
+        app.state().meet_view.grow,
+        Some((before.unwrap(), notice.until))
+    );
 }
 
 #[test]
-fn backing_out_of_an_exchange_closes_add_peer() {
+fn backing_out_of_the_code_returns_to_the_radar() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
     other_holder(&mut app, store, fixture::MeetStep::Asks);
     run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Reveals);
     assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
     run(&mut app, &[Input::Backspace]);
-    assert_eq!(app.state().screens.len(), 1);
-    assert_eq!(app.state().meet.exchange, Exchange::Closed);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(app.state().screens.len(), 2);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert_eq!(app.state().meet_view.notice, None);
 }
 
 #[test]
-fn backing_out_while_waiting_for_an_answer_closes_add_peer() {
+fn backspace_cancels_an_ask_and_stays() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
-    turn_to(&mut app, keys::nearby(1));
     run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().meet.exchange, Exchange::Asking(_)));
-    // Nothing on the waiting screen takes focus: the screen holds it.
-    assert_eq!(focus(app.state()), Some(keys::READING));
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert_eq!(app.state().meet_view.notice, None);
+    quick(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
     run(&mut app, &[Input::Backspace]);
     assert_eq!(app.state().screens.len(), 1);
     assert_eq!(app.state().meet.exchange, Exchange::Closed);
 }
 
 #[test]
-fn backing_out_after_same_is_sent_closes_add_peer() {
+fn backing_out_after_same_returns_to_the_radar() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
-    turn_to(&mut app, keys::nearby(1));
     run(&mut app, &[Input::Press]);
     other_holder(&mut app, store, fixture::MeetStep::Answers(true));
     assert_eq!(focus(app.state()), Some(keys::SAME));
@@ -2281,27 +2546,12 @@ fn backing_out_after_same_is_sent_closes_add_peer() {
     // Same is gone once pressed: the screen holds focus.
     assert_eq!(focus(app.state()), Some(keys::READING));
     run(&mut app, &[Input::Backspace]);
-    assert_eq!(app.state().screens.len(), 1);
-    assert_eq!(app.state().meet.exchange, Exchange::Closed);
-}
-
-#[test]
-fn backing_out_of_the_asked_card_is_not_now() {
-    let store = store();
-    let mut app = app!(store);
-    open_nearby(&mut app);
-    let before = app.state().meet.own_color;
-    other_holder(&mut app, store, fixture::MeetStep::Asks);
-    assert!(matches!(app.state().meet.exchange, Exchange::Asked(_)));
-    run(&mut app, &[Input::Backspace]);
     assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
     assert_eq!(app.state().meet.exchange, Exchange::Idle);
-    assert_ne!(app.state().meet.own_color, before);
-    assert_eq!(focus(app.state()), Some(keys::ENTER_ADDRESS));
 }
 
 #[test]
-fn the_other_holder_backing_out_ends_it_here() {
+fn the_other_holder_backing_out_shows_a_notice() {
     let store = store();
     let mut app = app!(store);
     open_nearby(&mut app);
@@ -2309,10 +2559,646 @@ fn the_other_holder_backing_out_ends_it_here() {
     run(&mut app, &[Input::Press]);
     other_holder(&mut app, store, fixture::MeetStep::Leaves);
     assert_eq!(app.state().meet.exchange, Exchange::Ended(ExchangeEnd::Left));
-    assert_eq!(focus(app.state()), Some(keys::TRY_AGAIN));
-    turn_to(&mut app, keys::DONE);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    let notice = app.state().meet_view.notice.expect("a notice");
+    assert_eq!(notice.end, ExchangeEnd::Left);
+    assert_eq!(notice.with.map(|d| d.id), Some(1));
+    // A press dismisses it, and asks nothing; the attempt spent the
+    // session, which opens again under a new color.
+    let before = app.state().meet.own_color;
     run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_ne!(app.state().meet.own_color, before);
+}
+
+#[test]
+fn with_nobody_nearby_focus_rests_on_my_code() {
+    let store = store();
+    store.meet_quiet(true);
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    assert!(app.state().meet.devices.is_empty());
+    assert_eq!(focus(app.state()), Some(keys::SHOW_MY_CODE));
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert_eq!(focus(app.state()), Some(keys::nearby(3)));
+}
+
+#[test]
+fn a_turn_keeps_focus_from_a_new_device() {
+    let store = store();
+    store.meet_quiet(true);
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Turn(1)]);
+    assert!(app.state().meet_view.turned);
+    let at = focus(app.state());
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert_eq!(focus(app.state()), at);
+}
+
+#[test]
+fn returning_from_my_code_a_new_device_takes_focus() {
+    let store = store();
+    store.meet_quiet(true);
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
+    turn_to(&mut app, keys::SHOW_MY_CODE);
+    assert!(app.state().meet_view.turned);
+    run(&mut app, &[Input::Press]);
+    assert!(!matches!(app.state().screen(), Screen::Nearby { .. }));
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(focus(app.state()), Some(keys::SHOW_MY_CODE));
+    assert!(!app.state().meet_view.turned);
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert_eq!(focus(app.state()), Some(keys::nearby(3)));
+}
+
+#[test]
+fn an_ask_takes_focus_once_and_a_quick_press_is_ignored() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
+    store.meet_peer(fixture::MeetStep::Asks);
+    // It calls for attention, once.
+    assert!(input::events(&mut app, tick(100)));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    quick(&mut app, &[Input::Press]);
+    assert!(asks(app.state(), 1));
+    store.meet_hears(1);
+    assert!(!input::events(&mut app, tick(100)));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Accepted(_)));
+}
+
+#[test]
+fn a_press_held_across_the_jump_does_nothing() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
+    input::apply(&mut app, Input::Press, tick(100));
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    input::apply(&mut app, Input::Release, tick(1000));
+    input::events(&mut app, tick(0));
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert!(asks(app.state(), 1));
+}
+
+#[test]
+fn a_press_held_as_the_code_opens_does_not_send_same() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    input::apply(&mut app, Input::Press, tick(100));
+    other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
+    input::apply(&mut app, Input::Release, tick(1000));
+    input::events(&mut app, tick(0));
+    assert!(matches!(
+        app.state().meet.exchange,
+        Exchange::Comparing { sent: false, .. }
+    ));
+}
+
+#[test]
+fn an_enter_too_soon_after_the_code_opens_is_ignored() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    quick(&mut app, &[Input::Enter]);
+    assert!(matches!(
+        app.state().meet.exchange,
+        Exchange::Comparing { sent: false, .. }
+    ));
+    run(&mut app, &[Input::Enter]);
+    assert!(matches!(
+        app.state().meet.exchange,
+        Exchange::Comparing { sent: true, .. }
+    ));
+}
+
+#[test]
+fn an_ask_before_hello_jumps_once() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    turn_to(&mut app, keys::ENTER_ADDRESS);
+    store.meet_peer(fixture::MeetStep::AsksBeforeHello);
+    assert!(input::events(&mut app, tick(100)));
+    assert_eq!(focus(app.state()), Some(keys::nearby(3)));
+    // Its Hello: the same device, listed as it was.
+    store.meet_hears(1);
+    assert!(!input::events(&mut app, tick(100)));
+    assert!(asks(app.state(), 3));
+    assert_eq!(focus(app.state()), Some(keys::nearby(3)));
+}
+
+#[test]
+fn turning_away_from_an_asker_is_not_undone() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    turn_to(&mut app, keys::nearby(2));
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert_eq!(focus(app.state()), Some(keys::nearby(2)));
+}
+
+#[test]
+fn picking_another_device_asks_it_and_the_asker_waits() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 2));
+    assert!(asks(app.state(), 1));
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.notice, None);
+}
+
+#[test]
+fn pressing_the_device_asked_cancels_and_stays() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 1));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert_eq!(app.state().meet_view.notice, None);
+}
+
+#[test]
+fn picking_another_while_asking_asks_it_instead() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 2));
+}
+
+#[test]
+fn a_key_dismisses_the_notice_and_is_not_passed_on() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Busy);
+    assert!(app.state().meet_view.notice.is_some());
+    let screens = app.state().screens.len();
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().screens.len(), screens);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    // A second Backspace right after does not leave by surprise.
+    quick(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), screens);
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), screens - 1);
+}
+
+#[test]
+fn focus_after_an_ending_moves_clockwise() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    // East, then lower left, clockwise: the exchange spent the device's
+    // key, and its row went.
+    turn_to(&mut app, keys::nearby(3));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    other_holder(&mut app, store, fixture::MeetStep::Leaves);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+}
+
+#[test]
+fn an_ask_that_ends_keeps_focus_and_the_color() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::TimesOut);
+    let notice = app.state().meet_view.notice.expect("a notice");
+    assert_eq!(notice.end, ExchangeEnd::TimedOut);
+    assert!(!notice.reopen);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    input::expire(&mut app, tick(4000));
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.grow, None);
+}
+
+/// As with a node, a device that was busy no longer takes an ask from us:
+/// it goes with its notice, and focus moves on.
+#[test]
+fn a_busy_ending_drops_the_device_and_focus_moves_on() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Busy);
+    let notice = app.state().meet_view.notice.expect("a notice");
+    assert_eq!(notice.end, ExchangeEnd::Busy);
+    assert_eq!(notice.with.map(|d| d.id), Some(1));
+    assert!(!app.state().meet.devices.iter().any(|d| d.id == 1));
+    assert_eq!(focus(app.state()), Some(keys::nearby(2)));
+    assert_eq!(app.state().meet.own_color, before);
+}
+
+/// As with a node, a device whose ask was withdrawn is not asked again
+/// for a moment.
+#[test]
+fn a_withdrawn_ask_is_not_made_again_at_once() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 1));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    store.advance(5_000);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 1));
+}
+
+/// Backspace while the radar waits on an asker we accepted backs out, and
+/// Add peer opens again under a new color.
+#[test]
+fn backspace_while_accepted_backs_out_and_reopens() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Accepted(_)));
+    let screens = app.state().screens.len();
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), screens);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert_ne!(app.state().meet.own_color, before);
+    // Guarded: a second Backspace right after does not leave.
+    quick(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), screens);
+}
+
+/// Two devices that ask each other at once: a node agrees without asking
+/// its holder again, and the radar waits as after an accept.
+#[test]
+fn crossed_asks_are_accepted_by_the_node() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    assert!(matches!(app.state().meet.exchange, Exchange::Accepted(d) if d.id == 1));
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    other_holder(&mut app, store, fixture::MeetStep::Reveals);
+    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
+}
+
+/// A device declined that asks again under the same key is answered by
+/// the node: it does not show as asking.
+#[test]
+fn a_declined_device_asking_again_does_not_show() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    turn_to(&mut app, keys::nearby(1));
+    run(&mut app, &[Input::Backspace]);
+    assert!(!asks(app.state(), 1));
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    assert!(!asks(app.state(), 1));
+}
+
+/// Opens Add peer with devices 1 and 2 both asking, from one refresh.
+fn two_ask(app: &mut impl Interface, store: &fixture::Store) {
+    open_nearby(app);
+    store.meet_peer(fixture::MeetStep::AsksFrom(1));
+    store.meet_peer(fixture::MeetStep::AsksFrom(2));
+    assert!(input::events(app, tick(100)));
+    assert!(asks(app.state(), 1) && asks(app.state(), 2));
+}
+
+#[test]
+fn two_askers_hop_on_their_own_phases_and_one_is_accepted() {
+    let store = store();
+    let mut app = app!(store);
+    two_ask(&mut app, store);
+    // One chime for both.
+    assert_eq!(app.state_mut().take_cue(), Some(Cue::Direct));
+    assert_eq!(app.state_mut().take_cue(), None);
+    let &[(_, one), (_, two)] = app.state().meet_view.askers.as_slice() else {
+        panic!("two askers");
+    };
+    assert_ne!(one % 3000, two % 3000);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    // Focus was on the first, which asks now: it stays.
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Accepted(d) if d.id == 2));
+    // The attempt began: the other's ask ended.
+    assert!(!asks(app.state(), 1));
+    assert!(app.state().meet_view.askers.is_empty());
+    other_holder(&mut app, store, fixture::MeetStep::Reveals);
+    assert!(matches!(app.state().screen(), Screen::Exchange { .. }));
+    assert!(matches!(
+        app.state().meet.exchange,
+        Exchange::Comparing { with, .. } if with.id == 2
+    ));
+}
+
+#[test]
+fn backspace_declines_the_focused_asker_and_keeps_the_color() {
+    let store = store();
+    let mut app = app!(store);
+    two_ask(&mut app, store);
+    let before = app.state().meet.own_color;
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(app.state().screen(), Screen::Nearby { .. }));
+    assert!(asks(app.state(), 1));
+    assert!(!asks(app.state(), 2));
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.grow, None);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().meet_view.askers.len(), 1);
+}
+
+#[test]
+fn pressing_our_own_ask_withdraws_it_while_another_asks() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(d) if d.id == 2));
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    // Focus jumped to the asker; back to our ask, and withdraw it.
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(asks(app.state(), 1));
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.notice, None);
+}
+
+#[test]
+fn our_ask_declined_shows_a_notice_once_and_keeps_the_color() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    let before = app.state().meet.own_color;
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Answers(false));
+    let notice = app.state().meet_view.notice.expect("a notice");
+    assert_eq!(notice.end, ExchangeEnd::NotNow);
+    assert_eq!(notice.with.map(|d| d.id), Some(1));
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    input::expire(&mut app, notice.until);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().meet.own_color, before);
+    assert_eq!(app.state().meet_view.grow, None);
+    // The node still reports how the ask ended: it is not shown again.
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert_eq!(app.state().meet_view.notice, None);
+}
+
+#[test]
+fn focus_jumps_to_a_new_asker_only_off_another() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    // On a device that asks already, focus stays, and the newcomer chimes.
+    _ = app.state_mut().take_cue();
+    store.meet_peer(fixture::MeetStep::AsksFrom(3));
+    assert!(input::events(&mut app, tick(1000)));
+    assert_eq!(app.state_mut().take_cue(), Some(Cue::Direct));
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    // Off them, it jumps, and a quick press after the jump is ignored.
+    turn_to(&mut app, keys::nearby(2));
+    other_holder(&mut app, store, fixture::MeetStep::GivesUp(3));
+    // A device that withdrew its ask asks again only after a moment.
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(3));
+    assert!(!asks(app.state(), 3));
+    store.advance(5_000);
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(3));
+    assert_eq!(focus(app.state()), Some(keys::nearby(3)));
+    quick(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(asks(app.state(), 3));
+}
+
+#[test]
+fn backspace_declines_before_it_lets_go_of_a_notice() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::AsksFrom(1));
+    other_holder(&mut app, store, fixture::MeetStep::Busy);
+    assert!(app.state().meet_view.notice.is_some());
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    let screens = app.state().screens.len();
+    run(&mut app, &[Input::Backspace]);
+    assert!(!asks(app.state(), 1));
+    assert!(app.state().meet_view.notice.is_some());
+    // Then the notice, then out.
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().meet_view.notice, None);
+    assert_eq!(app.state().screens.len(), screens);
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(app.state().screens.len(), screens - 1);
+}
+
+#[test]
+fn each_ending_names_its_device() {
+    for (step, end) in [
+        (fixture::MeetStep::Busy, ExchangeEnd::Busy),
+        (fixture::MeetStep::Answers(false), ExchangeEnd::NotNow),
+        (fixture::MeetStep::TimesOut, ExchangeEnd::TimedOut),
+    ] {
+        let store = store();
+        let mut app = app!(store);
+        open_nearby(&mut app);
+        run(&mut app, &[Input::Press]);
+        other_holder(&mut app, store, step);
+        let notice = app.state().meet_view.notice.expect("a notice");
+        assert_eq!(notice.end, end);
+        assert_eq!(notice.with.map(|d| d.id), Some(1), "{end:?}");
+    }
+}
+
+#[test]
+fn a_failed_setup_shows_no_notice_and_does_not_retry() {
+    let store = store();
+    store.fail_meet_open(true);
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    assert_eq!(
+        app.state().meet.exchange,
+        Exchange::Ended(ExchangeEnd::Failed)
+    );
+    assert!(app.state().meet_view.broken);
+    assert_eq!(app.state().meet_view.notice, None);
+    let later = tick(10_000);
+    input::expire(&mut app, later);
+    assert_eq!(
+        app.state().meet.exchange,
+        Exchange::Ended(ExchangeEnd::Failed)
+    );
+    // Backspace leaves; opening Add peer again tries again.
+    run(&mut app, &[Input::Backspace]);
     assert_eq!(app.state().screens.len(), 1);
+    store.fail_meet_open(false);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().meet.exchange, Exchange::Idle);
+    assert!(!app.state().meet_view.broken);
+}
+
+#[test]
+fn a_crowd_turns_into_rows_and_back() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    // Seven, six, four: rows until fewer than four.
+    for (heard, crowd) in [(5, true), (4, true), (2, true), (1, false)] {
+        store.meet_hears(heard);
+        input::events(&mut app, tick(100));
+        assert_eq!(app.state().meet_view.crowd, crowd, "{heard}");
+        assert_eq!(focus(app.state()), Some(keys::nearby(1)), "{heard}");
+    }
+}
+
+/// Turns the wheel once, and returns where focus went.
+fn turned(app: &mut impl Interface, step: i8) -> Option<FocusKey> {
+    run(app, &[Input::Turn(step)]);
+    focus(app.state())
+}
+
+#[test]
+fn turning_walks_devices_clockwise_then_the_other_ways_and_wraps() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    store.meet_hears(1);
+    input::events(&mut app, tick(100));
+    assert!(!app.state().meet_view.crowd);
+    // Clockwise from the top: 2 (upper right), 3 (east), 1 (lower left).
+    assert_eq!(focus(app.state()), Some(keys::nearby(1)));
+    let walked: Vec<_> = (0..6).map(|_| turned(&mut app, 1)).collect();
+    assert_eq!(
+        walked,
+        [
+            Some(keys::SHOW_MY_CODE),
+            Some(keys::ENTER_ADDRESS),
+            Some(keys::nearby(2)),
+            Some(keys::nearby(3)),
+            Some(keys::nearby(1)),
+            Some(keys::SHOW_MY_CODE),
+        ]
+    );
+    assert_eq!(turned(&mut app, -1), Some(keys::nearby(1)));
+    assert!(app.state().meet_view.turned);
+}
+
+#[test]
+fn crowd_turning_wraps_from_the_last_way_to_the_first_row() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    store.meet_hears(6);
+    input::events(&mut app, tick(100));
+    assert!(app.state().meet_view.crowd);
+    let ids: Vec<_> = app.state().meet_entries().iter().map(|e| e.device.id).collect();
+    assert_eq!(ids.len(), 8);
+    assert_eq!(focus(app.state()), Some(keys::nearby(ids[0])));
+    // Down every row, past the list's view, to the other ways.
+    for &id in &ids[1..] {
+        assert_eq!(turned(&mut app, 1), Some(keys::nearby(id)));
+    }
+    assert_eq!(turned(&mut app, 1), Some(keys::SHOW_MY_CODE));
+    // The rows stay scrolled to the last, and the bar says so.
+    assert_eq!(app.state().meet_view.crowd_row, 7);
+    assert_eq!(turned(&mut app, 1), Some(keys::ENTER_ADDRESS));
+    assert_eq!(turned(&mut app, 1), Some(keys::nearby(ids[0])));
+    assert_eq!(turned(&mut app, -1), Some(keys::ENTER_ADDRESS));
+    assert_eq!(app.state().meet_view.crowd_row, 0);
+    assert_eq!(turned(&mut app, -1), Some(keys::SHOW_MY_CODE));
+    assert_eq!(turned(&mut app, -1), Some(keys::nearby(ids[7])));
+}
+
+#[test]
+fn an_ask_hops_and_an_ask_of_ours_turns_its_arc() {
+    let store = store();
+    let mut app = app!(store);
+    open_nearby(&mut app);
+    other_holder(&mut app, store, fixture::MeetStep::Asks);
+    let &[(_, since)] = app.state().meet_view.askers.as_slice() else {
+        panic!("one asker");
+    };
+    assert_eq!(app.state().next_deadline(), Some(since + 170));
+    run(&mut app, &[Input::Backspace]);
+    assert!(app.state().meet_view.askers.is_empty());
+    turn_to(&mut app, keys::nearby(2));
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().meet.exchange, Exchange::Asking(_)));
+    let step = app.state().next_deadline().expect("the arc's step");
+    assert_eq!(step % 125, 0);
+    assert_eq!(app.state().meet_arc_tick(step - 1), None);
+    assert_eq!(app.state().meet_arc_tick(step), Some(keys::nearby_arc(2)));
+    input::expire(&mut app, step);
+    assert_eq!(app.state().uptime, step);
+    // A dark panel does not wake for it.
+    app.state_mut().dark = true;
+    assert_eq!(app.state().meet_arc_tick(step + 125), None);
+}
+
+/// The name the peer's page shown is headed with.
+fn shown_name(state: &State) -> String {
+    match state.screen() {
+        Screen::Peer { peer, .. } => state.peer(*peer).expect("the peer").name.to_string(),
+        other => panic!("expected a peer, got {other:?}"),
+    }
 }
 
 fn peer_detail(state: &State) -> &umsh_ux_communicator::model::PeerDetail {
@@ -2358,6 +3244,47 @@ fn forward_secrecy_switches_and_a_ping_opens_its_screen() {
     turn_to(&mut app, keys::PEER_PING);
     run(&mut app, &[Input::Press]);
     assert_eq!(shown_ping(app.state()), Some(PingView::Waiting));
+}
+
+/// The PFS session page, from a peer's PFS session row: Start asks, an
+/// answer makes it active, End ends it and says so, and a request that
+/// goes unanswered says that instead. Automatic PFS is left alone.
+#[test]
+fn the_pfs_session_page_starts_and_ends_a_session() {
+    use umsh_ux_communicator::model::{SecrecyOutcome, SecrecyStatus};
+    let store = store();
+    let mut app = app!(store);
+    open_pat(&mut app);
+    let Screen::Peer { peer, .. } = *app.state().screen() else {
+        panic!("not on a peer");
+    };
+    assert_eq!(peer_detail(app.state()).secrecy, Some(SecrecyStatus::None));
+    turn_to(&mut app, keys::PEER_PFS);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Pfs { .. }));
+    assert_eq!(focus(app.state()), Some(keys::PFS_ACTION));
+    let view = |app: &App| app.state().node.secrecy_view(peer).unwrap();
+
+    run(&mut app, &[Input::Press]);
+    assert_eq!(view(&app).status, SecrecyStatus::Starting);
+    store.settle_secrecy(peer, true);
+    input::events(&mut app, tick(0));
+    assert_eq!(view(&app).status, SecrecyStatus::Active);
+    run(&mut app, &[Input::Press]);
+    let ended = view(&app);
+    assert_eq!(ended.status, SecrecyStatus::None);
+    assert_eq!(ended.last, Some(SecrecyOutcome::EndedHere));
+
+    run(&mut app, &[Input::Press]);
+    store.settle_secrecy(peer, false);
+    input::events(&mut app, tick(0));
+    assert_eq!(view(&app).last, Some(SecrecyOutcome::NoResponse));
+
+    run(&mut app, &[Input::Backspace]);
+    let detail = peer_detail(app.state());
+    assert_eq!(detail.secrecy, Some(SecrecyStatus::None));
+    assert!(!detail.forward_secrecy);
+    assert_eq!(focus(app.state()), Some(keys::PEER_PFS));
 }
 
 #[test]
@@ -2674,6 +3601,19 @@ fn location_is_shared_from_the_identity() {
     assert_eq!(app.state().node.share_location(), Some(false));
 }
 
+/// Message requests are allowed until turned off, which refuses strangers.
+#[test]
+fn message_requests_are_turned_off_from_the_identity() {
+    let mut app = app!();
+    open_category(&mut app, keys::IDENTITY);
+    turn_to(&mut app, keys::MESSAGE_REQUESTS);
+    assert_eq!(app.state().node.refuse_strangers(), Some(false));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().node.refuse_strangers(), Some(true));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().node.refuse_strangers(), Some(false));
+}
+
 #[test]
 fn identity_is_renamed_in_place_and_shows_its_code() {
     let mut app = app!();
@@ -2754,33 +3694,33 @@ fn identity_keeps_a_name_changed_elsewhere() {
     assert_eq!(app.state().status.device_name.as_str(), "Rowan!");
 }
 
-/// Opens Device › Channels › Trail Crew's screen from the Chats list.
+/// Opens Device › Groups › Trail Crew's screen from the Chats list.
 fn show_trail_crew(app: &mut impl Interface) {
-    open_category(app, keys::CHANNELS);
+    open_category(app, keys::GROUPS);
     turn_to(app, keys::chat(TRAIL_CREW));
     run(app, &[Input::Press]);
-    assert!(matches!(app.state().screen(), Screen::Channel { chat, .. } if *chat == TRAIL_CREW));
-    assert_eq!(focus(app.state()), Some(keys::CHANNEL_MESSAGE));
+    assert!(matches!(app.state().screen(), Screen::Group { chat, .. } if *chat == TRAIL_CREW));
+    assert_eq!(focus(app.state()), Some(keys::GROUP_MESSAGE));
 }
 
 #[test]
-fn a_channel_is_renamed_muted_and_shared_from_its_screen() {
+fn a_group_is_renamed_muted_and_shared_from_its_screen() {
     let mut app = app!();
     show_trail_crew(&mut app);
-    turn_to(&mut app, keys::CHANNEL_CODE);
+    turn_to(&mut app, keys::GROUP_CODE);
     run(&mut app, &[Input::Press]);
     assert!(matches!(
         app.state().screen(),
         Screen::Device {
             page: DevicePage::Share {
-                what: Shareable::Channel(TRAIL_CREW)
+                what: Shareable::Group(TRAIL_CREW)
             },
             ..
         }
     ));
     run(&mut app, &[Input::Backspace]);
 
-    turn_to(&mut app, keys::CHANNEL_NAME);
+    turn_to(&mut app, keys::GROUP_NAME);
     run(&mut app, &[Input::Press]);
     run(&mut app, &[Input::Backspace; 10]);
     run(&mut app, &typed("Crew"));
@@ -2794,24 +3734,24 @@ fn a_channel_is_renamed_muted_and_shared_from_its_screen() {
     assert_eq!(name(&app).as_str(), "Trail Crew");
 
     assert!(!app.state().chat(TRAIL_CREW).unwrap().muted);
-    turn_to(&mut app, keys::CHANNEL_NOTIFICATIONS);
+    turn_to(&mut app, keys::GROUP_NOTIFICATIONS);
     run(&mut app, &[Input::Press]);
     assert!(app.state().chat(TRAIL_CREW).unwrap().muted);
 
-    turn_to(&mut app, keys::CHANNEL_MESSAGE);
+    turn_to(&mut app, keys::GROUP_MESSAGE);
     run(&mut app, &[Input::Press]);
     assert!(matches!(app.state().screen(), Screen::Conversation { chat, .. } if *chat == TRAIL_CREW));
 }
 
 #[test]
-fn leaving_a_channel_asks_first_and_returns_to_channels() {
+fn leaving_a_group_asks_first_and_returns_to_groups() {
     let mut app = app!();
     show_trail_crew(&mut app);
-    turn_to(&mut app, keys::CHANNEL_LEAVE);
+    turn_to(&mut app, keys::GROUP_LEAVE);
     run(&mut app, &[Input::Press]);
     assert_eq!(focus(app.state()), Some(keys::LEAVE_CANCEL));
     run(&mut app, &[Input::Press]);
-    assert_eq!(focus(app.state()), Some(keys::CHANNEL_LEAVE));
+    assert_eq!(focus(app.state()), Some(keys::GROUP_LEAVE));
     run(&mut app, &[Input::Press]);
     turn_to(&mut app, keys::LEAVE_CONFIRM);
     run(&mut app, &[Input::Press]);
@@ -2819,50 +3759,50 @@ fn leaving_a_channel_asks_first_and_returns_to_channels() {
     assert!(matches!(
         app.state().screen(),
         Screen::Device {
-            page: DevicePage::Channels,
+            page: DevicePage::Groups,
             ..
         }
     ));
     let focused = focus(app.state()).and_then(keys::chat_of);
-    assert!(focused.is_some_and(|chat| app.state().is_channel(chat)), "{focused:?}");
+    assert!(focused.is_some_and(|chat| app.state().is_group(chat)), "{focused:?}");
 }
 
-/// Opens Device › Channels › Add channel from the Chats list.
-fn open_add_channel(app: &mut impl Interface) {
-    open_category(app, keys::CHANNELS);
-    assert_eq!(focus(app.state()), Some(keys::ADD_CHANNEL));
+/// Opens Device › Groups › Add group from the Chats list.
+fn open_add_group(app: &mut impl Interface) {
+    open_category(app, keys::GROUPS);
+    assert_eq!(focus(app.state()), Some(keys::ADD_GROUP));
     run(app, &[Input::Press]);
-    assert_eq!(focus(app.state()), Some(keys::CHANNEL_FIELD));
+    assert_eq!(focus(app.state()), Some(keys::GROUP_FIELD));
 }
 
 #[test]
-fn a_channel_name_joins_a_named_channel() {
+fn a_group_name_joins_a_public_group() {
     let mut app = app!();
-    open_add_channel(&mut app);
-    assert_eq!(app.state().channel_entry(), ChannelEntry::Empty);
+    open_add_group(&mut app);
+    assert_eq!(app.state().group_entry(), GroupEntry::Empty);
     run(&mut app, &typed("Ridge Runners"));
-    assert_eq!(app.state().channel_entry(), ChannelEntry::Named);
+    assert_eq!(app.state().group_entry(), GroupEntry::Public);
     run(&mut app, &[Input::Enter]);
     let chat = app.state().chats[0].id;
     assert_eq!(app.state().chats[0].name.as_str(), "Ridge Runners");
     assert_eq!(
         app.state().chats[0].kind,
-        ChatKind::Channel {
-            access: ChannelAccess::Named
+        ChatKind::Group {
+            access: GroupAccess::Public
         }
     );
     assert_in_conversation(app.state(), chat);
 }
 
 #[test]
-fn a_channel_row_leaves_out_the_emoji_its_badge_shows() {
+fn a_group_row_leaves_out_the_emoji_its_badge_shows() {
     let invitation = "umsh:gk:5BFn8YGKJ6pZR4qV3tW7mNhDrXsCxEaL9kUv2wAjT8bP?n=";
     for (encoded, name, title) in [
         ("%F0%9F%94%A5%20Hot%20Topic", "🔥 Hot Topic", "Hot Topic"),
         ("%F0%9F%94%A5", "🔥", "Fire"),
     ] {
         let mut app = app!();
-        open_add_channel(&mut app);
+        open_add_group(&mut app);
         run(&mut app, &typed(invitation));
         run(&mut app, &typed(encoded));
         run(&mut app, &[Input::Enter]);
@@ -2882,30 +3822,30 @@ fn a_channel_row_leaves_out_the_emoji_its_badge_shows() {
 }
 
 #[test]
-fn an_invitation_counts_down_and_joins_a_private_channel() {
+fn an_invitation_counts_down_and_joins_a_private_group() {
     let mut app = app!();
-    open_add_channel(&mut app);
+    open_add_group(&mut app);
     run(
         &mut app,
         &typed("umsh:gk:5BFn8YGKJ6pZR4qV3tW7mNhDrXsCxEaL9kUv2wAjT"),
     );
     assert_eq!(
-        app.state().channel_entry(),
-        ChannelEntry::Partial { missing: 3 }
+        app.state().group_entry(),
+        GroupEntry::Partial { missing: 3 }
     );
     // Join is not there to press yet.
     run(&mut app, &[Input::Enter, Input::Turn(1)]);
-    assert_eq!(focus(app.state()), Some(keys::CHANNEL_FIELD));
+    assert_eq!(focus(app.state()), Some(keys::GROUP_FIELD));
     run(&mut app, &[Input::Press]);
     run(&mut app, &typed("8bP?n=Base%20Camp"));
-    assert_eq!(app.state().channel_entry(), ChannelEntry::Private);
+    assert_eq!(app.state().group_entry(), GroupEntry::Private);
     run(&mut app, &[Input::Enter]);
     assert_eq!(app.state().chats[0].name.as_str(), "Base Camp");
     assert_in_conversation(app.state(), app.state().chats[0].id);
 }
 
 #[test]
-fn a_joined_channel_opens_from_the_channels_list() {
+fn a_joined_group_opens_from_the_groups_list() {
     let mut app = app!();
     show_trail_crew(&mut app);
     run(&mut app, &[Input::Press]);
@@ -3355,6 +4295,62 @@ fn a_held_backspace_stops_at_the_start_of_the_text() {
     assert_eq!(draft(app.state(), TRAIL_CREW), "C");
 }
 
+/// Every name and password field erases while Backspace is held, as the
+/// composer does.
+#[test]
+fn a_held_backspace_erases_in_every_text_field() {
+    let text = |app: &App| match app.state().screen() {
+        Screen::Device {
+            page: DevicePage::Identity { name },
+            ..
+        } => name.text().to_string(),
+        Screen::Peer { alias, .. } => alias.text().to_string(),
+        Screen::Group { name, .. } => name.text().to_string(),
+        other => panic!("no field on {other:?}"),
+    };
+    let held = |app: &mut App| {
+        run(app, &[Input::Backspace]);
+        run(app, &[Input::Repeat; 40]);
+        assert_eq!(text(app), "");
+        // Emptied, it takes a name's capital again.
+        run(app, &keys_for("ab"));
+        assert_eq!(text(app), "Ab");
+    };
+
+    let mut app = app!();
+    open_category(&mut app, keys::IDENTITY);
+    run(&mut app, &[Input::Press]);
+    held(&mut app);
+
+    let mut app = app!();
+    show_trail_crew(&mut app);
+    turn_to(&mut app, keys::GROUP_NAME);
+    run(&mut app, &[Input::Press]);
+    held(&mut app);
+
+    let mut app = app!();
+    open_pat(&mut app);
+    turn_to(&mut app, keys::PEER_ALIAS);
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &keys_for("pat"));
+    held(&mut app);
+
+    let mut app = app!();
+    open_wifi(&mut app);
+    let index = nearby(app.state(), b"NETGEAR47");
+    turn_to(&mut app, keys::wifi_nearby(index));
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &keys_for("router"));
+    let password = |app: &mut App| {
+        let mut state = app.state_mut();
+        let password = state.wifi_password_mut().expect("its sheet");
+        password.text().to_string()
+    };
+    assert_eq!(password(&mut app), "router");
+    run(&mut app, &[Input::Backspace, Input::Repeat, Input::Repeat]);
+    assert_eq!(password(&mut app), "rou");
+}
+
 #[test]
 fn nothing_repeats_outside_a_field_being_edited() {
     let mut app = app!();
@@ -3385,6 +4381,67 @@ fn repeat_delay_and_rate_are_chosen_from_their_lists() {
     run(&mut app, &[Input::Turn(-2), Input::Press]);
     let repeat = app.state().node.keyboard().repeat.unwrap();
     assert_eq!((repeat.delay, repeat.interval), (0, 33));
+}
+
+/// The rows the wheel reaches on the page shown, turning down from the
+/// one focused.
+fn rows_reached(app: &mut impl Interface) -> Vec<Option<FocusKey>> {
+    let mut reached = Vec::new();
+    while !reached.contains(&focus(app.state())) {
+        reached.push(focus(app.state()));
+        run(app, &[Input::Turn(1)]);
+    }
+    reached
+}
+
+#[test]
+fn a_keyboard_whose_firmware_cannot_repeat_offers_no_key_repeat() {
+    use umsh_ux_communicator::model::KeyboardFirmware;
+    // Only a keyboard with a controller of its own says what it runs.
+    let own = BOARD.controls.keyboard == KeyboardKind::Characters;
+    for (firmware, offered) in [
+        (None, !own),
+        (Some(KeyboardFirmware::Stock), !own),
+        (Some(KeyboardFirmware::Umsh { major: 1, minor: 2 }), !own),
+        (Some(KeyboardFirmware::Umsh { major: 1, minor: 3 }), true),
+    ] {
+        let mut app = app!();
+        app.state_mut().keyboard_firmware = firmware;
+        open_category(&mut app, keys::KEYBOARD);
+        let reached = rows_reached(&mut app);
+        assert_eq!(
+            reached.contains(&Some(keys::REPEAT_DELAY)),
+            offered,
+            "{firmware:?}: {reached:?}"
+        );
+    }
+}
+
+#[test]
+fn key_repeat_takes_up_what_the_keyboard_keeps() {
+    use umsh_ux_communicator::model::KeyRepeat;
+    let mut app = app!();
+    let kept = KeyRepeat {
+        delay: 750,
+        interval: 40,
+    };
+    app.state_mut().set_key_repeat(kept);
+    assert_eq!(app.state().node.keyboard().repeat, Some(kept));
+    // And shows it, on a page already open.
+    open_category(&mut app, keys::KEYBOARD);
+    let other = KeyRepeat {
+        delay: 250,
+        interval: 40,
+    };
+    app.state_mut().set_key_repeat(other);
+    let shown = match app.state().screen() {
+        Screen::Device {
+            page: DevicePage::Keyboard { settings },
+            ..
+        } => settings.repeat,
+        _ => None,
+    };
+    assert_eq!(shown, Some(other));
 }
 
 /// The pick the open picker has focused.
@@ -3559,6 +4616,40 @@ fn turning_with_alt_held_sets_brightness() {
     // Focus did not move, and letting go of Alt armed nothing.
     assert_eq!(focus(app.state()), Some(keys::chat(RIDGE)));
     assert_eq!(app.state().keyboard.latches(), (Latch::Off, Latch::Off));
+}
+
+#[test]
+fn a_let_go_after_lost_input_ends_alt_turning_and_taps_nothing() {
+    let mut app = app!();
+    let before = brightness_level(app.state().node.brightness());
+    // Alt's own letting go was lost on the way.
+    run(
+        &mut app,
+        &[
+            Input::Modifier {
+                modifier: Modifier::Alt,
+                down: true,
+            },
+            Input::LetGo,
+            Input::Turn(1),
+        ],
+    );
+    assert_eq!(brightness_level(app.state().node.brightness()), before);
+    assert_ne!(focus(app.state()), Some(keys::chat(RIDGE)));
+    assert_eq!(app.state().keyboard.latches(), (Latch::Off, Latch::Off));
+}
+
+#[test]
+fn a_let_go_after_lost_input_lets_go_of_a_press_without_selecting() {
+    let mut app = app!();
+    let screens = app.state().screens.len();
+    // The wheel's coming back up was lost, and comes late.
+    for input in [Input::Press, Input::LetGo, Input::Release] {
+        input::apply(&mut app, input, tick(100));
+    }
+    assert_eq!(app.state().screens.len(), screens);
+    assert_eq!(focus(app.state()), Some(keys::chat(RIDGE)));
+    assert!(app.state().press.is_none());
 }
 
 #[test]
@@ -3837,6 +4928,63 @@ fn a_message_arriving_in_the_chat_being_read_is_read() {
     assert_eq!(messages(app.state()).len(), count);
 }
 
+/// Whether Trail Crew is unread, as listed and as the node has it, which
+/// agree.
+fn trail_crew_unread(app: &impl Interface, store: &fixture::Store) -> bool {
+    let listed = app.state().chat(TRAIL_CREW).expect("listed").unread;
+    let kept = store.chat(TRAIL_CREW).expect("the chat").unread;
+    assert_eq!(listed, kept);
+    kept
+}
+
+#[test]
+fn unlocking_to_a_chat_reads_what_arrived_in_it() {
+    let store = store();
+    let mut app = app!(store);
+    open_chat(&mut app, TRAIL_CREW);
+    app.state_mut().screen_off(tick(0));
+    assert!(arrive_in(&mut app, store, TRAIL_CREW, "At the saddle", tick(100)));
+    assert!(trail_crew_unread(&app, store));
+    // Lit, it is the lock screen that shows.
+    app.state_mut().screen_on(tick(100));
+    app.finalize_view();
+    assert!(trail_crew_unread(&app, store));
+    unlock(&mut app);
+    assert_in_conversation(app.state(), TRAIL_CREW);
+    assert!(!trail_crew_unread(&app, store));
+}
+
+#[test]
+fn a_message_behind_the_lit_lock_screen_is_not_read() {
+    let store = store();
+    let mut app = app!(store);
+    open_chat(&mut app, TRAIL_CREW);
+    lock(&mut app);
+    assert!(arrive_in(&mut app, store, TRAIL_CREW, "At the saddle", tick(100)));
+    assert!(trail_crew_unread(&app, store));
+    unlock(&mut app);
+    assert!(!trail_crew_unread(&app, store));
+}
+
+#[test]
+fn returning_to_a_chat_reads_what_arrived_under_another_screen() {
+    let store = store();
+    let mut app = app!(store);
+    open_chat(&mut app, TRAIL_CREW);
+    run(&mut app, &[Input::Turn(-1), Input::Press]);
+    turn_to(&mut app, keys::DETAILS);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Details { .. }));
+    assert!(arrive_in(&mut app, store, TRAIL_CREW, "At the saddle", tick(100)));
+    assert!(trail_crew_unread(&app, store));
+    run(&mut app, &[Input::Backspace]);
+    assert!(matches!(
+        app.state().screen(),
+        Screen::Conversation { .. }
+    ));
+    assert!(!trail_crew_unread(&app, store));
+}
+
 #[test]
 fn a_chat_gone_from_the_node_closes_and_its_row_gives_way() {
     let mut app = app!();
@@ -3903,13 +5051,13 @@ fn a_setting_refused_reads_back_as_it_stands() {
 }
 
 #[test]
-fn an_invitation_is_its_channel_link_alone() {
+fn an_invitation_is_its_group_link_alone() {
     let store = store();
     let invite = store.message(JO, INVITE).expect("the invitation");
     assert!(invite.text.as_str().starts_with("umsh:gk:"));
     let mut summary = store.chat(JO).expect("the chat");
     summary.preview(&invite);
-    assert_eq!(summary.preview.as_str(), "Channel invite: Base Camp");
+    assert_eq!(summary.preview.as_str(), "Group invite: Base Camp");
 }
 
 #[test]
@@ -4245,6 +5393,311 @@ fn brightness_turns_while_pressed_and_auto_lock_picks_from_its_choices() {
     assert_eq!(focus(app.state()), Some(keys::AUTO_LOCK));
 }
 
+/// The Battery screen, open, with the board offering gauge setup.
+fn battery_offering(app: &mut App, keeps_learning: bool) {
+    app.state_mut().battery(
+        BatteryReading {
+            percent: Some(80),
+            ..BatteryReading::default()
+        },
+        0,
+    );
+    app.state_mut().gauge_setup = GaugeSetup::Offered {
+        keeps_learning,
+        failed: false,
+    };
+    open_device(app);
+    turn_to(app, keys::BATTERY);
+    run(app, &[Input::Press]);
+}
+
+#[test]
+fn gauge_setup_is_confirmed_then_handed_to_the_board_once() {
+    let mut app = app!();
+    battery_offering(&mut app, true);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP));
+    // Cancel is focused, and Backspace cancels too.
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP_CANCEL));
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP));
+    assert_eq!(app.state_mut().take_gauge_setup(), None);
+
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::GAUGE_SETUP_RESET);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().gauge_setup, GaugeSetup::Working);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP));
+    assert_eq!(app.state_mut().take_gauge_setup(), Some(true));
+    assert_eq!(app.state_mut().take_gauge_setup(), None);
+    // Under way, it asks nothing more.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { confirm: false })));
+}
+
+#[test]
+fn gauge_setup_that_starts_over_anyway_offers_one_choice() {
+    let mut app = app!();
+    battery_offering(&mut app, false);
+    run(&mut app, &[Input::Press]);
+    assert!(!reachable(&mut app).contains(&keys::GAUGE_SETUP_RESET));
+    turn_to(&mut app, keys::GAUGE_SETUP_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state_mut().take_gauge_setup(), Some(false));
+}
+
+#[test]
+fn without_an_offer_the_battery_screen_has_nothing_to_focus() {
+    let mut app = app!();
+    battery_offering(&mut app, true);
+    run(&mut app, &[Input::Backspace]);
+    app.state_mut().gauge_setup = GaugeSetup::None;
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::READING));
+}
+
+/// The Battery screen, open, with the board saying what `control` says.
+fn battery_controlled(app: &mut App, control: BatteryControl) {
+    app.state_mut().battery(
+        BatteryReading {
+            percent: Some(80),
+            ..BatteryReading::default()
+        },
+        0,
+    );
+    app.state_mut().battery_control = control;
+    open_device(app);
+    turn_to(app, keys::BATTERY);
+    run(app, &[Input::Press]);
+}
+
+/// Charging to Longer life, the profile in use.
+const CONTROLLED: BatteryControl = BatteryControl {
+    mode: Some(ChargeMode::Longer),
+    mode_failed: false,
+    mode_custom: false,
+    mode_busy: false,
+    profile: GaugeProfile::InUse,
+    profile_busy: false,
+    apply_failed: false,
+    reset_failed: false,
+};
+
+#[test]
+fn battery_opens_on_the_first_row_that_opens_a_page() {
+    let mut app = app!();
+    battery_controlled(&mut app, CONTROLLED);
+    assert_eq!(focus(app.state()), Some(keys::CHARGE_LIMIT));
+    let rows = reachable(&mut app);
+    assert!(rows.contains(&keys::BATTERY_ADVANCED));
+    assert!(!rows.contains(&keys::GAUGE_SETUP));
+    run(&mut app, &[Input::Backspace]);
+
+    // Set up gauge, offered, comes first.
+    app.state_mut().gauge_setup = GaugeSetup::Offered {
+        keeps_learning: true,
+        failed: false,
+    };
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP));
+    run(&mut app, &[Input::Backspace]);
+
+    // With no mode known, Advanced is first.
+    app.state_mut().gauge_setup = GaugeSetup::None;
+    app.state_mut().battery_control.mode = None;
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::BATTERY_ADVANCED));
+    assert!(!reachable(&mut app).contains(&keys::CHARGE_LIMIT));
+}
+
+#[test]
+fn a_charge_mode_chosen_is_handed_to_the_board_and_returns_to_battery() {
+    let mut app = app!();
+    battery_controlled(&mut app, CONTROLLED);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::ChargeLimit)));
+    // It opens on the mode in force.
+    assert_eq!(focus(app.state()), Some(keys::CHARGE_LONGER));
+    // That mode asks for nothing.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { .. })));
+    assert_eq!(app.state_mut().take_charge_mode(), None);
+
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::CHARGE_FULL);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { .. })));
+    assert_eq!(focus(app.state()), Some(keys::CHARGE_LIMIT));
+    let control = app.state().battery_control;
+    assert_eq!(control.mode, Some(ChargeMode::Full));
+    assert!(control.mode_busy);
+    assert_eq!(app.state_mut().take_charge_mode(), Some(ChargeMode::Full));
+    assert_eq!(app.state_mut().take_charge_mode(), None);
+    // Being written, the row opens nothing.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { .. })));
+}
+
+#[test]
+fn a_failed_charge_mode_can_be_asked_for_again() {
+    let mut app = app!();
+    battery_controlled(
+        &mut app,
+        BatteryControl {
+            mode_failed: true,
+            ..CONTROLLED
+        },
+    );
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::CHARGE_LONGER));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state_mut().take_charge_mode(), Some(ChargeMode::Longer));
+    assert!(!app.state().battery_control.mode_failed);
+
+    // A gauge holding no single mode opens on Full charge, and either
+    // mode can be asked for.
+    app.state_mut().battery_control = BatteryControl {
+        mode: None,
+        mode_custom: true,
+        ..CONTROLLED
+    };
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::CHARGE_FULL));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state_mut().take_charge_mode(), Some(ChargeMode::Full));
+    let control = app.state().battery_control;
+    assert!(control.mode_busy && !control.mode_custom);
+}
+
+#[test]
+fn reset_capacity_is_confirmed_then_handed_to_the_board_once() {
+    let mut app = app!();
+    battery_controlled(&mut app, CONTROLLED);
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_PROFILE));
+    turn_to(&mut app, keys::RESET_CAPACITY);
+    // Cancel is focused, and Backspace cancels too.
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::RESET_CAPACITY_CANCEL));
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(focus(app.state()), Some(keys::RESET_CAPACITY));
+    assert!(!app.state_mut().take_capacity_reset());
+
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::RESET_CAPACITY_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::RESET_CAPACITY));
+    assert!(app.state().battery_control.profile_busy);
+    assert!(app.state_mut().take_capacity_reset());
+    assert!(!app.state_mut().take_capacity_reset());
+    // Under way, it asks nothing more.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::BatteryAdvanced { confirm: false })));
+}
+
+#[test]
+fn a_profile_not_in_use_offers_apply_and_no_reset() {
+    let mut app = app!();
+    battery_controlled(
+        &mut app,
+        BatteryControl {
+            profile: GaugeProfile::NotInUse { custom: false },
+            ..CONTROLLED
+        },
+    );
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press]);
+    assert!(!reachable(&mut app).contains(&keys::RESET_CAPACITY));
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::GaugeProfile { .. })));
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY));
+    // Over settings the firmware knows, it applies at once.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::GaugeProfile { confirm: false })));
+    assert!(app.state().battery_control.profile_busy);
+    // Not over custom settings: none were confirmed.
+    assert_eq!(app.state_mut().take_profile_apply(), Some(false));
+    assert_eq!(app.state_mut().take_profile_apply(), None);
+    // Under way, it does nothing more.
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state_mut().take_profile_apply(), None);
+}
+
+#[test]
+fn an_apply_refused_over_custom_settings_asks_the_next_time() {
+    let mut app = app!();
+    battery_controlled(
+        &mut app,
+        BatteryControl {
+            profile: GaugeProfile::NotInUse { custom: false },
+            ..CONTROLLED
+        },
+    );
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press, Input::Press, Input::Press]);
+    assert_eq!(app.state_mut().take_profile_apply(), Some(false));
+    // The gauge had custom settings after all: the board fails the apply
+    // and says so.
+    app.state_mut().battery_control = BatteryControl {
+        profile: GaugeProfile::NotInUse { custom: true },
+        apply_failed: true,
+        ..CONTROLLED
+    };
+    run(&mut app, &[]);
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY));
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::GaugeProfile { confirm: true })));
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY_CANCEL));
+    assert_eq!(app.state_mut().take_profile_apply(), None);
+    turn_to(&mut app, keys::PROFILE_APPLY_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state_mut().take_profile_apply(), Some(true));
+    assert!(!app.state().battery_control.apply_failed);
+}
+
+#[test]
+fn applying_over_custom_settings_asks_first() {
+    let mut app = app!();
+    battery_controlled(
+        &mut app,
+        BatteryControl {
+            profile: GaugeProfile::NotInUse { custom: true },
+            ..CONTROLLED
+        },
+    );
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press, Input::Press, Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY_CANCEL));
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY));
+    assert_eq!(app.state_mut().take_profile_apply(), None);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::PROFILE_APPLY_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::PROFILE_APPLY));
+    assert_eq!(app.state_mut().take_profile_apply(), Some(true));
+}
+
+#[test]
+fn a_profile_in_use_or_unread_is_not_applied() {
+    let mut app = app!();
+    battery_controlled(&mut app, CONTROLLED);
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press, Input::Press, Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::GaugeProfile { confirm: false })));
+    assert_eq!(app.state_mut().take_profile_apply(), None);
+    assert!(!app.state().battery_control.profile_busy);
+    run(&mut app, &[Input::Backspace]);
+
+    // Unread, it offers no Apply: nothing on the page takes focus.
+    app.state_mut().battery_control.profile = GaugeProfile::Unreadable;
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::READING));
+    run(&mut app, &[Input::Backspace]);
+    assert!(!reachable(&mut app).contains(&keys::RESET_CAPACITY));
+}
+
 #[test]
 fn battery_is_listed_once_the_board_reads_it() {
     let mut app = app!();
@@ -4351,9 +5804,8 @@ fn to_newest(app: &mut impl Interface) -> u32 {
 }
 
 /// Share contact sends a saved peer's link to the chat picked, where it
-/// shows as their card. Show opens their page while they are saved, and
-/// their unsaved sheet, on Message, once they are not: nothing is saved
-/// until Save peer.
+/// shows as their card. Show opens their page, on Message, saved or not:
+/// nothing is saved until Save peer.
 #[test]
 fn a_contact_is_shared_as_a_card_that_saves_nothing_by_itself() {
     let mut app = app!();
@@ -4389,14 +5841,11 @@ fn a_contact_is_shared_as_a_card_that_saves_nothing_by_itself() {
     assert!(matches!(app.state().screen(), Screen::Conversation { .. }));
     to_newest(&mut app);
     run(&mut app, &[Input::Press, Input::Press]);
-    let Screen::Member { member, .. } = app.state().screen() else {
-        panic!("expected the member sheet, got {:?}", app.state().screen());
-    };
-    assert!(!member.saved);
-    assert_eq!(member.sender.name.as_str(), "Pat Okafor");
-    assert_eq!(focus(app.state()), Some(keys::MESSAGE_MEMBER));
+    assert!(!peer_detail(app.state()).saved);
+    assert_eq!(shown_name(app.state()), "Pat Okafor");
+    assert_eq!(focus(app.state()), Some(keys::PEER_MESSAGE));
     assert_eq!(app.state().peer_count(), peers - 1);
-    turn_to(&mut app, keys::SAVE_PEER);
+    turn_to(&mut app, keys::PEER_SAVE);
     run(&mut app, &[Input::Press]);
     assert_eq!(app.state().peer_count(), peers);
 }
@@ -4412,16 +5861,22 @@ trait Paint: Interface {
     fn paint_frame(&mut self);
 }
 
+thread_local! {
+    /// The frame the last paint left, as the board keeps it: the engine
+    /// paints only what changed into it. Each test runs on its thread, and
+    /// each app's first paint is whole.
+    static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lower half of the frame last painted: clear of the header's clock.
+fn lower_half() -> Vec<u8> {
+    FRAME.with_borrow(|frame| frame[frame.len() / 2..].to_vec())
+}
+
 /// The engine's frame, as the board paints it: laid out at the clock
 /// first, then painted.
 impl Paint for umsh_ux_communicator::dual::Dual<'_> {
     fn paint_frame(&mut self) {
-        // The frame the last paint left, as the board keeps it: the engine
-        // paints only what changed into it. Each test runs on its thread,
-        // and each app's first paint is whole.
-        thread_local! {
-            static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         let size = BOARD.metrics.size();
         FRAME.with_borrow_mut(|frame| {
             frame.resize((size.width * size.height * 2) as usize, 0);
@@ -4432,7 +5887,7 @@ impl Paint for umsh_ux_communicator::dual::Dual<'_> {
 
 // ─── A long chat ─────────────────────────────────────────────────────────
 
-/// The public channel, which holds the fixture's long history when asked.
+/// The Public group, which holds the fixture's long history when asked.
 const PUBLIC: u32 = 4;
 
 fn long_store() -> &'static fixture::Store {
@@ -4484,6 +5939,50 @@ fn read_back(app: &mut impl Paint, count: usize) -> FocusKey {
         at = now;
     }
     at.expect("a message has focus")
+}
+
+/// However many messages in a row are deleted, among the others or the
+/// newest of all, the wheel goes back past them, and down again to where
+/// the chat opened.
+#[test]
+fn the_wheel_comes_back_down_past_many_deleted_messages() {
+    for newer in [3, 0] {
+        let store = long_store();
+        let mut app = app!(store);
+        open_chat(&mut app, PUBLIC);
+        settle(&mut app);
+        let rows = focusable_rows(app.state());
+        let last = rows.len() - newer;
+        let node = app.state().node;
+        for row in 0..node.rows(PUBLIC) {
+            let id = node.row_id(PUBLIC, row).unwrap();
+            if rows[last - 30..last].contains(&keys::message(id)) {
+                node.delete_message(PUBLIC, id);
+            }
+        }
+        input::events(&mut app, tick(1000));
+        settle(&mut app);
+        let bottom = lower_half();
+
+        let past = rows[last - 31];
+        let mut turns = 0;
+        while focus(app.state()) != Some(past) {
+            run(&mut app, &[Input::Turn(-1)]);
+            settle(&mut app);
+            turns += 1;
+            assert!(turns < 200, "{newer}: never past them");
+        }
+        // Down again, a step past the last turn that moves anything.
+        let mut turns = 0;
+        while focus(app.state()) != Some(keys::COMPOSER) {
+            run(&mut app, &[Input::Turn(1)]);
+            settle(&mut app);
+            turns += 1;
+            assert!(turns < 200, "{newer}: never down again");
+        }
+        assert!(turns > 20, "{newer}: jumped past them in {turns} turns");
+        assert!(lower_half() == bottom, "{newer}: not at the end");
+    }
 }
 
 /// The wheel reaches every message of a long chat, newest to oldest and
@@ -4806,7 +6305,7 @@ fn a_known_repeater_on_a_route_opens_and_backspace_returns() {
     open_route_to(&mut app, "Jo Reyes");
     turn_to(&mut app, keys::path(0));
     run(&mut app, &[Input::Press]);
-    assert_eq!(&*shown_member(app.state()).0.sender.name, "Riverbend Camp");
+    assert_eq!(shown_name(app.state()), "Riverbend Camp");
     run(&mut app, &[Input::Backspace]);
     assert!(shown_route(app.state()).is_some());
     assert_eq!(focus(app.state()), Some(keys::path(0)));
@@ -5099,10 +6598,16 @@ fn a_ping_waits_then_shows_the_path_its_answer_took() {
         panic!("no reply: {:?}", shown_ping(app.state()));
     };
     assert_eq!(reply.round_trip_ms, 1_400);
-    assert_eq!(reply.hops, Some(3));
-    assert_eq!(reply.repeaters.len(), 2);
-    assert_eq!(reply.legs.len(), 3);
-    assert!(matches!(reply.legs[0], Leg::Heard(_)));
+    let ways = &reply.ways;
+    assert_eq!(ways.back_hops, Some(3));
+    let back = |row: &&umsh_ux_communicator::model::PingRow| {
+        row.back && matches!(row.stop, umsh_ux_communicator::model::Stop::Repeater(_))
+    };
+    assert_eq!(ways.rows.iter().filter(back).count(), 2);
+    let back: Vec<_> = ways.hops.iter().filter(|hop| hop.way == Way::Back).collect();
+    assert_eq!(back.len(), 3);
+    assert!(back.iter().all(|hop| matches!(hop.leg, Leg::Heard(_))));
+    assert!(back.iter().any(|hop| hop.heard_by == 0));
     assert_eq!(app.state().ping_elapsed(), None);
     assert_eq!(focus(app.state()), Some(keys::PING_AGAIN));
 
@@ -5114,6 +6619,166 @@ fn a_ping_waits_then_shows_the_path_its_answer_took() {
     assert_eq!(earlier.len(), 1);
     assert_eq!(earlier[0].round_trip_ms, Some(1_400));
     assert_eq!(earlier[0].hops, Some(3));
+    assert_eq!(earlier[0].out_hops, Some(3));
+}
+
+/// Pings the saved peer `name` from their page, and waits for the answer.
+fn answered_ping(app: &mut impl Interface, store: &fixture::Store, name: &str) -> PingReply {
+    open_peer(app, name);
+    turn_to(app, keys::PEER_PING);
+    run(app, &[Input::Press]);
+    let at = store.next_deadline().expect("the answer is due");
+    store.advance(at);
+    input::events(app, at);
+    match shown_ping(app.state()) {
+        Some(PingView::Reply(reply)) => reply,
+        other => panic!("no reply: {other:?}"),
+    }
+}
+
+#[test]
+fn turning_walks_the_repeaters_either_way_crossed() {
+    let store = store();
+    let mut app = app!(store);
+    let reply = answered_ping(&mut app, store, "Jo Reyes");
+    // This device, a repeater both ways crossed, one only the way out did,
+    // one only the way back did, and the peer.
+    let ways = &reply.ways;
+    assert_eq!(ways.rows.len(), 5);
+    assert_eq!((ways.rows[1].out, ways.rows[1].back), (true, true));
+    assert_eq!((ways.rows[2].out, ways.rows[2].back), (true, false));
+    assert_eq!((ways.rows[3].out, ways.rows[3].back), (false, true));
+    assert_eq!(focus(app.state()), Some(keys::PING_AGAIN));
+    // The wheel stops on the repeaters in order, never on this device, the
+    // peer, or the gaps between.
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        run(&mut app, &[Input::Turn(1)]);
+        stops.extend(focus(app.state()));
+    }
+    assert_eq!(
+        stops,
+        [keys::ping_stop(1), keys::ping_stop(2), keys::ping_stop(3)]
+    );
+    let all = reachable(&mut app);
+    for key in [keys::ping_stop(0), keys::ping_stop(4), keys::ping_gap(1)] {
+        assert!(!all.contains(&key), "stopped on {key:?}");
+    }
+}
+
+#[test]
+fn a_known_repeater_on_a_ping_opens_and_backspace_returns() {
+    let store = store();
+    let mut app = app!(store);
+    answered_ping(&mut app, store, "Jo Reyes");
+    turn_to(&mut app, keys::ping_stop(2));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(shown_name(app.state()), "Ridge Runner");
+    run(&mut app, &[Input::Backspace]);
+    assert!(shown_ping(app.state()).is_some());
+    assert_eq!(focus(app.state()), Some(keys::ping_stop(2)));
+}
+
+#[test]
+fn an_unknown_repeater_on_the_way_back_is_asked_by_way_of_those_before_it() {
+    let store = store();
+    let mut app = app!(store);
+    let reply = answered_ping(&mut app, store, "Jo Reyes");
+    let umsh_ux_communicator::model::Stop::Repeater(nearby) = reply.ways.rows[1].stop else {
+        panic!("not a repeater");
+    };
+    let umsh_ux_communicator::model::Stop::Repeater(unknown) = reply.ways.rows[3].stop else {
+        panic!("not a repeater");
+    };
+    // Only the way back crossed it, by way of the repeater both crossed;
+    // not the one only the way out did.
+    assert_eq!(reply.ways.before(3).as_deref(), Some(&[nearby][..]));
+    assert!(app.state().node.repeater(unknown).unwrap().address.is_none());
+    turn_to(&mut app, keys::ping_stop(3));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().identifying().as_slice(), [unknown]);
+    assert_eq!(store.repeater_route().as_slice(), [nearby]);
+
+    let at = store.next_deadline().expect("the answer is due");
+    store.advance(at);
+    input::events(&mut app, at);
+    let named = app.state().node.repeater(unknown).unwrap();
+    assert_eq!(&*named.name, "Bald Knob");
+    assert!(named.address.is_some());
+}
+
+#[test]
+fn an_unknown_repeater_past_a_lost_stretch_is_not_asked() {
+    let store = store();
+    store.cut_way_out(true);
+    let mut app = app!(store);
+    let reply = answered_ping(&mut app, store, "Jo Reyes");
+    let ways = &reply.ways;
+    assert!(ways.out_lost.is_some());
+    let umsh_ux_communicator::model::Stop::Repeater(cut) = ways.rows[1].stop else {
+        panic!("not a repeater");
+    };
+    // Only the way out crossed it, and that way lost what came before it.
+    assert_eq!((ways.rows[1].out, ways.rows[1].back), (true, false));
+    assert_eq!(ways.before(1), None);
+    assert!(app.state().node.repeater(cut).unwrap().address.is_none());
+    // So it takes no focus, and nothing asks who it is.
+    let all = reachable(&mut app);
+    assert!(!all.contains(&keys::ping_stop(1)), "stopped on it");
+    assert!(all.contains(&keys::ping_stop(2)));
+    app.state_mut().open_ping_stop(1);
+    assert!(app.state().identifying().is_empty());
+    assert_eq!(store.next_deadline(), None);
+}
+
+#[test]
+fn a_plain_acknowledgment_leaves_the_way_out_unreported() {
+    let store = store();
+    let mut app = app!(store);
+    let reply = answered_ping(&mut app, store, "Rick Alvarez");
+    let ways = &reply.ways;
+    assert!(reply.retried);
+    assert!(!ways.out_reported);
+    assert_eq!((ways.out_hops, ways.back_hops), (None, Some(3)));
+    // Every repeater lies on the way back alone, and the way back lost
+    // its far end to one nobody named.
+    let repeaters = &ways.rows[1..ways.rows.len() - 1];
+    assert!(repeaters.iter().all(|row| !row.out && row.back));
+    assert_eq!(ways.back_lost.and_then(|lost| lost.unnamed), Some(1));
+    assert!(ways.hops.iter().all(|hop| hop.way == Way::Back));
+    assert_eq!(ways.hops[0].leg, Leg::Bridge);
+    // Its repeater is still a stop; Ping again counts no way out.
+    turn_to(&mut app, keys::ping_stop(1));
+    turn_to(&mut app, keys::PING_AGAIN);
+    run(&mut app, &[Input::Press]);
+    let Screen::Ping { earlier, .. } = app.state().screen() else {
+        panic!("not on a ping");
+    };
+    assert_eq!((earlier[0].out_hops, earlier[0].hops), (None, Some(3)));
+}
+
+#[test]
+fn earlier_pings_keep_both_counts() {
+    let store = store();
+    let mut app = app!(store);
+    answered_ping(&mut app, store, "Pat Okafor");
+    for _ in 0..2 {
+        turn_to(&mut app, keys::PING_AGAIN);
+        run(&mut app, &[Input::Press]);
+        let at = store.next_deadline().expect("the answer is due");
+        store.advance(at);
+        input::events(&mut app, at);
+    }
+    let Screen::Ping { earlier, .. } = app.state().screen() else {
+        panic!("not on a ping");
+    };
+    assert_eq!(earlier.len(), 2);
+    for ping in earlier {
+        assert_eq!(
+            (ping.round_trip_ms, ping.out_hops, ping.hops),
+            (Some(400), Some(1), Some(1))
+        );
+    }
 }
 
 #[test]
@@ -5346,9 +7011,8 @@ fn open_riverbend(app: &mut impl Interface) {
     answer_details(app);
     scroll_to(app, keys::repeater(0));
     run(app, &[Input::Press]);
-    let (member, _) = shown_member(app.state());
-    assert_eq!(member.sender.name.as_str(), "Riverbend Camp");
-    assert!(member.forwards);
+    assert_eq!(shown_name(app.state()), "Riverbend Camp");
+    assert!(peer_detail(app.state()).forwards);
 }
 
 #[test]
@@ -5356,7 +7020,7 @@ fn neighbors_reads_nothing_until_refreshed_then_loads_more() {
     let store = store();
     let mut app = app!(store);
     open_riverbend(&mut app);
-    turn_to(&mut app, keys::MEMBER_NEIGHBORS);
+    turn_to(&mut app, keys::PEER_NEIGHBORS);
     run(&mut app, &[Input::Press]);
     // Opening asks for nothing.
     let (_, listing) = shown_listing(app.state());
@@ -5390,10 +7054,7 @@ fn neighbors_reads_nothing_until_refreshed_then_loads_more() {
     // A known row opens its node.
     turn_to(&mut app, keys::neighbor(1));
     run(&mut app, &[Input::Press]);
-    assert_eq!(
-        shown_member(app.state()).0.sender.name.as_str(),
-        "Ridge Runner"
-    );
+    assert_eq!(shown_name(app.state()), "Ridge Runner");
 }
 
 #[test]
@@ -5401,7 +7062,7 @@ fn a_bare_hint_among_neighbors_is_asked_who_it_is_and_its_own_go_unanswered() {
     let store = store();
     let mut app = app!(store);
     open_riverbend(&mut app);
-    turn_to(&mut app, keys::MEMBER_NEIGHBORS);
+    turn_to(&mut app, keys::PEER_NEIGHBORS);
     run(&mut app, &[Input::Press, Input::Press]);
     answer(&mut app, store);
     let (repeater, _) = shown_listing(app.state());
@@ -5411,6 +7072,8 @@ fn a_bare_hint_among_neighbors_is_asked_who_it_is_and_its_own_go_unanswered() {
     turn_to(&mut app, keys::neighbor(0));
     run(&mut app, &[Input::Press]);
     assert_eq!(app.state().identifying().as_slice(), [bare.hint]);
+    // Asked past the repeater that lists it, by the route held to that one.
+    assert_eq!(store.neighbor_of().as_deref(), Some(repeater.as_str()));
     answer(&mut app, store);
     let named = app.state().node.listed(&repeater, 0).unwrap();
     assert_eq!(named.name.as_str(), "Bald Knob");
@@ -5418,8 +7081,8 @@ fn a_bare_hint_among_neighbors_is_asked_who_it_is_and_its_own_go_unanswered() {
 
     // Bald Knob forwards too, and does not answer.
     run(&mut app, &[Input::Press]);
-    assert_eq!(shown_member(app.state()).0.sender.name.as_str(), "Bald Knob");
-    turn_to(&mut app, keys::MEMBER_NEIGHBORS);
+    assert_eq!(shown_name(app.state()), "Bald Knob");
+    turn_to(&mut app, keys::PEER_NEIGHBORS);
     run(&mut app, &[Input::Press, Input::Press]);
     answer(&mut app, store);
     let listing = shown_listing(app.state()).1.unwrap();
@@ -5433,7 +7096,7 @@ fn a_walk_through_neighbors_past_the_stack_replaces_the_page_shown() {
     let store = store();
     let mut app = app!(store);
     open_riverbend(&mut app);
-    turn_to(&mut app, keys::MEMBER_NEIGHBORS);
+    turn_to(&mut app, keys::PEER_NEIGHBORS);
     run(&mut app, &[Input::Press, Input::Press]);
     answer(&mut app, store);
     let (riverbend, _) = shown_listing(app.state());
@@ -5442,12 +7105,12 @@ fn a_walk_through_neighbors_past_the_stack_replaces_the_page_shown() {
     run(&mut app, &[Input::Press]);
     answer(&mut app, store);
     run(&mut app, &[Input::Press]);
-    assert_eq!(shown_member(app.state()).0.sender.name.as_str(), "Bald Knob");
+    assert_eq!(shown_name(app.state()), "Bald Knob");
     let full = app.state().screens.len();
     assert_eq!(full, app.state().screens.capacity());
 
     // Its Neighbors takes the place of its page.
-    turn_to(&mut app, keys::MEMBER_NEIGHBORS);
+    turn_to(&mut app, keys::PEER_NEIGHBORS);
     run(&mut app, &[Input::Press]);
     assert_eq!(app.state().screens.len(), full);
     let (bald_knob, _) = shown_listing(app.state());
@@ -6532,7 +8195,7 @@ fn a_heard_node_opens_its_page_over_the_map_and_a_hint_its_listing() {
     run(&mut app, &typed("riv"));
     assert_eq!(map_on(app.state()).as_deref(), Some("Riverbend Camp"));
     run(&mut app, &[Input::Press]);
-    assert!(matches!(app.state().screen(), Screen::Member { .. }));
+    assert_eq!(shown_name(app.state()), "Riverbend Camp");
     assert_eq!(app.state().screens.len(), 3);
     run(&mut app, &[Input::Backspace]);
     assert!(matches!(app.state().screen(), Screen::Map { .. }));
@@ -6846,4 +8509,622 @@ fn panning_by_hand_says_which_way_and_zooming_clears_it() {
     // Leaving movement mode frames it again: no way.
     run(&mut app, &[Input::Backspace]);
     assert_eq!(pan(&mut app), Some((0, 0)));
+}
+
+/// The Peers list, entered from the rail.
+fn open_peers(app: &mut impl Interface) {
+    run(app, &[Input::Backspace]);
+    turn_to(app, keys::rail(Section::Peers));
+    run(app, &[Input::Press]);
+}
+
+/// What is open over the Peers list.
+fn peers_menu(state: &State) -> Option<PeersMenu> {
+    match state.screen() {
+        Screen::Chats { peers_menu, .. } => *peers_menu,
+        _ => None,
+    }
+}
+
+/// The names of the Heard section's nodes, in list order.
+fn heard_names(state: &State) -> Vec<String> {
+    let node = state.node;
+    (0..node.heard_count())
+        .filter_map(|i| node.heard_at(i).and_then(|id| node.peer(id)))
+        .map(|peer| peer.name.to_string())
+        .collect()
+}
+
+/// The heard node called `name`.
+fn heard_called(state: &State, name: &str) -> umsh_ux_communicator::model::PeerId {
+    let node = state.node;
+    (0..node.heard_count())
+        .filter_map(|i| node.heard_at(i))
+        .find(|&id| node.peer(id).is_some_and(|peer| peer.name.as_str() == name))
+        .unwrap_or_else(|| panic!("{name} is not heard"))
+}
+
+#[test]
+fn the_heard_section_lists_unsaved_nodes_newest_first() {
+    let mut app = app!();
+    open_peers(&mut app);
+    assert_eq!(
+        heard_names(app.state()),
+        ["Riverbend Camp", "Basin Ridge", "Lena Marsh", "9Kd2"]
+    );
+    let saved = app.state().peer_count();
+    // The Heard section starts after the last saved peer, Discover nearby
+    // first.
+    let last = app.state().peer_at(saved - 1).unwrap().id;
+    turn_to(&mut app, keys::peer(last));
+    run(&mut app, &[Input::Turn(1)]);
+    assert_eq!(focus(app.state()), Some(keys::DISCOVER));
+    run(&mut app, &[Input::Turn(1)]);
+    let first = heard_called(app.state(), "Riverbend Camp");
+    assert_eq!(focus(app.state()), Some(keys::peer(first)));
+}
+
+#[test]
+fn discover_asks_once_then_waits_out_its_turn() {
+    let store = store();
+    let mut app = app!(store);
+    open_peers(&mut app);
+    turn_to(&mut app, keys::DISCOVER);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Discover));
+    assert_eq!(focus(app.state()), Some(keys::discover_choice(0)));
+    // Backspace closes it, and nothing is sent.
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(peers_menu(app.state()), None);
+    assert_eq!(focus(app.state()), Some(keys::DISCOVER));
+    assert_eq!(app.state().node.discovery_wait(), None);
+    assert_eq!(store.next_deadline(), None);
+
+    // A second press asks everyone.
+    run(&mut app, &[Input::Press, Input::Press]);
+    assert_eq!(peers_menu(app.state()), None);
+    assert_eq!(focus(app.state()), Some(keys::DISCOVER));
+    assert_eq!(app.state().node.discovery_wait(), Some(40));
+    // While it waits, Discover nearby opens nothing.
+    run(&mut app, &[Input::Press]);
+    assert_eq!(peers_menu(app.state()), None);
+    // And the list counts down.
+    assert!(app.state().next_deadline().is_some());
+
+    answer(&mut app, store);
+    answer(&mut app, store);
+    assert_eq!(&heard_names(app.state())[..2], ["Ana Kaye", "Creek Gauge"]);
+    let ana = heard_called(app.state(), "Ana Kaye");
+    assert!(app.state().node.peer(ana).unwrap().answered);
+    let riverbend = heard_called(app.state(), "Riverbend Camp");
+    assert!(!app.state().node.peer(riverbend).unwrap().answered);
+    assert_eq!(store.next_deadline(), None);
+
+    // Once the wait is over, it may ask again, and answers stand out no
+    // longer.
+    store.advance(40_000);
+    input::events(&mut app, tick(0));
+    assert_eq!(app.state().node.discovery_wait(), None);
+    assert!(!app.state().node.peer(ana).unwrap().answered);
+    turn_to(&mut app, keys::DISCOVER);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Discover));
+}
+
+#[test]
+fn a_role_narrows_who_answers_discover() {
+    let store = store();
+    let mut app = app!(store);
+    open_peers(&mut app);
+    turn_to(&mut app, keys::DISCOVER);
+    run(&mut app, &[Input::Press]);
+    let sensors = DiscoverFilter::EACH
+        .iter()
+        .position(|&filter| filter == DiscoverFilter::Sensors)
+        .unwrap();
+    turn_to(&mut app, keys::discover_choice(sensors));
+    run(&mut app, &[Input::Press]);
+    answer(&mut app, store);
+    assert_eq!(store.next_deadline(), None);
+    assert_eq!(heard_names(app.state())[0], "Creek Gauge");
+    assert!(!heard_names(app.state()).contains(&"Ana Kaye".to_string()));
+}
+
+#[test]
+fn a_heard_node_opens_its_unsaved_page() {
+    let mut app = app!();
+    open_peers(&mut app);
+    let basin = heard_called(app.state(), "Basin Ridge");
+    turn_to(&mut app, keys::peer(basin));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(shown_name(app.state()), "Basin Ridge");
+    assert!(!peer_detail(app.state()).saved);
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(focus(app.state()), Some(keys::peer(basin)));
+}
+
+#[test]
+fn holding_a_heard_node_opens_its_menu_and_save_moves_it_up() {
+    let mut app = app!();
+    open_peers(&mut app);
+    let saved = app.state().peer_count();
+    let basin = heard_called(app.state(), "Basin Ridge");
+    turn_to(&mut app, keys::peer(basin));
+    hold(&mut app);
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Heard(basin)));
+    assert_eq!(focus(app.state()), Some(keys::HEARD_MESSAGE));
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(peers_menu(app.state()), None);
+    assert_eq!(focus(app.state()), Some(keys::peer(basin)));
+
+    hold(&mut app);
+    turn_to(&mut app, keys::HEARD_SAVE);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(peers_menu(app.state()), None);
+    assert_eq!(app.state().peer_count(), saved + 1);
+    assert!(!heard_names(app.state()).contains(&"Basin Ridge".to_string()));
+    // Focus goes up with it.
+    assert_eq!(focus(app.state()), Some(keys::peer(basin)));
+    assert!((0..app.state().peer_count())
+        .any(|i| app.state().peer_at(i).is_some_and(|p| p.id == basin)));
+}
+
+#[test]
+fn a_heard_node_let_go_with_its_menu_open_leaves_focus_on_the_row_after_it() {
+    let mut app = app!();
+    open_peers(&mut app);
+    let basin = heard_called(app.state(), "Basin Ridge");
+    let lena = heard_called(app.state(), "Lena Marsh");
+    turn_to(&mut app, keys::peer(basin));
+    hold(&mut app);
+    assert_eq!(peers_menu(app.state()), Some(PeersMenu::Heard(basin)));
+    app.state().node.forget_peer(basin);
+    input::events(&mut app, tick(0));
+    assert_eq!(peers_menu(app.state()), None);
+    assert!(!heard_names(app.state()).contains(&"Basin Ridge".to_string()));
+    assert_eq!(focus(app.state()), Some(keys::peer(lena)));
+}
+
+#[test]
+fn a_heard_nodes_menu_messages_it() {
+    let mut app = app!();
+    open_peers(&mut app);
+    let lena = heard_called(app.state(), "Lena Marsh");
+    turn_to(&mut app, keys::peer(lena));
+    hold(&mut app);
+    run(&mut app, &[Input::Press]);
+    let chat = match app.state().screen() {
+        Screen::Conversation { chat, .. } => *chat,
+        other => panic!("expected a conversation, got {other:?}"),
+    };
+    assert_eq!(app.state().chat(chat).map(|c| c.name.as_str()), Some("Lena Marsh"));
+}
+
+#[test]
+fn show_on_map_is_offered_only_for_a_node_that_placed_itself() {
+    let mut app = app!();
+    open_peers(&mut app);
+    let riverbend = heard_called(app.state(), "Riverbend Camp");
+    turn_to(&mut app, keys::peer(riverbend));
+    hold(&mut app);
+    turn_to(&mut app, keys::HEARD_MAP);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Map { .. }));
+    assert_eq!(map_on(app.state()).as_deref(), Some("Riverbend Camp"));
+
+    run(&mut app, &[Input::Backspace]);
+    let basin = heard_called(app.state(), "Basin Ridge");
+    turn_to(&mut app, keys::peer(basin));
+    hold(&mut app);
+    assert!(!reachable(&mut app).contains(&keys::HEARD_MAP));
+}
+
+// The device's limits.
+
+use umsh_ux_communicator::limits::PinNote;
+use umsh_ux_communicator::model::LimitsLevel;
+
+const PIN: &str = "2468";
+
+/// The app with the device limited to `level` under [`PIN`], locked, as
+/// an administrator could have left it.
+fn limited(level: LimitsLevel) -> (&'static fixture::Store, App) {
+    let store = store();
+    let mut app = app!(store);
+    store.limit(level, PIN);
+    input::events(&mut app, tick(0));
+    (store, app)
+}
+
+/// What the PIN screen shown says under the dots.
+fn pin_note(state: &State) -> PinNote {
+    match state.screen() {
+        Screen::Device {
+            page: DevicePage::Pin { note, .. } | DevicePage::NewPin { note, .. },
+            ..
+        } => *note,
+        other => panic!("expected the PIN screen, got {other:?}"),
+    }
+}
+
+/// The PIN typed so far on the PIN screen shown.
+fn pin_typed(state: &State) -> String {
+    match state.screen() {
+        Screen::Device {
+            page: DevicePage::Pin { pin, .. } | DevicePage::NewPin { pin, .. },
+            ..
+        } => pin.as_str().to_string(),
+        other => panic!("expected the PIN screen, got {other:?}"),
+    }
+}
+
+/// Types `pin` on the PIN screen and enters it.
+fn enter_pin(app: &mut impl Interface, pin: &str) {
+    assert_eq!(focus(app.state()), Some(keys::PIN_PAD));
+    run(app, &digits(pin));
+    run(app, &[Input::Enter]);
+}
+
+fn on_device_page(state: &State, matches: impl Fn(&DevicePage) -> bool) -> bool {
+    matches!(state.screen(), Screen::Device { page, .. } if matches(page))
+}
+
+#[test]
+fn a_covered_category_asks_for_the_pin_and_opens_once_it_is_right() {
+    let (_, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    assert!(!app.state().limits_open());
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Pin { .. })));
+    enter_pin(&mut app, "1357");
+    assert_eq!(pin_note(app.state()), PinNote::Wrong);
+    assert_eq!(pin_typed(app.state()), "");
+    enter_pin(&mut app, PIN);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Identity { .. })));
+    assert!(app.state().limits_open());
+    // Unlocked, the others open at once.
+    run(&mut app, &[Input::Backspace]);
+    turn_to(&mut app, keys::RADIO);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Radio { .. })));
+}
+
+#[test]
+fn what_the_limits_leave_free_opens_without_the_pin() {
+    let (_, mut app) = limited(LimitsLevel::Settings);
+    open_category(&mut app, keys::DISPLAY);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Display { .. })));
+}
+
+#[test]
+fn the_pin_takes_digits_alone_and_backspace_erases_then_leaves() {
+    let (_, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &digits("12"));
+    run(&mut app, &typed("a"));
+    assert_eq!(pin_typed(app.state()), "12");
+    // Too short to be a PIN: nothing is asked.
+    run(&mut app, &[Input::Enter]);
+    assert_eq!(pin_note(app.state()), PinNote::None);
+    run(&mut app, &[Input::Backspace, Input::Backspace]);
+    assert_eq!(pin_typed(app.state()), "");
+    run(&mut app, &[Input::Backspace]);
+    assert_eq!(focus(app.state()), Some(keys::IDENTITY));
+}
+
+#[test]
+fn wrong_pins_past_the_free_tries_wait() {
+    let (store, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    run(&mut app, &[Input::Press]);
+    for _ in 0..4 {
+        enter_pin(&mut app, "1111");
+        assert_eq!(pin_note(app.state()), PinNote::Wrong);
+    }
+    // The fifth starts a wait, and says so.
+    enter_pin(&mut app, "1111");
+    assert_eq!(pin_note(app.state()), PinNote::Wait);
+    assert!(store.unlock_wait() > 0);
+    // Even the right one waits.
+    enter_pin(&mut app, PIN);
+    assert_eq!(pin_note(app.state()), PinNote::Wait);
+    assert!(store.limits().is_some_and(|l| !l.unlocked));
+}
+
+#[test]
+fn locking_closes_what_the_limits_cover_and_they_are_back() {
+    let (store, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    turn_to(&mut app, keys::RADIO);
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, PIN);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Radio { .. })));
+    app.state_mut().lock();
+    assert!(!matches!(app.state().screen(), Screen::Device { .. }));
+    assert!(store.limits().is_some_and(|l| !l.unlocked));
+    assert!(!app.state().limits_open());
+}
+
+#[test]
+fn factory_reset_asks_for_the_pin_then_asks_as_ever() {
+    let (store, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    turn_to(&mut app, keys::FACTORY_RESET);
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, PIN);
+    assert_eq!(focus(app.state()), Some(keys::FACTORY_RESET_CANCEL));
+    assert_eq!(store.factory_resets(), 0);
+}
+
+#[test]
+fn gauge_setup_asks_for_the_pin_while_limited() {
+    let (_, mut app) = limited(LimitsLevel::Settings);
+    app.state_mut().battery(
+        BatteryReading {
+            percent: Some(80),
+            ..BatteryReading::default()
+        },
+        0,
+    );
+    app.state_mut().gauge_setup = GaugeSetup::Offered {
+        keeps_learning: true,
+        failed: false,
+    };
+    open_device(&mut app);
+    turn_to(&mut app, keys::BATTERY);
+    run(&mut app, &[Input::Press]);
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, PIN);
+    assert_eq!(focus(app.state()), Some(keys::GAUGE_SETUP_CANCEL));
+    // Locked again before confirming, it is withdrawn, the readings kept.
+    app.state_mut().lock();
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { confirm: false })));
+    assert_eq!(app.state_mut().take_gauge_setup(), None);
+}
+
+#[test]
+fn charge_limit_and_advanced_ask_for_the_pin_while_limited() {
+    use umsh_ux_communicator::nav::Guarded;
+    let (_, mut app) = limited(LimitsLevel::Settings);
+    battery_controlled(&mut app, CONTROLLED);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(
+        p,
+        DevicePage::Pin {
+            then: Guarded::ChargeLimit,
+            ..
+        }
+    )));
+    assert_eq!(Guarded::ChargeLimit.title(), "Battery");
+    enter_pin(&mut app, PIN);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::ChargeLimit)));
+    // Locked again, it closes, Battery kept.
+    app.state_mut().lock();
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { .. })));
+    app.finalize_view();
+    unlock(&mut app);
+
+    turn_to(&mut app, keys::BATTERY_ADVANCED);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(
+        p,
+        DevicePage::Pin {
+            then: Guarded::BatteryAdvanced,
+            ..
+        }
+    )));
+    enter_pin(&mut app, PIN);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::BatteryAdvanced { .. })));
+    // The profile's page, under it, closes with it.
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::GaugeProfile { .. })));
+    app.state_mut().lock();
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Battery { .. })));
+}
+
+#[test]
+fn limiting_without_a_pin_sets_one_typed_twice() {
+    let store = store();
+    let mut app = app!(store);
+    open_category(&mut app, keys::LIMITS);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Limits)));
+    assert_eq!(focus(app.state()), Some(keys::limits_level(LimitsLevel::Off)));
+    turn_to(&mut app, keys::limits_level(LimitsLevel::Settings));
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, "1234");
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::NewPin { first: Some(_), .. })));
+    // Typed differently, it starts again from the second.
+    enter_pin(&mut app, "4321");
+    assert_eq!(pin_note(app.state()), PinNote::Differ);
+    enter_pin(&mut app, "1234");
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Limits)));
+    assert_eq!(store.limits_pin().as_str(), "1234");
+    let limits = store.limits().unwrap();
+    assert_eq!(limits.level, LimitsLevel::Settings);
+    // Limited from here, they hold at once: changing them again asks.
+    assert!(!limits.unlocked);
+    turn_to(&mut app, keys::limits_level(LimitsLevel::Off));
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, "1234");
+    assert_eq!(store.limits().unwrap().level, LimitsLevel::Off);
+}
+
+#[test]
+fn change_pin_asks_for_the_old_one_first_while_locked() {
+    let (store, mut app) = limited(LimitsLevel::Settings);
+    open_category(&mut app, keys::LIMITS);
+    enter_pin(&mut app, PIN);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Limits)));
+    turn_to(&mut app, keys::CHANGE_PIN);
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, "97531");
+    enter_pin(&mut app, "97531");
+    assert_eq!(store.limits_pin().as_str(), "97531");
+    assert_eq!(store.limits().unwrap().level, LimitsLevel::Settings);
+}
+
+#[test]
+fn administrators_are_added_from_the_saved_peers_and_removed_asked() {
+    let store = store();
+    let mut app = app!(store);
+    open_category(&mut app, keys::LIMITS);
+    turn_to(&mut app, keys::ADMINISTRATORS);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::ADD_ADMIN));
+    run(&mut app, &[Input::Press]);
+    let first = app.state().peer_at(0).unwrap().id;
+    assert_eq!(focus(app.state()), Some(keys::admin_pick(first)));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(store.admin_count(), 1);
+    assert_eq!(store.admin_at(0).unwrap().peer, Some(first));
+    assert_eq!(focus(app.state()), Some(keys::admin(0)));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(focus(app.state()), Some(keys::REMOVE_ADMIN_CANCEL));
+    turn_to(&mut app, keys::REMOVE_ADMIN_CONFIRM);
+    run(&mut app, &[Input::Press]);
+    assert_eq!(store.admin_count(), 0);
+    assert_eq!(focus(app.state()), Some(keys::ADD_ADMIN));
+}
+
+#[test]
+fn supervised_shows_only_saved_peers_and_their_chats() {
+    let (_, mut app) = limited(LimitsLevel::Supervised);
+    let state = app.state();
+    // Ridge Medic's chat is with a peer not saved.
+    assert!(!state.chat_shown(RIDGE));
+    assert!(state.chat_shown(PAT));
+    assert!((0..state.shown_chat_count()).all(|i| state.shown_chat_at(i) != Some(RIDGE)));
+    assert_eq!(state.shown_heard_count(), 0);
+    turn_to(&mut app, keys::chat(PAT));
+    assert!(!reachable(&mut app).contains(&keys::chat(RIDGE)));
+    open_peers(&mut app);
+    let keys = reachable(&mut app);
+    assert!(!keys.contains(&keys::DISCOVER), "{keys:?}");
+    assert!(keys.contains(&keys::ADD_PEER));
+}
+
+#[test]
+fn supervised_offers_nothing_that_reaches_an_unsaved_peer() {
+    let store = store();
+    let mut app = app!(store);
+    let peer = show_ridge(&mut app);
+    store.limit(LimitsLevel::Supervised, PIN);
+    input::events(&mut app, tick(0));
+    let keys = reachable(&mut app);
+    for hidden in [
+        keys::PEER_MESSAGE,
+        keys::PEER_SAVE,
+        keys::PEER_ALIAS,
+        keys::PEER_PING,
+        keys::PEER_IDENTITY,
+    ] {
+        assert!(!keys.contains(&hidden), "{hidden:?} shown");
+    }
+    assert!(keys.contains(&keys::PEER_CODE));
+    assert!(!app.state().can_reach(peer));
+}
+
+#[test]
+fn supervised_saves_a_peer_met_in_person() {
+    let (store, mut app) = limited(LimitsLevel::Supervised);
+    let saved = app.state().peer_count();
+    open_nearby(&mut app);
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Answers(true));
+    run(&mut app, &[Input::Press]);
+    other_holder(&mut app, store, fixture::MeetStep::Same);
+    assert_eq!(shown_name(app.state()), "Kit Moreno");
+    assert_eq!(app.state().meet.exchange, Exchange::Closed);
+    assert_eq!(focus(app.state()), Some(keys::PEER_SAVE));
+    run(&mut app, &[Input::Press]);
+    assert_eq!(app.state().peer_count(), saved + 1);
+}
+
+#[test]
+fn supervised_asks_the_pin_to_forget_a_saved_peer() {
+    let (store, mut app) = limited(LimitsLevel::Supervised);
+    turn_to(&mut app, keys::chat(PAT));
+    hold(&mut app);
+    run(&mut app, &[Input::Press]);
+    turn_to(&mut app, keys::PEER_FORGET);
+    run(&mut app, &[Input::Press]);
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Pin { .. })));
+    enter_pin(&mut app, PIN);
+    assert_eq!(focus(app.state()), Some(keys::FORGET_CANCEL));
+    assert!(store.limits().unwrap().unlocked);
+}
+
+/// Enters [`PIN`] on Limits, from wherever the app is, and leaves Limits.
+fn unlock_by_hand(app: &mut impl Interface) {
+    app.state_mut().open_limits();
+    for digit in PIN.chars() {
+        app.state_mut().type_pin(digit);
+    }
+    app.state_mut().submit_pin();
+    input::events(app, tick(0));
+    assert!(on_device_page(app.state(), |p| matches!(p, DevicePage::Limits)));
+    app.state_mut().back();
+}
+
+#[test]
+fn locking_at_supervised_closes_a_chat_with_a_peer_not_saved() {
+    let (_, mut app) = limited(LimitsLevel::Supervised);
+    unlock_by_hand(&mut app);
+    app.state_mut().open_chat(RIDGE);
+    assert!(matches!(
+        app.state().screen(),
+        Screen::Conversation { chat: RIDGE, .. }
+    ));
+    app.state_mut().lock();
+    assert!(
+        !matches!(app.state().screen(), Screen::Conversation { .. }),
+        "{:?}",
+        app.state().screen()
+    );
+    // Not opened again while locked.
+    app.state_mut().open_chat(RIDGE);
+    assert!(!matches!(app.state().screen(), Screen::Conversation { .. }));
+}
+
+#[test]
+fn locking_at_supervised_closes_the_menu_of_a_chat_it_hides() {
+    let (_, mut app) = limited(LimitsLevel::Supervised);
+    unlock_by_hand(&mut app);
+    turn_to(&mut app, keys::chat(RIDGE));
+    hold(&mut app);
+    assert_eq!(chat_menu(app.state()), Some(ChatMenu::Open(RIDGE)));
+    app.state_mut().lock();
+    assert_eq!(chat_menu(app.state()), None);
+}
+
+#[test]
+fn a_lock_between_asking_and_confirming_withdraws_a_factory_reset() {
+    let (store, mut app) = limited(LimitsLevel::Settings);
+    open_device(&mut app);
+    turn_to(&mut app, keys::FACTORY_RESET);
+    run(&mut app, &[Input::Press]);
+    enter_pin(&mut app, PIN);
+    assert_eq!(focus(app.state()), Some(keys::FACTORY_RESET_CANCEL));
+    app.state_mut().lock();
+    assert!(matches!(
+        app.state().screen(),
+        Screen::Chats { confirm: None, .. }
+    ));
+    assert_eq!(store.factory_resets(), 0);
+}
+
+#[test]
+fn supervised_shares_a_contact_only_into_chats_shown() {
+    let (_, mut app) = limited(LimitsLevel::Supervised);
+    turn_to(&mut app, keys::chat(PAT));
+    hold(&mut app);
+    run(&mut app, &[Input::Press]);
+    assert!(matches!(app.state().screen(), Screen::Peer { .. }));
+    app.state_mut().share_contact();
+    input::events(&mut app, tick(0));
+    assert!(matches!(app.state().screen(), Screen::ShareContact { .. }));
+    assert!(!reachable(&mut app).contains(&keys::chat(RIDGE)));
+    app.state_mut().send_contact(RIDGE);
+    assert!(matches!(app.state().screen(), Screen::ShareContact { .. }));
 }

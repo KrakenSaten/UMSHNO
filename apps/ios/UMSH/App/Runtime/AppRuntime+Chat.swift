@@ -10,7 +10,7 @@ extension AppRuntime {
     var messageActions: ChatMessageActions {
         ChatMessageActions(
             saveDraft: { address, text in await self.updateDraft(address, text) },
-            markRead: { address in await self.markConversationRead(address) },
+            markRead: { address, through in await self.markConversationRead(address, through: through) },
             send: { conversation, submitted, forwardSecret in
                 try await self.sendMessage(conversation, submitted, forwardSecret: forwardSecret)
             },
@@ -18,6 +18,7 @@ extension AppRuntime {
             edit: editMessage,
             delete: deleteMessage,
             toggleReaction: toggleReaction,
+            react: react,
             resend: resendMessage,
             requestMissing: requestMissingMessages,
             requestParts: requestMessageParts,
@@ -123,8 +124,8 @@ extension AppRuntime {
         let shown = drafts.pendingText(for: key) ?? text
         if let index = conversations.firstIndex(where: { $0.conversationAddress == address }) {
             conversations[index].draftText = shown
-        } else if let index = channelConversations.firstIndex(where: { $0.conversationAddress == address }) {
-            channelConversations[index].draftText = shown
+        } else if let index = groupConversations.firstIndex(where: { $0.conversationAddress == address }) {
+            groupConversations[index].draftText = shown
         }
         return result
     }
@@ -196,7 +197,7 @@ extension AppRuntime {
     /// sent. Not when the transcript already holds it, or the conversation
     /// is not stored. Reports whether they were kept.
     ///
-    /// A session that no longer holds the peer or channel refuses the send
+    /// A session that no longer holds the peer or group refuses the send
     /// with `NotFound` while the conversation is still stored, so the core's
     /// own lookup decides, not the refusal.
     private func keepUnsentReply(_ text: String, at address: String, refusal: any Error) async -> Bool {
@@ -230,10 +231,10 @@ extension AppRuntime {
     }
 
     private func conversationItem(for conversationAddress: String) -> ConversationListItem? {
-        if Self.isChannelAddress(conversationAddress) {
-            return channelConversations
+        if Self.isGroupAddress(conversationAddress) {
+            return groupConversations
                 .first { $0.conversationAddress == conversationAddress }
-                .map(ConversationListItem.channel)
+                .map(ConversationListItem.group)
         }
         return conversations
             .first { $0.peer.identity.canonicalAddress == conversationAddress }
@@ -298,6 +299,20 @@ extension AppRuntime {
         )
     }
 
+    /// React to a message with `reaction`, in place of any of this phone's
+    /// already on it, even one that reads the same.
+    func react(
+        _ conversation: ConversationListItem,
+        _ message: ChatMessageSummary,
+        _ reaction: MobileReaction
+    ) async throws {
+        try await compose(
+            conversation,
+            .react(message: message.reference, reaction: reaction),
+            clearDraft: nil
+        )
+    }
+
     /// Put a message delivery gave up on back on the air.
     ///
     /// While peers can still place it, its unacknowledged fragments go again
@@ -351,11 +366,11 @@ extension AppRuntime {
 
     /// Every conversation, both kinds, most recent traffic first.
     ///
-    /// A channel with newer messages belongs above a quiet direct chat, so the
+    /// A group with newer messages belongs above a quiet direct chat, so the
     /// two are ordered together rather than grouped.
     var conversationItems: [ConversationListItem] {
         let items = conversations.map(ConversationListItem.direct)
-            + channelConversations.map(ConversationListItem.channel)
+            + groupConversations.map(ConversationListItem.group)
         return items.sorted { first, second in
             if first.lastActivityMilliseconds != second.lastActivityMilliseconds {
                 return first.lastActivityMilliseconds > second.lastActivityMilliseconds
@@ -364,43 +379,44 @@ extension AppRuntime {
         }
     }
 
-    /// Open a channel's group conversation, creating it the first time.
-    func startChannelConversation(
-        _ channel: ChannelSummary
-    ) async throws -> ChannelConversationSummary {
-        let id = channel.id.uuidString
-        let address = try await run { try await $0.openChannelConversation(id: id) }
-        return try channelConversation(at: address)
+    /// Open a group's chat, creating it the first time.
+    func startGroupConversation(
+        _ group: GroupSummary
+    ) async throws -> GroupConversationSummary {
+        let id = group.id.uuidString
+        let address = try await run { try await $0.openGroupConversation(id: id) }
+        return try groupConversation(at: address)
     }
 
-    /// The channel conversation a command just returned the address of.
-    func channelConversation(at address: String) throws -> ChannelConversationSummary {
-        guard let conversation = channelConversations.first(where: { $0.conversationAddress == address }) else {
+    /// The Group Chat a command just returned the address of.
+    func groupConversation(at address: String) throws -> GroupConversationSummary {
+        guard let conversation = groupConversations.first(where: { $0.conversationAddress == address }) else {
             throw MobileAppError.NotFound
         }
         return conversation
     }
 
-    /// Leave a channel's group chat: its transcript goes, the membership
+    /// Leave a Group Chat: its transcript goes, the membership
     /// stays.
-    func deleteChannelConversation(_ conversation: ChannelConversationSummary) async throws {
+    func deleteGroupConversation(_ conversation: GroupConversationSummary) async throws {
         try await run { try await $0.deleteConversation(address: conversation.conversationAddress) }
     }
 
-    /// Mark a conversation read. Driven by the transcript appearing, so the
-    /// badge clears when the user actually looks at it. The lists follow
-    /// the core's word that the count changed.
-    func markConversationRead(_ address: String) async {
+    /// Mark a conversation read through a message's time. Driven by the
+    /// transcript showing that message, so the badge clears when the user
+    /// actually looks at it. The lists follow the core's word that the count
+    /// changed.
+    func markConversationRead(_ address: String, through milliseconds: Int64) async {
         guard let core, localIdentity != nil else { return }
         do {
-            try await core.markRead(address: address, throughMs: nil)
-            if failedReadAddress == address {
-                failedReadAddress = nil
+            try await core.markRead(address: address, throughMs: milliseconds)
+            if failedRead?.address == address {
+                failedRead = nil
                 stateLoadError = nil
             }
         } catch {
             Self.logger.error("Could not mark read: \(String(describing: error), privacy: .public)")
-            failedReadAddress = address
+            failedRead = (address, milliseconds)
             stateLoadError = .persistence(String(
                 localized: "The conversation could not be marked as read.",
                 comment: "Banner when opening a conversation could not clear its unread count."
@@ -409,8 +425,11 @@ extension AppRuntime {
     }
 
     func retryStateLoad() async {
-        if let failedReadAddress { await markConversationRead(failedReadAddress) }
-        else { await reloadApplicationState() }
+        if let failedRead {
+            await markConversationRead(failedRead.address, through: failedRead.throughMilliseconds)
+        } else {
+            await reloadApplicationState()
+        }
     }
 
     /// The user agreed to `EMERGENCY`'s warning. The core holds the
@@ -422,9 +441,9 @@ extension AppRuntime {
         try core.certifyEmergency()
     }
 
-    /// Ask a channel member known only by their hint to identify themselves.
+    /// Ask a group member known only by their hint to identify themselves.
     func requestMemberIdentity(
-        _ conversation: ChannelConversationSummary,
+        _ conversation: GroupConversationSummary,
         _ hint: Data
     ) async throws {
         try await ask {

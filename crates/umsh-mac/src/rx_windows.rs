@@ -1,7 +1,7 @@
 //! Receive windows, one per remote key.
 //!
 //! A sender has one frame-counter sequence, shared by everything it sends:
-//! unicast and blind unicast to any of our identities, and signed multicast
+//! unicast and group unicast to any of our identities, and signed multicast
 //! and broadcast. Its replay window is therefore kept once, keyed by its
 //! public key, not once per local identity that happens to hear it.
 //!
@@ -169,6 +169,16 @@ impl RxWindow {
         if let Some(mic) = mic {
             self.replay_window.accept(counter, mic, now_ms);
         }
+        self.write_now = true;
+    }
+
+    /// Make `counter`, already accepted within the window, the baseline a
+    /// counter resynchronization sets: every counter at or before it is
+    /// spent from here on, and whatever the window knows above it is kept
+    /// ([`ReplayWindow::raise_floor`]). Written at the next pass.
+    pub fn close_behind(&mut self, counter: u32, now_ms: u64) {
+        self.last_used_ms = now_ms;
+        self.replay_window.raise_floor(counter, now_ms);
         self.write_now = true;
     }
 

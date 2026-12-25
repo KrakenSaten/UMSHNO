@@ -7,14 +7,15 @@ use core::cell::RefCell;
 use core::num::NonZeroU32;
 
 use umsh_core::options::{HopSignal, TraceRef};
-use umsh_core::{ChannelKey, NodeHint, PublicKey, RepeaterHint};
+use umsh_core::route_report::RouteReport;
+use umsh_core::{GroupKey, NodeHint, PublicKey, RepeaterHint};
 #[cfg(feature = "software-crypto")]
 use umsh_mac::PeerHolder;
 use umsh_mac::{CachedRoute, LocalIdentityId, SendOptions};
 
-#[cfg(feature = "software-crypto")]
-use crate::channel::Channel;
 use crate::dispatch::EventDispatcher;
+#[cfg(feature = "software-crypto")]
+use crate::group::Group;
 use crate::identity_responder::{
     IdentityRequestContext, IdentityResponder, IdentityResponsePlan, NodeIdentityProfile,
     RespondDecision, default_respond_policy,
@@ -58,10 +59,10 @@ const PEER_REPEATERS_RESPONSE_BUDGET: usize = 160;
 const PEER_REPEATERS_CURSOR_LEN: usize = 3;
 
 /// Per-node shared membership state. All cloned `LocalNode` handles and
-/// their `BoundChannel`s share the same instance via `Rc<RefCell<...>>`.
+/// their `BoundGroup`s share the same instance via `Rc<RefCell<...>>`.
 pub(crate) struct NodeMembership {
     #[cfg(feature = "software-crypto")]
-    pub channels: Vec<ChannelMembershipEntry>,
+    pub groups: Vec<GroupMembershipEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,19 +112,19 @@ impl Drop for Subscription {
 }
 
 pub(crate) struct HandlerTable<T> {
-    slots: Vec<Option<T>>,
+    slots: Option<Rc<Vec<Option<T>>>>,
 }
 
 impl<T> Default for HandlerTable<T> {
     fn default() -> Self {
-        Self { slots: Vec::new() }
+        Self { slots: None }
     }
 }
 
-impl<T> HandlerTable<T> {
+impl<T: Clone> HandlerTable<T> {
     pub(crate) fn insert(&mut self, handler: T) -> SubscriptionHandle {
-        if let Some((index, slot)) = self
-            .slots
+        let slots = Rc::make_mut(self.slots.get_or_insert_with(|| Rc::new(Vec::new())));
+        if let Some((index, slot)) = slots
             .iter_mut()
             .enumerate()
             .find(|(_, slot)| slot.is_none())
@@ -131,39 +132,35 @@ impl<T> HandlerTable<T> {
             *slot = Some(handler);
             return SubscriptionHandle::of_slot(index);
         }
-        self.slots.push(Some(handler));
-        SubscriptionHandle::of_slot(self.slots.len() - 1)
+        slots.push(Some(handler));
+        SubscriptionHandle::of_slot(slots.len() - 1)
     }
 
     pub(crate) fn remove(&mut self, handle: SubscriptionHandle) -> bool {
         let index = handle.0.get() as usize - 1;
-        let Some(slot) = self.slots.get_mut(index) else {
+        let Some(slots) = self.slots.as_mut() else {
+            return false;
+        };
+        let Some(slot) = Rc::make_mut(slots).get_mut(index) else {
             return false;
         };
         slot.take().is_some()
     }
+
+    /// Share the current slots until dispatch finishes. A subscription
+    /// change during dispatch copies the slots before editing them.
+    fn snapshot(&self) -> Option<Rc<Vec<Option<T>>>> {
+        self.slots.clone()
+    }
 }
 
 impl<F: ?Sized> HandlerTable<Rc<RefCell<F>>> {
-    /// The handlers registered now, each with its handle, to be called once
-    /// the table is no longer borrowed.
-    fn snapshot(&self) -> Vec<(SubscriptionHandle, Rc<RefCell<F>>)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let handler = slot.as_ref()?;
-                let handle = SubscriptionHandle::of_slot(index);
-                Some((handle, handler.clone()))
-            })
-            .collect()
-    }
-
-    /// Whether `handle` still names `handler`: neither unsubscribed nor
+    /// Whether slot `index` still holds `handler`, neither unsubscribed nor
     /// replaced by a later subscription that reused its slot.
-    fn holds(&self, handle: SubscriptionHandle, handler: &Rc<RefCell<F>>) -> bool {
+    fn holds(&self, index: usize, handler: &Rc<RefCell<F>>) -> bool {
         self.slots
-            .get(handle.0.get() as usize - 1)
+            .as_ref()
+            .and_then(|slots| slots.get(index))
             .and_then(Option::as_ref)
             .is_some_and(|held| Rc::ptr_eq(held, handler))
     }
@@ -212,6 +209,97 @@ pub struct PongMetadata {
     /// Whether the ping got through only as a Route Retry, once the route
     /// it was first sent along had failed.
     pub via_route_retry: bool,
+    /// Whether the Route Retry that got through was the ping's flooded
+    /// one, rather than one sent along another route.
+    pub flooded: bool,
+    /// The way the ping went out, as the peer reported hearing it, when the
+    /// ping asked for a Route Report and the peer answered with one. Only
+    /// with the `route-report-requester` feature, without which the MAC
+    /// reads no report.
+    #[cfg(feature = "route-report-requester")]
+    pub forward: Option<ForwardLeg>,
+}
+
+/// The way a ping went out, from the Route Report that answered it
+/// (UEP-0016 § Reading a Report).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardLeg {
+    /// Radio links the ping crossed, counting the final one into the peer:
+    /// a ping the peer heard directly is one hop. `None` when the ping
+    /// followed a source route without a complete trace.
+    pub hop_count: Option<u8>,
+    /// The repeaters the ping's trace names, in the order it crossed them.
+    /// When the trace was truncated in transit, only the ones nearest the
+    /// peer.
+    pub route_hints: Vec<RepeaterHint>,
+    /// How each repeater in `route_hints` heard the node before it, entry
+    /// for entry: the first is how the first repeater heard this node.
+    /// Empty when the trace carried no signal.
+    pub trace_signal: Vec<HopSignal>,
+    /// Whether the trace lost its oldest hops in transit, so `route_hints`
+    /// is not the whole path.
+    pub trace_truncated: bool,
+    /// How the peer heard the last hop into it. Both are `None` when it
+    /// received the ping over a point-to-point link.
+    pub rssi_dbm: Option<i16>,
+    pub snr_centibels: Option<i16>,
+    /// Whether the report describes the copy the peer accepted, rather than
+    /// a later copy of the ping.
+    pub accepted: bool,
+}
+
+fn trace_parts(trace: Option<TraceRef<'_>>) -> (Vec<RepeaterHint>, Vec<HopSignal>) {
+    let Some(trace) = trace else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut hints = Vec::with_capacity(trace.len());
+    let mut signals = Vec::with_capacity(if trace.has_signal() { trace.len() } else { 0 });
+    for entry in trace.entries() {
+        hints.push(entry.hint);
+        if let Some(signal) = entry.signal {
+            signals.push(signal);
+        }
+    }
+    (hints, signals)
+}
+
+impl ForwardLeg {
+    /// What `report` says about the way out.
+    pub fn from_report(report: &RouteReport<'_>) -> Self {
+        let trace = report.trace();
+        let (mut route_hints, mut trace_signal) = trace_parts(trace);
+        route_hints.reverse();
+        trace_signal.reverse();
+        let signal = report.signal();
+        Self {
+            hop_count: report.path_hop_count(),
+            route_hints,
+            trace_signal,
+            trace_truncated: trace.is_some_and(|trace| !trace.is_complete()),
+            rssi_dbm: signal.rssi_dbm(),
+            snr_centibels: signal.snr_centibels(),
+            accepted: report.accepted(),
+        }
+    }
+}
+
+/// How the acknowledgment that answers a ping came back, apart from the
+/// reception itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PingAnswer<'a> {
+    /// The hops the acknowledgment took, as
+    /// [`ReceivedPacketRef::hop_count`](umsh_mac::ReceivedPacketRef::hop_count)
+    /// counts them.
+    pub hop_count: Option<u8>,
+    /// The acknowledgment's trace, most recent hop first.
+    pub trace: Option<TraceRef<'a>>,
+    /// The Route Retry count of the attempt it acknowledged.
+    pub route_retry: u8,
+    /// Whether that attempt was the flooded Route Retry.
+    pub flooded: bool,
+    /// The Route Report that carried it, if one did.
+    #[cfg(feature = "route-report-requester")]
+    pub report: Option<RouteReport<'a>>,
 }
 
 impl PongMetadata {
@@ -225,23 +313,37 @@ impl PongMetadata {
         trace: Option<TraceRef<'_>>,
         via_route_retry: bool,
     ) -> Self {
+        Self::answered(
+            round_trip_ms,
+            rx,
+            PingAnswer {
+                hop_count,
+                trace,
+                route_retry: u8::from(via_route_retry),
+                ..PingAnswer::default()
+            },
+        )
+    }
+
+    /// The measurements of an acknowledgment that came back
+    /// `round_trip_ms` after the ping it answers, heard as `rx`, and as
+    /// `answer` says.
+    pub(crate) fn answered(round_trip_ms: u64, rx: &RxMetadata, answer: PingAnswer<'_>) -> Self {
+        let trace = answer.trace;
+        let (route_hints, trace_signal) = trace_parts(trace);
         Self {
             round_trip_ms,
-            hop_count,
-            route_hints: trace
-                .iter()
-                .flat_map(|trace| trace.entries().map(|entry| entry.hint))
-                .collect(),
-            trace_signal: trace
-                .filter(|trace| trace.has_signal())
-                .iter()
-                .flat_map(|trace| trace.entries().filter_map(|entry| entry.signal))
-                .collect(),
+            hop_count: answer.hop_count,
+            route_hints,
+            trace_signal,
             trace_truncated: trace.is_some_and(|trace| !trace.is_complete()),
             rssi_dbm: rx.rssi(),
             snr_centibels: rx.snr().map(|snr| snr.as_centibels()),
             lqi: rx.lqi().map(core::num::NonZeroU8::get),
-            via_route_retry,
+            via_route_retry: answer.route_retry != 0,
+            flooded: answer.flooded,
+            #[cfg(feature = "route-report-requester")]
+            forward: answer.report.as_ref().map(ForwardLeg::from_report),
         }
     }
 }
@@ -293,7 +395,7 @@ pub(crate) struct LocalNodeState {
     ack_received_handlers: Handlers<dyn FnMut(PublicKey, SendToken)>,
     ack_timeout_handlers: Handlers<dyn FnMut(PublicKey, SendToken)>,
     pfs_established_handlers: Handlers<dyn FnMut(PublicKey)>,
-    pfs_ended_handlers: Handlers<dyn FnMut(PublicKey)>,
+    pfs_ended_handlers: Handlers<dyn FnMut(PublicKey, PfsEndReason)>,
     pfs_failed_handlers: Handlers<dyn FnMut(PublicKey, PfsFailure)>,
     #[cfg(feature = "software-crypto")]
     pfs_records_changed_handlers: Handlers<dyn FnMut()>,
@@ -301,6 +403,10 @@ pub(crate) struct LocalNodeState {
     pong_metadata_handlers: Handlers<PongMetadataHandler>,
     ping_timeout_handlers: Handlers<dyn FnMut(PublicKey)>,
     pending_pings: Vec<PendingPing>,
+    /// Peers whose latest ping went unanswered. Whatever acknowledged us
+    /// before, such a peer may since have lost our key, so its pings name
+    /// this node in full until one is answered.
+    unanswered_pings: Vec<PublicKey>,
     peer_subscriptions: Vec<PeerSubscriptions>,
     identity_responder: Option<IdentityResponder>,
     /// The repeaters whose identities this node has seen, and whether it
@@ -352,6 +458,7 @@ impl LocalNodeState {
             pong_metadata_handlers: HandlerTable::default(),
             ping_timeout_handlers: HandlerTable::default(),
             pending_pings: Vec::new(),
+            unanswered_pings: Vec::new(),
             peer_subscriptions: Vec::new(),
             identity_responder: None,
             peer_repeaters: PeerRepeaterTable::new(),
@@ -452,6 +559,65 @@ pub enum PfsStatus {
     },
 }
 
+/// Where things stand with forward secrecy and one peer, as this node knows
+/// it; see [`LocalNode::pfs_view`].
+#[cfg(feature = "software-crypto")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PfsView {
+    /// The session held or being negotiated.
+    pub phase: PfsPhase,
+    /// A session this node lost to a reboot, or ended before the peer
+    /// acknowledged it, whose address it still answers to until it ends.
+    pub retired: Option<RetiredPfsView>,
+}
+
+/// The session with forward secrecy held with a peer, or being negotiated.
+#[cfg(feature = "software-crypto")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PfsPhase {
+    /// None.
+    #[default]
+    None,
+    /// This node asked for one and waits for the response.
+    Requested,
+    /// This node answered the peer's request and waits for the peer to
+    /// confirm it; nothing is sent under it yet.
+    Answered,
+    /// Established. A request to replace it may be waiting beside it.
+    Active {
+        /// What is left of it, in milliseconds.
+        remaining_ms: u64,
+        /// Whether this node asked for it, rather than the peer.
+        requested_here: bool,
+    },
+}
+
+/// A session this node lost to a reboot (see
+/// [`LocalNode::restore_pfs_session_records`]), or ended before the peer
+/// acknowledged its End, kept until it ends.
+#[cfg(feature = "software-crypto")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetiredPfsView {
+    /// What is left of it, in milliseconds.
+    pub remaining_ms: u64,
+}
+
+/// Why a session with forward secrecy ended, as reported to
+/// [`LocalNode::on_pfs_ended`]. A session this node ends itself is retired
+/// and reports [`Self::Retired`] once that ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PfsEndReason {
+    /// Its lifetime ran out.
+    Expired,
+    /// The peer ended it.
+    EndedByPeer,
+    /// Sends under it kept going undelivered.
+    Undelivered,
+    /// A retired session ended: the peer acknowledged this node's End, or
+    /// sent its own.
+    Retired,
+}
+
 #[cfg(feature = "software-crypto")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PfsLifecycle {
@@ -459,7 +625,7 @@ pub(crate) enum PfsLifecycle {
     /// A peer's request was answered; the session is established once the
     /// peer acknowledges the response or sends its first frame under it.
     Answered(PublicKey),
-    Ended(PublicKey),
+    Ended(PublicKey, PfsEndReason),
 }
 
 /// Why a local PFS negotiation step failed. Surfaced to applications via
@@ -485,10 +651,10 @@ pub enum PfsFailure {
 }
 
 #[cfg(feature = "software-crypto")]
-pub(crate) struct ChannelMembershipEntry {
-    pub channel: Channel,
-    /// Monotonically increasing per this (node, channel) pair.
-    /// Bumped on leave; BoundChannel snapshots this at creation.
+pub(crate) struct GroupMembershipEntry {
+    pub group: Group,
+    /// Monotonically increasing per this (node, group) pair.
+    /// Bumped on leave; BoundGroup snapshots this at creation.
     pub generation: u64,
     /// False after leave(); entry kept until re-joined or GC'd.
     pub active: bool,
@@ -498,7 +664,7 @@ impl NodeMembership {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "software-crypto")]
-            channels: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -508,8 +674,8 @@ impl NodeMembership {
 pub enum NodeError<M: MacBackend> {
     /// Underlying MAC-layer failure.
     Mac(crate::mac::MacBackendError<M::SendError, M::CapacityError>),
-    /// The node has left this channel since the handle was created.
-    ChannelLeft,
+    /// The node has left this group since the handle was created.
+    GroupLeft,
     /// The peer is not registered.
     PeerMissing,
     /// Control-payload encode failure.
@@ -534,11 +700,18 @@ pub enum NodeError<M: MacBackend> {
 }
 
 impl<M: MacBackend> NodeError<M> {
+    /// The MAC refused the frame because it does not fit. Sending the same
+    /// payload under the same options again cannot succeed.
+    pub fn frame_too_large(&self) -> bool {
+        use crate::mac::{MacBackendError, MacSendError};
+        matches!(self, NodeError::Mac(MacBackendError::Send(error)) if error.frame_too_large())
+    }
+
     /// Coarse classification of this error for surfacing PFS failures to
     /// applications (the concrete error type is generic over `M`, so callers
     /// that just want to report a failure use this instead).
     #[cfg(feature = "software-crypto")]
-    pub(crate) fn pfs_failure(&self) -> PfsFailure {
+    pub fn pfs_failure(&self) -> PfsFailure {
         use crate::mac::MacBackendError;
         match self {
             NodeError::Mac(MacBackendError::Capacity(_)) => PfsFailure::Capacity,
@@ -563,7 +736,7 @@ where
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Mac(e) => f.debug_tuple("Mac").field(e).finish(),
-            Self::ChannelLeft => f.write_str("ChannelLeft"),
+            Self::GroupLeft => f.write_str("GroupLeft"),
             Self::PeerMissing => f.write_str("PeerMissing"),
             Self::AppEncode(e) => f.debug_tuple("AppEncode").field(e).finish(),
             Self::RouteTooLong => f.write_str("RouteTooLong"),
@@ -601,11 +774,16 @@ impl<M: MacBackend> From<umsh_crypto::CryptoError> for NodeError<M> {
     }
 }
 
+/// The shortest gap between two unnarrowed [Identity
+/// Requests](LocalNode::request_identities). Each one draws an answer from
+/// every node in range.
+pub const DISCOVERY_COOLDOWN_MS: u64 = 40_000;
+
 /// Per-identity application handle.
 ///
-/// `LocalNode` owns its channel membership set via shared interior state.
+/// `LocalNode` owns its group membership set via shared interior state.
 /// Different `LocalNode` instances (for different identities) may join
-/// different channel sets.
+/// different sets of groups.
 /// What an [Identity Request](LocalNode::request_identities) asks of the
 /// nodes it reaches. Nothing set asks every one of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -622,7 +800,7 @@ pub struct LocalNode<M: MacBackend> {
     identity_id: LocalIdentityId,
     mac: M,
     dispatcher: Rc<RefCell<EventDispatcher>>,
-    #[allow(dead_code)] // Used by channel methods (software-crypto feature)
+    #[allow(dead_code)] // Used by group methods (software-crypto feature)
     membership: Rc<RefCell<NodeMembership>>,
     state: Rc<RefCell<LocalNodeState>>,
 }
@@ -670,6 +848,7 @@ impl<M: MacBackend> LocalNode<M> {
         let removed = self.mac.remove_peer(key).await;
         let mut state = self.state.borrow_mut();
         state.pending_pings.retain(|ping| ping.peer != *key);
+        state.unanswered_pings.retain(|peer| peer != key);
         state.peer_subscriptions.retain(|entry| entry.peer != *key);
         removed
     }
@@ -700,8 +879,12 @@ impl<M: MacBackend> LocalNode<M> {
     /// Send `payload` to `destination` as this node, the way
     /// [`Transport`] sends to a peer or to everyone in a scope, for a caller
     /// that holds the destination as data rather than as a joined
-    /// [`BoundChannel`]. A unicast destination must be a registered peer,
-    /// and a channel one a configured channel.
+    /// [`BoundGroup`]. A unicast destination must be a registered peer,
+    /// and a group destination must name a configured group.
+    ///
+    /// A unicast goes under the session with forward secrecy held with its
+    /// destination, if there is one, and then names its source by hint
+    /// whatever `options` say: both ends already hold the session's keys.
     #[cfg(feature = "software-crypto")]
     pub async fn send_to(
         &self,
@@ -713,17 +896,17 @@ impl<M: MacBackend> LocalNode<M> {
         match destination {
             SendDestination::Broadcast => self.send_all(payload, options).await,
             SendDestination::Unicast(to) => self.send(to, payload, options).await,
-            SendDestination::Multicast(channel) => {
+            SendDestination::Multicast(group) => {
                 let receipt = self
                     .mac
-                    .send_multicast(self.identity_id, channel, payload, options)
+                    .send_multicast(self.identity_id, group, payload, options)
                     .await?;
                 Ok(self.register_non_ack_send(self.identity_id, receipt))
             }
-            SendDestination::BlindUnicast { peer, channel } => {
+            SendDestination::GroupUnicast { peer, group } => {
                 let receipt = self
                     .mac
-                    .send_blind_unicast(self.identity_id, peer, channel, payload, options)
+                    .send_group_unicast(self.identity_id, peer, group, payload, options)
                     .await?;
                 Ok(self.register_ack_send(self.identity_id, receipt, options.ack_requested))
             }
@@ -759,12 +942,12 @@ impl<M: MacBackend> LocalNode<M> {
         self.mac.for_each_peer(f)
     }
 
-    /// Invoke `f` with the key of every channel registered in the MAC.
-    pub fn for_each_channel(
+    /// Invoke `f` with the key of every group registered in the MAC.
+    pub fn for_each_group(
         &self,
-        f: &mut dyn FnMut(&umsh_core::ChannelKey),
+        f: &mut dyn FnMut(&umsh_core::GroupKey),
     ) -> impl Future<Output = ()> {
-        self.mac.for_each_channel(f)
+        self.mac.for_each_group(f)
     }
 
     /// Invoke `f` for each peer with established crypto state, passing the
@@ -790,6 +973,24 @@ impl<M: MacBackend> LocalNode<M> {
     /// teaches a route again; the peer and its crypto state are untouched.
     pub fn clear_peer_route(&self, peer: &PublicKey) -> impl Future<Output = bool> {
         self.mac.clear_peer_route(peer)
+    }
+
+    /// Decline new acknowledgment-requested frames from senders
+    /// `admission` refuses; see [`umsh_mac::Mac::set_sender_admission`].
+    #[cfg(feature = "sender-admission")]
+    pub fn set_sender_admission(
+        &self,
+        admission: Option<&'static dyn umsh_mac::SenderAdmission>,
+    ) -> impl Future<Output = ()> {
+        self.mac.set_sender_admission(admission)
+    }
+
+    /// Take acknowledgment-requested MAC commands from `sender` for the next
+    /// `for_ms`, whatever the sender admission says: it is answering a
+    /// request of ours.
+    #[cfg(feature = "sender-admission")]
+    pub fn solicit(&self, sender: PublicKey, for_ms: u64) -> impl Future<Output = ()> {
+        self.mac.solicit(sender, for_ms)
     }
 
     /// Install a route learned before this MAC existed, returning whether
@@ -1031,7 +1232,7 @@ impl<M: MacBackend> LocalNode<M> {
             source_authenticated: packet.source_authenticated(),
             sender_authenticated: packet.sender_authenticated(),
             has_full_source: packet.has_full_source(),
-            channel: packet.channel().map(|c| *c.key),
+            group: packet.group().map(|info| *info.key),
             family: packet.packet_family(),
             filters,
             rssi: packet.rssi(),
@@ -1055,7 +1256,7 @@ impl<M: MacBackend> LocalNode<M> {
     pub async fn send_response_tracked(
         &self,
         to: &PublicKey,
-        channel: Option<ChannelKey>,
+        group: Option<GroupKey>,
         payload: &[u8],
         ack_mic: Option<[u8; 4]>,
     ) -> Result<SendProgressTicket, NodeError<M>> {
@@ -1065,7 +1266,7 @@ impl<M: MacBackend> LocalNode<M> {
             ..SendOptions::default()
         };
         let receipt = self
-            .send_response(to, channel, payload, options)
+            .send_response(to, group, payload, options)
             .await?
             .ok_or(NodeError::Untracked)?;
         Ok(self.register_non_ack_send(self.identity_id, receipt))
@@ -1078,11 +1279,11 @@ impl<M: MacBackend> LocalNode<M> {
 
     /// Send a response over the carriage its request arrived on.
     ///
-    /// A blind unicast conceals both endpoints from anyone without the channel
-    /// key, so an answer sent off the channel would name the pair the request
-    /// took care to hide. `channel` is `Some` only when the request was itself
-    /// a blind unicast—take it from the received packet's
-    /// [`channel`](crate::ReceivedPacketRef::channel).
+    /// A group unicast conceals both endpoints from anyone without the group
+    /// key, so an answer sent off the group would name the pair the request
+    /// took care to hide. `group` is `Some` only when the request was itself
+    /// a group unicast—take it from the received packet's
+    /// [`group`](crate::ReceivedPacketRef::group).
     ///
     /// The send is always a [reply](SendOptions::reply): anyone can earn one
     /// by asking, so its acknowledgment raises the asker's standing no
@@ -1091,16 +1292,16 @@ impl<M: MacBackend> LocalNode<M> {
     pub async fn send_response(
         &self,
         to: &PublicKey,
-        channel: Option<ChannelKey>,
+        group: Option<GroupKey>,
         payload: &[u8],
         options: SendOptions,
     ) -> Result<Option<umsh_mac::SendReceipt>, crate::MacBackendError<M::SendError, M::CapacityError>>
     {
         let options = options.as_reply();
-        match channel {
-            Some(channel) => {
+        match group {
+            Some(group) => {
                 self.mac
-                    .send_blind_unicast(self.identity_id, to, &channel, payload, &options)
+                    .send_group_unicast(self.identity_id, to, &group, payload, &options)
                     .await
             }
             None => {
@@ -1178,7 +1379,7 @@ impl<M: MacBackend> LocalNode<M> {
         // its place, so the unicast below has somewhere to go.
         let _ = self.mac.ensure_unproven_peer(&plan.to).await;
         let _ = self
-            .send_response(&plan.to, plan.channel, &plan.framed, options)
+            .send_response(&plan.to, plan.group, &plan.framed, options)
             .await;
     }
 
@@ -1366,7 +1567,7 @@ impl<M: MacBackend> LocalNode<M> {
     pub(crate) async fn answer_peer_repeaters_request(
         &self,
         to: PublicKey,
-        channel: Option<ChannelKey>,
+        group: Option<GroupKey>,
         request: &[u8],
         request_hops: Option<u8>,
     ) {
@@ -1400,7 +1601,6 @@ impl<M: MacBackend> LocalNode<M> {
 
         let mut next = start;
         for peer in peers.iter().skip(start) {
-            let regions: Vec<u8> = peer.regions.iter().flatten().copied().collect();
             let entry = crate::mac_command::PeerRepeaterEntry {
                 hint: &peer.hint,
                 name: peer.name.as_deref(),
@@ -1410,7 +1610,7 @@ impl<M: MacBackend> LocalNode<M> {
                 },
                 last_heard_min: peer.last_heard_min,
                 location: peer.location,
-                regions: &regions,
+                regions: peer.regions.as_flattened(),
             };
             // A single entry too large for a whole page would stall the
             // enumeration on it forever, so it is skipped rather than retried.
@@ -1470,7 +1670,7 @@ impl<M: MacBackend> LocalNode<M> {
             _ => options,
         };
         let sent = self
-            .send_response(&to, channel, &framed[..len + 1], options)
+            .send_response(&to, group, &framed[..len + 1], options)
             .await;
         if acknowledged && let Ok(receipt) = sent {
             let ticket = self.register_ack_send(self.identity_id, receipt, true);
@@ -1557,7 +1757,7 @@ impl<M: MacBackend> LocalNode<M> {
 
     fn add_pfs_ended_handler<F>(&self, handler: F) -> SubscriptionHandle
     where
-        F: FnMut(PublicKey) + 'static,
+        F: FnMut(PublicKey, PfsEndReason) + 'static,
     {
         self.state
             .borrow_mut()
@@ -1565,9 +1765,11 @@ impl<M: MacBackend> LocalNode<M> {
             .insert(Rc::new(RefCell::new(handler)))
     }
 
+    /// Subscribe to sessions with forward secrecy ending, for any peer: the
+    /// handler gets the peer's long-term key and why it ended.
     pub fn on_pfs_ended<F>(&self, handler: F) -> Subscription
     where
-        F: FnMut(PublicKey) + 'static,
+        F: FnMut(PublicKey, PfsEndReason) + 'static,
     {
         let handle = self.add_pfs_ended_handler(handler);
         let state = self.state.clone();
@@ -1709,12 +1911,30 @@ impl<M: MacBackend> LocalNode<M> {
         }
     }
 
+    /// Whether a ping to `peer` must name this node by its full key rather
+    /// than its hint. A peer that does not hold our key cannot resolve the
+    /// hint, so it drops the ping unanswered and the ping reads as a dead
+    /// path. Only an acknowledgment proves the peer holds the key, and an
+    /// unanswered ping since puts that proof in doubt.
+    pub(crate) async fn ping_needs_full_source(&self, peer: &PublicKey) -> bool {
+        if self.state.borrow().unanswered_pings.contains(peer) {
+            return true;
+        }
+        !self.mac.is_acknowledged_peer(peer).await
+    }
+
     /// Time out the ping `token` carries, which the MAC gave up on, so no
     /// answer is coming. Returns whether the send was a ping's.
     pub(crate) fn fail_ping(&self, token: SendToken) -> bool {
         let Some(ping) = self.take_ping_carried_by(token) else {
             return false;
         };
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.unanswered_pings.contains(&ping.peer) {
+                state.unanswered_pings.push(ping.peer);
+            }
+        }
         self.dispatch_ping_timeout(ping.peer);
         true
     }
@@ -1758,22 +1978,24 @@ impl<M: MacBackend> LocalNode<M> {
     /// handlers fire. Returns whether it did.
     ///
     /// `answered_ms` is when the acknowledgment was heard, on a frame heard
-    /// as `rx` that took `hop_count` hops and recorded `trace` on the way.
+    /// as `rx` that came back as `answer` says.
     pub(crate) fn resolve_ping(
         &self,
         token: SendToken,
         answered_ms: u64,
         rx: &RxMetadata,
-        hop_count: Option<u8>,
-        trace: Option<TraceRef<'_>>,
-        via_route_retry: bool,
+        answer: PingAnswer<'_>,
     ) -> bool {
         let Some(ping) = self.take_ping_carried_by(token) else {
             return false;
         };
         let from = ping.peer;
+        self.state
+            .borrow_mut()
+            .unanswered_pings
+            .retain(|peer| *peer != from);
         let rtt_ms = answered_ms.saturating_sub(ping.aired_ms);
-        let metadata = PongMetadata::from_path(rtt_ms, rx, hop_count, trace, via_route_retry);
+        let metadata = PongMetadata::answered(rtt_ms, rx, answer);
         self.each_handler(
             |state| Some(&state.find_peer_subscriptions(from)?.pong_handlers),
             |h| h(rtt_ms),
@@ -1794,6 +2016,10 @@ impl<M: MacBackend> LocalNode<M> {
         self.each_handler(|state| Some(&state.ping_timeout_handlers), |h| h(peer));
     }
 
+    /// Ask `peer` for a session with forward secrecy lasting
+    /// `duration_minutes`. The request names this node by hint, whatever
+    /// `options` say: only a peer that holds this node as a contact grants
+    /// one.
     #[cfg(feature = "software-crypto")]
     pub async fn request_pfs(
         &self,
@@ -1815,7 +2041,9 @@ impl<M: MacBackend> LocalNode<M> {
     }
 
     /// End the session with forward secrecy held with `peer`, or the
-    /// retired one this node lost to a reboot, and tell them.
+    /// retired one kept for them, and tell them. A session held is retired
+    /// until they acknowledge the End, which names this node by hint
+    /// whatever `options` say.
     #[cfg(feature = "software-crypto")]
     pub async fn end_pfs(
         &self,
@@ -1906,6 +2134,9 @@ impl<M: MacBackend> LocalNode<M> {
     /// alone even while one is held. Fails with
     /// [`NodeError::PfsSessionMissing`] when a session is wanted and none
     /// is held: it never goes without one.
+    ///
+    /// A send under a session names its source by hint, whatever `options`
+    /// say: both ends already hold the session's keys.
     #[cfg(feature = "software-crypto")]
     pub async fn send_with_secrecy(
         &self,
@@ -1925,8 +2156,9 @@ impl<M: MacBackend> LocalNode<M> {
     }
 
     /// Sends `payload` to `to` from the session identity `route` names, to
-    /// the peer's ephemeral key, with a [`pfs::PFS_MIC_SIZE`] MIC; or
-    /// without one from this node's own, as `options` ask.
+    /// the peer's ephemeral key, with a [`pfs::PFS_MIC_SIZE`] MIC and its
+    /// source named by hint; or without one from this node's own, as
+    /// `options` ask.
     #[cfg(feature = "software-crypto")]
     async fn send_via(
         &self,
@@ -1937,8 +2169,11 @@ impl<M: MacBackend> LocalNode<M> {
     ) -> Result<SendProgressTicket, NodeError<M>> {
         let (identity, receipt) = match route {
             Some((local_id, peer_ephemeral)) => {
+                // Both ends of an active session hold each other's
+                // ephemeral keys, so a full source would buy nothing.
                 let options = SendOptions {
                     mic_size: pfs::PFS_MIC_SIZE,
+                    full_source: false,
                     ..options.clone()
                 };
                 (
@@ -1956,6 +2191,22 @@ impl<M: MacBackend> LocalNode<M> {
             ),
         };
         Ok(self.register_ack_send(identity, receipt, options.ack_requested))
+    }
+
+    /// Where things stand with forward secrecy and `peer`, as this node
+    /// knows it: the session held or being negotiated, and any retired one.
+    #[cfg(feature = "software-crypto")]
+    pub async fn pfs_view(&self, peer: &PublicKey) -> PfsView {
+        let now_ms = self.mac.now_ms().await;
+        self.state.borrow().pfs.view(peer, now_ms)
+    }
+
+    /// [`Self::pfs_view`] for every peer with a session held, being
+    /// negotiated or retired.
+    #[cfg(feature = "software-crypto")]
+    pub async fn pfs_views(&self) -> alloc::vec::Vec<(PublicKey, PfsView)> {
+        let now_ms = self.mac.now_ms().await;
+        self.state.borrow().pfs.views(now_ms)
     }
 
     #[cfg(feature = "software-crypto")]
@@ -2044,19 +2295,36 @@ impl<M: MacBackend> LocalNode<M> {
         self.state.borrow().pfs.undelivered_sessions()
     }
 
-    /// Join a channel. Registers the channel key in the MAC if this is
-    /// the first node to join it. Returns the bound channel handle.
+    /// Hold at most `sessions` sessions with forward secrecy at once,
+    /// [`DEFAULT_MAX_PFS_SESSIONS`](crate::DEFAULT_MAX_PFS_SESSIONS)
+    /// unless set. Each takes an identity slot in the MAC, so the MAC
+    /// needs room for this many beside the node's own identity and any
+    /// Meet session. Sessions already held are kept.
     #[cfg(feature = "software-crypto")]
-    pub async fn join(&self, channel: &Channel) -> Result<BoundChannel<M>, NodeError<M>> {
+    pub fn set_max_pfs_sessions(&self, sessions: usize) {
+        self.state.borrow_mut().pfs.set_max_sessions(sessions);
+    }
+
+    /// How many retired sessions this node gave up early for want of
+    /// room.
+    #[cfg(feature = "software-crypto")]
+    pub fn pfs_evicted_retired(&self) -> u32 {
+        self.state.borrow().pfs.evicted_retired()
+    }
+
+    /// Join a group. Registers the group key in the MAC if this is
+    /// the first node to join it. Returns the bound group handle.
+    #[cfg(feature = "software-crypto")]
+    pub async fn join(&self, group: &Group) -> Result<BoundGroup<M>, NodeError<M>> {
         // Check if already joined.
         {
             let membership = self.membership.borrow_mut();
-            if let Some(entry) = membership.channels.iter().find(|e| e.channel == *channel)
+            if let Some(entry) = membership.groups.iter().find(|e| e.group == *group)
                 && entry.active
             {
-                return Ok(BoundChannel {
+                return Ok(BoundGroup {
                     node: self.clone(),
-                    channel: entry.channel.clone(),
+                    group: entry.group.clone(),
                     join_generation: entry.generation,
                 });
             }
@@ -2065,84 +2333,80 @@ impl<M: MacBackend> LocalNode<M> {
         // Either new or re-joining after a leave. Both register with the MAC:
         // `leave` unregisters the key, so a dormant entry has no MAC state to
         // reuse.
-        self.mac.add_private_channel(*channel.key()).await?;
+        self.mac.add_private_group(*group.key()).await?;
         let mut membership = self.membership.borrow_mut();
 
-        if let Some(entry) = membership
-            .channels
-            .iter_mut()
-            .find(|e| e.channel == *channel)
-        {
+        if let Some(entry) = membership.groups.iter_mut().find(|e| e.group == *group) {
             entry.active = true;
             entry.generation = entry.generation.wrapping_add(1);
-            return Ok(BoundChannel {
+            return Ok(BoundGroup {
                 node: self.clone(),
-                channel: entry.channel.clone(),
+                group: entry.group.clone(),
                 join_generation: entry.generation,
             });
         }
 
         let generation = 0;
-        membership.channels.push(ChannelMembershipEntry {
-            channel: channel.clone(),
+        membership.groups.push(GroupMembershipEntry {
+            group: group.clone(),
             generation,
             active: true,
         });
 
-        Ok(BoundChannel {
+        Ok(BoundGroup {
             node: self.clone(),
-            channel: channel.clone(),
+            group: group.clone(),
             join_generation: generation,
         })
     }
 
-    /// Leave a channel. Marks the membership entry inactive, bumps that
-    /// entry's generation counter, and unregisters the channel key from the
+    /// Leave a group. Marks the membership entry inactive, bumps that
+    /// entry's generation counter, and unregisters the group key from the
     /// MAC so inbound traffic on it is no longer decrypted.
     #[cfg(feature = "software-crypto")]
-    pub async fn leave(&self, channel: &Channel) -> Result<(), NodeError<M>> {
+    pub async fn leave(&self, group: &Group) -> Result<(), NodeError<M>> {
         {
             let mut membership = self.membership.borrow_mut();
             let Some(entry) = membership
-                .channels
+                .groups
                 .iter_mut()
-                .find(|e| e.channel == *channel && e.active)
+                .find(|e| e.group == *group && e.active)
             else {
                 return Ok(());
             };
             entry.active = false;
             entry.generation = entry.generation.wrapping_add(1);
         }
-        self.mac.remove_channel(channel.key()).await;
+        self.mac.remove_group(group.key()).await;
         Ok(())
     }
 
-    /// Get a handle to an already-joined channel.
+    /// Get a handle to an already-joined group.
     #[cfg(feature = "software-crypto")]
-    pub fn bound_channel(&self, channel: &Channel) -> Option<BoundChannel<M>> {
+    pub fn bound_group(&self, group: &Group) -> Option<BoundGroup<M>> {
         let membership = self.membership.borrow();
         membership
-            .channels
+            .groups
             .iter()
-            .find(|e| e.channel == *channel && e.active)
-            .map(|entry| BoundChannel {
+            .find(|e| e.group == *group && e.active)
+            .map(|entry| BoundGroup {
                 node: self.clone(),
-                channel: entry.channel.clone(),
+                group: entry.group.clone(),
                 join_generation: entry.generation,
             })
     }
 
-    /// List all joined channels.
+    /// List all joined groups.
     #[cfg(feature = "software-crypto")]
-    pub fn bound_channels(&self) -> Vec<BoundChannel<M>> {
+    pub fn bound_groups(&self) -> Vec<BoundGroup<M>> {
         let membership = self.membership.borrow();
         membership
-            .channels
+            .groups
             .iter()
             .filter(|e| e.active)
-            .map(|entry| BoundChannel {
+            .map(|entry| BoundGroup {
                 node: self.clone(),
-                channel: entry.channel.clone(),
+                group: entry.group.clone(),
                 join_generation: entry.generation,
             })
             .collect()
@@ -2168,7 +2432,7 @@ impl<M: MacBackend> LocalNode<M> {
                     .register_ticket(token, !ack_requested);
                 SendProgressTicket::new(token, state)
             }
-            // Unicast/blind-unicast without ACK requested—no tracking.
+            // Unicast/group-unicast without ACK requested—no tracking.
             None => SendProgressTicket::fire_and_forget(),
         }
     }
@@ -2344,11 +2608,17 @@ impl<M: MacBackend> LocalNode<M> {
     /// Send one Meet frame from the session identity: ack-requested and not
     /// flooded to `to`, or as a broadcast with the full source when `to` is
     /// `None`.
+    ///
+    /// `last` marks the session's last frame to `to`, such as an End
+    /// refusing a Request. A destination the session has not reached yet is
+    /// then registered only transiently, with no slot held for the
+    /// session's life, so answering many keys never pins the peer table.
     #[cfg(feature = "software-crypto")]
     pub async fn send_meet(
         &self,
         to: Option<&PublicKey>,
         frame: &[u8],
+        last: bool,
     ) -> Result<SendProgressTicket, NodeError<M>> {
         let id = self.meet_identity().ok_or(NodeError::MeetClosed)?;
         let options = SendOptions::default().no_flood().with_full_source();
@@ -2363,7 +2633,13 @@ impl<M: MacBackend> LocalNode<M> {
             .as_ref()
             .is_some_and(|slot| slot.peers.contains(peer));
         if !reached {
-            self.hold_meet_peer(id, peer).await?;
+            if last {
+                if !self.mac.ensure_transient_peer(peer).await {
+                    return Err(NodeError::PeerMissing);
+                }
+            } else {
+                self.hold_meet_peer(id, peer).await?;
+            }
         }
         let receipt = self
             .mac
@@ -2423,7 +2699,7 @@ impl<M: MacBackend> LocalNode<M> {
                 // A repeat, an end that crossed this node's own, or one
                 // older than the session held ends nothing.
                 let ended = pfs::accept_end(&self.state, &self.mac, from, carriage).await;
-                Ok(ended.map(PfsLifecycle::Ended))
+                Ok(ended.map(|(peer, reason)| PfsLifecycle::Ended(peer, reason)))
             }
             _ => Ok(None),
         }
@@ -2587,7 +2863,7 @@ impl<M: MacBackend> LocalNode<M> {
     }
 
     #[cfg(feature = "software-crypto")]
-    pub(crate) fn dispatch_pfs_ended(&self, peer: PublicKey) {
+    pub(crate) fn dispatch_pfs_ended(&self, peer: PublicKey, reason: PfsEndReason) {
         let peer = canonical_peer(&self.state.borrow(), peer);
         self.each_handler(
             |state| Some(&state.find_peer_subscriptions(peer)?.pfs_ended_handlers),
@@ -2595,7 +2871,7 @@ impl<M: MacBackend> LocalNode<M> {
         );
         self.each_handler(
             |state| Some(&state.pfs_ended_handlers),
-            |handler| handler(peer),
+            |handler| handler(peer, reason),
         );
     }
 
@@ -2620,11 +2896,12 @@ impl<M: MacBackend> LocalNode<M> {
         table: impl Fn(&LocalNodeState) -> Option<&Handlers<F>>,
         mut call: impl FnMut(&mut F) -> bool,
     ) -> bool {
-        let Some(handlers) = table(&self.state.borrow()).map(HandlerTable::snapshot) else {
+        let Some(handlers) = table(&self.state.borrow()).and_then(HandlerTable::snapshot) else {
             return false;
         };
-        for (handle, handler) in handlers {
-            if !table(&self.state.borrow()).is_some_and(|table| table.holds(handle, &handler)) {
+        for (index, slot) in handlers.iter().enumerate() {
+            let Some(handler) = slot else { continue };
+            if !table(&self.state.borrow()).is_some_and(|table| table.holds(index, handler)) {
                 continue;
             }
             let Ok(mut handler) = handler.try_borrow_mut() else {
@@ -2728,36 +3005,36 @@ impl<M: MacBackend> Transport for LocalNode<M> {
     }
 }
 
-/// A channel bound to a specific `LocalNode`. Implements `Transport`.
+/// A group bound to a specific `LocalNode`. Implements `Transport`.
 ///
-/// Holds a snapshot of the per-channel membership generation at creation
-/// time. If the node leaves this channel, operations return
-/// `NodeError::ChannelLeft`.
+/// Holds a snapshot of the per-group membership generation at creation
+/// time. If the node leaves this group, operations return
+/// `NodeError::GroupLeft`.
 #[cfg(feature = "software-crypto")]
 #[derive(Clone)]
-pub struct BoundChannel<M: MacBackend> {
+pub struct BoundGroup<M: MacBackend> {
     node: LocalNode<M>,
-    channel: Channel,
+    group: Group,
     join_generation: u64,
 }
 
 #[cfg(feature = "software-crypto")]
-impl<M: MacBackend> BoundChannel<M> {
-    /// The underlying channel descriptor.
-    pub fn channel(&self) -> &Channel {
-        &self.channel
+impl<M: MacBackend> BoundGroup<M> {
+    /// The underlying group descriptor.
+    pub fn group(&self) -> &Group {
+        &self.group
     }
 
-    /// True if the node is still a member of this channel.
+    /// True if the node is still a member of this group.
     pub fn is_active(&self) -> bool {
         let membership = self.node.membership.borrow();
         membership
-            .channels
+            .groups
             .iter()
-            .any(|e| e.channel == self.channel && e.active && e.generation == self.join_generation)
+            .any(|e| e.group == self.group && e.active && e.generation == self.join_generation)
     }
 
-    /// Create a peer connection through this channel.
+    /// Create a peer connection through this group.
     pub fn peer(&self, key: PublicKey) -> PeerConnection<Self> {
         PeerConnection::new(self.clone(), key)
     }
@@ -2767,26 +3044,28 @@ impl<M: MacBackend> BoundChannel<M> {
         if self.is_active() {
             Ok(())
         } else {
-            Err(NodeError::ChannelLeft)
+            Err(NodeError::GroupLeft)
         }
     }
 
-    /// Return the owning local node for this bound channel.
+    /// Return the owning local node for this bound group.
     pub fn node(&self) -> &LocalNode<M> {
         &self.node
     }
 }
 
 #[cfg(feature = "software-crypto")]
-impl<M: MacBackend> BoundChannel<M> {
-    /// Ask the channel for the identity of the member whose hint is
+impl<M: MacBackend> BoundGroup<M> {
+    /// Ask the group for the identity of the member whose hint is
     /// `hint`: an Identity Request (command 1) filtered by the hint, as one
     /// multicast, with a random NONCE for the member to echo.
     ///
+    /// The request always names this node by its full key, whatever
+    /// `options` say: a member that has never stored it could not seal its
+    /// answer.
+    ///
     /// The response arrives asynchronously as a `PayloadType::NodeIdentity`
     /// frame on the normal receive path, not as the return value here.
-    /// `options` should carry the full source key, so the member can answer
-    /// with a unicast.
     pub async fn request_identity(
         &self,
         hint: &NodeHint,
@@ -2804,15 +3083,16 @@ impl<M: MacBackend> BoundChannel<M> {
         let mut buf = [0u8; 128];
         buf[0] = umsh_core::PayloadType::MacCommand as u8;
         let n = crate::mac_command::encode(&cmd, &mut buf[1..])? + 1;
-        self.send_all(&buf[..n], options).await
+        self.send_all(&buf[..n], &options.clone().with_full_source())
+            .await
     }
 }
 
 #[cfg(feature = "software-crypto")]
-impl<M: MacBackend> crate::transport::sealed::Sealed for BoundChannel<M> {}
+impl<M: MacBackend> crate::transport::sealed::Sealed for BoundGroup<M> {}
 
 #[cfg(feature = "software-crypto")]
-impl<M: MacBackend> crate::transport::NodeAccess for BoundChannel<M> {
+impl<M: MacBackend> crate::transport::NodeAccess for BoundGroup<M> {
     type Backend = M;
 
     fn local_node(&self) -> &LocalNode<M> {
@@ -2821,7 +3101,7 @@ impl<M: MacBackend> crate::transport::NodeAccess for BoundChannel<M> {
 }
 
 #[cfg(feature = "software-crypto")]
-impl<M: MacBackend> Transport for BoundChannel<M> {
+impl<M: MacBackend> Transport for BoundGroup<M> {
     type Error = NodeError<M>;
 
     async fn send(
@@ -2834,10 +3114,10 @@ impl<M: MacBackend> Transport for BoundChannel<M> {
         let receipt = self
             .node
             .mac
-            .send_blind_unicast(
+            .send_group_unicast(
                 self.node.identity_id,
                 to,
-                self.channel.key(),
+                self.group.key(),
                 payload,
                 options,
             )
@@ -2856,7 +3136,7 @@ impl<M: MacBackend> Transport for BoundChannel<M> {
         let receipt = self
             .node
             .mac
-            .send_multicast(self.node.identity_id, self.channel.key(), payload, options)
+            .send_multicast(self.node.identity_id, self.group.key(), payload, options)
             .await?;
         Ok(self
             .node

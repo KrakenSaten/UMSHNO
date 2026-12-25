@@ -4,7 +4,7 @@
 //! derived from it: decoded identities, rendered hints, and the peer a
 //! hint names. Nothing copied is renamed, so no mapping can drift from the
 //! store's. The conversation records list their fields instead, because
-//! they replace the row they embed (the node, the channel ID) with its
+//! they replace the row they embed (the node, the group record ID) with its
 //! mapped record; their mapping destructures the stored record whole.
 //! Display text (names and their fallbacks, labels) is native.
 
@@ -13,11 +13,10 @@ use crate::RepeaterHintRecord;
 use crate::meet::MobileMeetStateRecord;
 use crate::radio_driver::MobileRadioStateRecord;
 use crate::store::{
-    MobileStoredChannelRecord, MobileStoredChatMessageRecord,
-    MobileStoredConversationPreviewRecord, MobileStoredNodeRecord,
-    MobileStoredPeerRepeaterEntryRecord,
+    MobileStoredChatMessageRecord, MobileStoredConversationPreviewRecord, MobileStoredGroupRecord,
+    MobileStoredNodeRecord, MobileStoredPeerRepeaterEntryRecord,
 };
-use crate::{ChannelPreviewRecord, NodeIdentityRecord, PublicIdentityRecord};
+use crate::{GroupPreviewRecord, NodeIdentityRecord, PublicIdentityRecord};
 
 /// Where a core is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -67,6 +66,8 @@ pub struct MobileAppStatusRecord {
     pub radio: Option<MobileRadioStateRecord>,
     /// Addresses whose conversations run with forward secrecy now.
     pub forward_secret_conversations: Vec<String>,
+    /// Each peer's session with forward secrecy, as this phone knows it.
+    pub pfs_sessions: Vec<crate::MobilePfsSessionRecord>,
     /// The meet's state; `None` while closed.
     pub meet: Option<MobileMeetStateRecord>,
     /// Whether claimed radios are being revoked now.
@@ -88,12 +89,14 @@ pub struct MobileAppChangesRecord {
     /// Read the peers again, and the conversation lists too: each direct
     /// conversation carries its peer whole.
     pub peers_changed: bool,
-    /// Read the channels again, and the conversation lists too: each
-    /// channel conversation carries its channel whole.
-    pub channels_changed: bool,
+    /// Read the groups again, and the conversation lists too: each
+    /// group conversation carries its group whole.
+    pub groups_changed: bool,
     pub conversations_changed: bool,
     /// The whole list, when it changed.
     pub forward_secret_conversations: Option<Vec<String>>,
+    /// The whole list, when any changed.
+    pub pfs_sessions: Option<Vec<crate::MobilePfsSessionRecord>>,
     /// Conversations whose transcripts changed. Read again the ones shown.
     pub transcripts: Vec<String>,
     /// Any transcript may have changed.
@@ -129,8 +132,8 @@ pub enum MobileNotificationEventRecord {
     /// One arrival in a conversation.
     Message {
         conversation: String,
-        /// The channel, for a channel conversation.
-        channel_id: Option<String>,
+        /// The group record ID, for a group conversation.
+        group_record_id: Option<String>,
         sender_address: Option<String>,
         /// The name the sender attached; unverified.
         sender_handle: Option<String>,
@@ -146,13 +149,13 @@ pub enum MobileNotificationEventRecord {
     /// Several arrivals in one conversation.
     Summary {
         conversation: String,
-        channel_id: Option<String>,
+        group_record_id: Option<String>,
         count: u32,
     },
     /// A message of this phone's was given up on.
     DeliveryFailure {
         conversation: String,
-        channel_id: Option<String>,
+        group_record_id: Option<String>,
         body: String,
         /// It never went out where the peer could read it, rather than
         /// going out and drawing no acknowledgment.
@@ -160,6 +163,10 @@ pub enum MobileNotificationEventRecord {
     },
     /// A peer the user is watching for was heard.
     PeerHeard { address: String },
+    /// A message request opened. `count` is how many requests hold unread
+    /// messages. Raised at most once in ten minutes, and never for a
+    /// request already open.
+    Requests { count: u32 },
 }
 
 /// What a reaction was, and what it was on.
@@ -183,7 +190,7 @@ impl MobileAppChangesRecord {
     pub(super) fn every_list() -> Self {
         Self {
             peers_changed: true,
-            channels_changed: true,
+            groups_changed: true,
             conversations_changed: true,
             all_transcripts: true,
             claimed_radios_changed: true,
@@ -197,9 +204,10 @@ impl MobileAppChangesRecord {
             lifecycle,
             radio,
             peers_changed,
-            channels_changed,
+            groups_changed,
             conversations_changed,
             forward_secret_conversations,
+            pfs_sessions,
             transcripts,
             all_transcripts,
             notifications,
@@ -219,10 +227,13 @@ impl MobileAppChangesRecord {
             self.radio = radio;
         }
         self.peers_changed |= peers_changed;
-        self.channels_changed |= channels_changed;
+        self.groups_changed |= groups_changed;
         self.conversations_changed |= conversations_changed;
         if forward_secret_conversations.is_some() {
             self.forward_secret_conversations = forward_secret_conversations;
+        }
+        if pfs_sessions.is_some() {
+            self.pfs_sessions = pfs_sessions;
         }
         self.all_transcripts |= all_transcripts;
         for address in transcripts {
@@ -299,11 +310,11 @@ pub enum MobileRepeaterEvidence {
     No,
 }
 
-/// A channel, with the address its conversation is kept under.
+/// A group, with the address its conversation is kept under.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct MobileAppChannelRecord {
-    pub stored: MobileStoredChannelRecord,
-    /// `None` when the channel has no conversation row.
+pub struct MobileAppGroupRecord {
+    pub stored: MobileStoredGroupRecord,
+    /// `None` when the group has no conversation row.
     pub conversation_address: Option<String>,
 }
 
@@ -331,20 +342,20 @@ pub struct MobileAppDirectConversationRecord {
     pub unread_count: i64,
 }
 
-/// A joined channel's group conversation.
+/// A joined group's chat.
 ///
 /// Instants are Unix milliseconds.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct MobileAppChannelConversationRecord {
+pub struct MobileAppGroupConversationRecord {
     pub id: i64,
-    pub channel: MobileStoredChannelRecord,
+    pub group: MobileStoredGroupRecord,
     pub conversation_address: String,
     pub draft_text: String,
     pub last_read_at_ms: i64,
     pub created_at_ms: i64,
     pub last_message: Option<MobileAppPreviewRecord>,
     pub unread_count: i64,
-    /// The channel is `EMERGENCY` and its warning has not been agreed to
+    /// The group is `EMERGENCY` and its warning has not been agreed to
     /// under this owner: every transmission here is refused until it is.
     #[uniffi(default)]
     pub needs_emergency_agreement: bool,
@@ -404,7 +415,8 @@ pub struct MobileAppMessageRecord {
     /// for a body with nothing in it.
     pub reactions: Vec<Option<MobileReaction>>,
     /// Until when a message of ours, not deleted, may be edited or resent
-    /// in place; `None` for any other.
+    /// in place, or one that came in part may be asked for the rest of;
+    /// `None` for any other.
     pub revise_until_ms: Option<i64>,
     /// What the row offers now. Read again once `revise_until_ms` passes.
     #[uniffi(default)]
@@ -451,14 +463,14 @@ pub struct MobileAppStateRecord {
     /// Store order. `None` in a conversations-only answer, which leaves
     /// whatever was last read in place.
     pub peers: Option<Vec<MobileAppPeerRecord>>,
-    /// The built-in channels first, `Public` then `EMERGENCY`; every other
-    /// channel after them, oldest first.
-    pub channels: Vec<MobileAppChannelRecord>,
+    /// The built-in groups first, `Public` then `EMERGENCY`; every other
+    /// group after them, oldest first.
+    pub groups: Vec<MobileAppGroupRecord>,
     /// Most recent first. A conversation whose peer's address does not
     /// decode is left out.
     pub direct_conversations: Vec<MobileAppDirectConversationRecord>,
-    /// Most recent first; only those of joined channels.
-    pub channel_conversations: Vec<MobileAppChannelConversationRecord>,
+    /// Most recent first; only those of joined groups.
+    pub group_conversations: Vec<MobileAppGroupConversationRecord>,
     /// `None` in a conversations-only answer.
     pub neighbor_reports: Option<Vec<MobileAppNeighborReportRecord>>,
     /// The name the owner advertises, when it set one.
@@ -527,20 +539,20 @@ pub struct MobileMapNodeRecord {
     pub attributable: bool,
 }
 
-/// A channel just joined.
+/// A group just joined.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct MobileAppJoinedChannelRecord {
-    pub channel_id: String,
-    /// The channel's conversation, when the join opened it.
+pub struct MobileAppJoinedGroupRecord {
+    pub group_record_id: String,
+    /// The group's conversation, when the join opened it.
     pub conversation_address: Option<String>,
 }
 
-/// A channel about to be joined.
+/// A group about to be joined.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct MobileAppChannelPreviewRecord {
-    pub preview: ChannelPreviewRecord,
-    /// The stored channel with the same key, when there is one.
-    pub existing: Option<MobileStoredChannelRecord>,
-    /// Another stored channel called what this one is called, ignoring case.
-    pub name_conflict: Option<MobileStoredChannelRecord>,
+pub struct MobileAppGroupPreviewRecord {
+    pub preview: GroupPreviewRecord,
+    /// The stored group with the same key, when there is one.
+    pub existing: Option<MobileStoredGroupRecord>,
+    /// Another stored group called what this one is called, ignoring case.
+    pub name_conflict: Option<MobileStoredGroupRecord>,
 }

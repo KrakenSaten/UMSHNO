@@ -124,9 +124,14 @@ mod defmt_logger {
     defmt::timestamp!("{=u32}", 0u32);
 }
 
-#[cfg(all(feature = "ulcp-uart", not(feature = "board-xiao-nrf52")))]
+// Image checks only: a host `cargo doc --all-features` turns every feature on.
+#[cfg(all(
+    target_os = "none",
+    feature = "ulcp-uart",
+    not(feature = "board-xiao-nrf52")
+))]
 compile_error!("`ulcp-uart` is wired for the XIAO nRF52840 kit's D6 and D7 alone");
-#[cfg(all(feature = "ulcp-uart", feature = "ulcp-i2c"))]
+#[cfg(all(target_os = "none", feature = "ulcp-uart", feature = "ulcp-i2c"))]
 compile_error!(
     "`ulcp-uart` takes D6 and D7, the header I2C bus: build with `--no-default-features`"
 );
@@ -354,10 +359,10 @@ mod firmware {
     use umsh_ux_tracker::button::ButtonTimings;
     #[cfg(feature = "t1000e")]
     use umsh_ux_tracker::buzzer::melodies as buzzer_melodies;
-    #[cfg(feature = "t1000e")]
-    use umsh_ux_tracker::led::T1000eLedEngine;
     #[cfg(not(feature = "t1000e"))]
     use umsh_ux_tracker::led::{LedEngine, LedTimings};
+    #[cfg(feature = "t1000e")]
+    use umsh_ux_tracker::led::{PairingIndication, T1000eLedEngine};
     // A second, attention LED plays the same sequences from the generic
     // engine.
     #[cfg(any(feature = "t1000e", feature = "attention-led"))]
@@ -509,10 +514,53 @@ mod firmware {
 
     const TX_PREAMBLE_SYMBOLS: u16 = 32;
 
-    fn session_config() -> SessionConfig {
+    /// Why this boot started, as the session reports it: the classified
+    /// code for `PROP_LAST_STATUS` and `PROP_RESET_REASON`, the raw
+    /// `RESETREAS` as text after it, and the previous boot's panic message
+    /// for `PROP_PANIC_MESSAGE` (empty when it recorded none).
+    #[derive(Clone, Copy)]
+    struct BootRecord {
+        status: Status,
+        detail: &'static str,
+        panic: &'static str,
+    }
+
+    /// `RESETREAS` as text, `0x00000006 DOG SREQ`: every cause the
+    /// register latched, where the classification keeps only the first
+    /// that matches. No bits set is a power-on or brownout reset, which
+    /// this part does not tell apart.
+    fn reset_detail(resetreas: u32) -> &'static str {
+        use core::fmt::Write as _;
+        const BITS: [(u32, &str); 9] = [
+            (0, "RESETPIN"),
+            (1, "DOG"),
+            (2, "SREQ"),
+            (3, "LOCKUP"),
+            (16, "OFF"),
+            (17, "LPCOMP"),
+            (18, "DIF"),
+            (19, "NFC"),
+            (20, "VBUS"),
+        ];
+        static DETAIL: StaticCell<heapless09::String<64>> = StaticCell::new();
+        let detail = DETAIL.init(heapless09::String::new());
+        let _ = write!(detail, "{resetreas:#010x}");
+        for (bit, name) in BITS {
+            if resetreas & (1 << bit) != 0 {
+                let _ = write!(detail, " {name}");
+            }
+        }
+        detail.as_str()
+    }
+
+    fn session_config(boot: BootRecord) -> SessionConfig {
         SessionConfig {
             dev_version: DEV_VERSION,
             dev_model: Some(DEV_MODEL),
+            reset_detail: Some(boot.detail),
+            // The panic handler always records into the slot, so an empty
+            // message is a real "nothing recorded".
+            panic_message: Some(boot.panic),
             default_device_name: default_device_name(),
             mtu: MAX_PAYLOAD as u16,
             tx_preamble_symbols: TX_PREAMBLE_SYMBOLS,
@@ -605,13 +653,16 @@ mod firmware {
             messaging: false,
             // A real MAC runs behind every session here.
             mac_node: true,
-            meshcore_forwarder: cfg!(feature = "meshcore-forwarder"),
-            lan_bearer: umsh_ulcp_device::LanBearerRole::None,
+            #[cfg(feature = "meshcore-forwarder")]
+            meshcore_forwarder: true,
+            #[cfg(not(feature = "meshcore-forwarder"))]
+            meshcore_forwarder: Default::default(),
+            lan_bearer: Default::default(),
             // No nRF52840 board has a Wi-Fi radio or a stack of its own,
             // so neither capability is advertised and none of those
             // properties exists.
-            wifi: None,
-            ip: None,
+            wifi: Default::default(),
+            ip: Default::default(),
             bridge_client: false,
             stats: Some(&STATS),
             #[cfg(feature = "ulcp-i2c")]
@@ -735,10 +786,10 @@ mod firmware {
                 while address < page + ble_store::PAGE_SIZE {
                     let mut bytes = [0u8; ble_store::SLOT_SIZE];
                     if flash.read(address, &mut bytes).is_ok() {
-                        if Snapshot::decode(&bytes).is_some() {
+                        if let Some(candidate) = Snapshot::decode(&bytes) {
                             valid_records = valid_records.saturating_add(1);
+                            ble_store::consider_decoded(&mut latest, address, candidate);
                         }
-                        latest = ble_store::consider_snapshot(latest, address, &bytes);
                     } else {
                         read_failures = read_failures.saturating_add(1);
                     }
@@ -980,19 +1031,24 @@ mod firmware {
     }
 
     /// Mount the counter journal and load the persisted map.
-    async fn mount_node_counters(
+    fn mount_node_counters(
         counters: &'static NodeCountersMutex,
         flash: &'static SharedFlash,
-    ) {
-        umsh_ulcp_runtime::node_counters::mount(counters, flash, proto_store::COUNTER_PAGE0).await
+    ) -> impl core::future::Future<Output = ()> {
+        umsh_ulcp_runtime::node_counters::mount(counters, flash, proto_store::COUNTER_PAGE0)
     }
 
-    async fn prune_stale_tx_counters(counters: &'static NodeCountersMutex, public_key: &[u8; 32]) {
-        umsh_ulcp_runtime::node_counters::prune_stale_tx(counters, public_key).await
+    fn prune_stale_tx_counters(
+        counters: &'static NodeCountersMutex,
+        public_key: &[u8; 32],
+    ) -> impl core::future::Future<Output = ()> {
+        umsh_ulcp_runtime::node_counters::prune_stale_tx(counters, public_key)
     }
 
-    async fn clear_node_counters(counters: &'static NodeCountersMutex) {
-        umsh_ulcp_runtime::node_counters::clear(counters).await
+    fn clear_node_counters(
+        counters: &'static NodeCountersMutex,
+    ) -> impl core::future::Future<Output = ()> {
+        umsh_ulcp_runtime::node_counters::clear(counters)
     }
 
     fn stored_bond(bond: &BondInformation) -> StoredBond {
@@ -1260,9 +1316,6 @@ mod firmware {
     static PREV_WDT_PC: AtomicU32 = AtomicU32::new(0);
     static PREV_WDT_LR: AtomicU32 = AtomicU32::new(0);
     static PREV_WDT_PSR: AtomicU32 = AtomicU32::new(0);
-    /// Previous boot's PC-ring sample count (proves the 1 kHz sampler
-    /// ran; surfaced as `rc=N`).
-    static PREV_RING_COUNT: AtomicU16 = AtomicU16::new(0);
 
     /// RAM-only until BLE persistence lands. `u32::MAX` means unset.
     static PAIRING_PIN: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1336,6 +1389,8 @@ mod firmware {
         BLE_RESTART_PENDING.store(true, Ordering::Release);
         BLE_CONTROLLER_STATE.invalidate_advertising();
         ADV_POLICY_CHANGED.signal(());
+        // Turning Bluetooth on or off shows or hides the pairing blink.
+        wake_pairing_indicator();
     }
 
     async fn next_local_irk(store: &BleStoreMutex) -> [u8; 16] {
@@ -1351,7 +1406,7 @@ mod firmware {
         }
     }
 
-    async fn initialize_pairing_deadline() {
+    fn initialize_pairing_deadline() {
         PAIRING_DEADLINE.lock(|d| {
             if PAIRING_MODE.load(Ordering::Acquire) {
                 d.borrow_mut().open(
@@ -1394,7 +1449,21 @@ mod firmware {
     #[cfg(feature = "has-display")]
     static DISPLAY_SHUTDOWN_DONE: Signal<ThreadModeRawMutex, ()> = Signal::new();
     /// 0 = normal heartbeat, 1 = pairing mode, 2 = BLE state wiped.
+    /// Written only through [`set_ble_led_mode`].
     static BLE_LED_MODE: AtomicU8 = AtomicU8::new(0);
+
+    fn set_ble_led_mode(mode: u8) {
+        BLE_LED_MODE.store(mode, Ordering::Release);
+        wake_pairing_indicator();
+    }
+
+    /// The T1000-E's LED task sleeps until its next deadline, which can be
+    /// a whole heartbeat away, so a change to what the pairing blink shows
+    /// wakes it.
+    fn wake_pairing_indicator() {
+        #[cfg(feature = "t1000e")]
+        umsh_bsp_t1000e::indicator::INDICATOR_CHANGED.signal(());
+    }
 
     /// Whether a locate alert (`PROP_ALERT`) is running. The session is
     /// authoritative; this is its board-side mirror, read by the LED
@@ -1704,7 +1773,7 @@ mod firmware {
     /// and the panel read the same fact.
     fn set_pairing_mode(open: bool) {
         let previous = PAIRING_MODE.swap(open, Ordering::AcqRel);
-        BLE_LED_MODE.store(u8::from(open), Ordering::Release);
+        set_ble_led_mode(u8::from(open));
         PAIRING_DEADLINE.lock(|d| {
             if open {
                 d.borrow_mut().open(
@@ -2008,41 +2077,47 @@ mod firmware {
 
     impl DeviceEnv for BoardDeviceEnv {
         #[cfg(feature = "ulcp-i2c")]
-        async fn i2c_transfer(
+        fn i2c_transfer(
             &mut self,
             request: umsh_ulcp::i2c::TransferRequest<'_>,
             out: &mut [u8],
-        ) -> Result<usize, Status> {
-            self.i2c.transfer(request, out).await
+        ) -> impl core::future::Future<Output = Result<usize, Status>> {
+            self.i2c.transfer(request, out)
         }
 
         #[cfg(feature = "ulcp-i2c")]
-        async fn i2c_scan(
+        fn i2c_scan(
             &mut self,
             request: umsh_ulcp::i2c::ScanRequest,
             out: &mut [u8],
-        ) -> Result<usize, Status> {
-            self.i2c.scan(request, out).await
+        ) -> impl core::future::Future<Output = Result<usize, Status>> {
+            self.i2c.scan(request, out)
         }
 
-        async fn persist_snapshot(&mut self, bytes: &[u8]) -> Result<(), ()> {
-            self.proto_store.persist(bytes).await
+        fn persist_snapshot(
+            &mut self,
+            bytes: &[u8],
+        ) -> impl core::future::Future<Output = Result<(), ()>> {
+            self.proto_store.persist(bytes)
         }
 
-        async fn clear_snapshot(&mut self) -> Result<(), ()> {
-            self.proto_store.clear().await
+        fn clear_snapshot(&mut self) -> impl core::future::Future<Output = Result<(), ()>> {
+            self.proto_store.clear()
         }
 
-        async fn older_snapshot(&mut self, out: &mut [u8]) -> Option<usize> {
-            self.proto_store.older_snapshot(out).await
+        fn older_snapshot(
+            &mut self,
+            out: &mut [u8],
+        ) -> impl core::future::Future<Output = Option<usize>> {
+            self.proto_store.older_snapshot(out)
         }
 
-        async fn sign_identity(
+        fn sign_identity(
             &mut self,
             out: &mut [u8],
             form: umsh_ulcp_device::IdentityForm,
-        ) -> Option<usize> {
-            super::device_node::sign_identity_blob(out, form).await
+        ) -> impl core::future::Future<Output = Option<usize>> {
+            super::device_node::sign_identity_blob(out, form)
         }
 
         /// A rejected snapshot on an unattended repeater reaches nobody
@@ -2057,16 +2132,19 @@ mod firmware {
             umsh_bsp_t1000e::indicator::request_attention();
         }
 
-        async fn persist_identity(&mut self, bytes: &[u8]) -> Result<(), ()> {
-            self.identity_store.persist(bytes).await
+        fn persist_identity(
+            &mut self,
+            bytes: &[u8],
+        ) -> impl core::future::Future<Output = Result<(), ()>> {
+            self.identity_store.persist(bytes)
         }
 
-        async fn clear_identity(&mut self) -> Result<(), ()> {
-            self.identity_store.clear().await
+        fn clear_identity(&mut self) -> impl core::future::Future<Output = Result<(), ()>> {
+            self.identity_store.clear()
         }
 
-        async fn clear_counters(&mut self) {
-            clear_node_counters(self.node_counters).await;
+        fn clear_counters(&mut self) -> impl core::future::Future<Output = ()> {
+            clear_node_counters(self.node_counters)
         }
 
         fn fill_secret(&mut self, secret: &mut [u8; 32]) -> Result<(), ()> {
@@ -2076,12 +2154,18 @@ mod firmware {
             Ok(())
         }
 
-        async fn sample_battery(&mut self) -> Result<umsh_ulcp::battery::BatteryStatus, ()> {
-            sample_battery_snapshot().await
+        fn sample_battery(
+            &mut self,
+        ) -> impl core::future::Future<Output = Result<umsh_ulcp::battery::BatteryStatus, ()>>
+        {
+            sample_battery_snapshot()
         }
 
-        async fn sample_temperatures(&mut self, out: &mut [u16]) -> Result<usize, Status> {
-            self.temperatures.sample(out).await
+        fn sample_temperatures(
+            &mut self,
+            out: &mut [u16],
+        ) -> impl core::future::Future<Output = Result<usize, Status>> {
+            self.temperatures.sample(out)
         }
 
         async fn read_temperature_names(&mut self, out: &mut [u8]) -> Result<usize, Status> {
@@ -2089,8 +2173,8 @@ mod firmware {
         }
 
         #[cfg(feature = "cap-illuminance")]
-        async fn sample_illuminance(&mut self) -> Option<u32> {
-            sample_illuminance_millilux().await
+        fn sample_illuminance(&mut self) -> impl core::future::Future<Output = Option<u32>> {
+            sample_illuminance_millilux()
         }
 
         /// Forward the monitor's announce-worthy samples. A sample that
@@ -2416,20 +2500,27 @@ mod firmware {
         core::future::pending().await
     }
 
-    async fn pairing_timeout<C: Controller, P: PacketPool>(stack: &Stack<'_, C, P>) -> ! {
-        async fn at(deadline: Option<u64>) {
-            match deadline {
-                Some(deadline) => Timer::at(Instant::from_millis(deadline)).await,
-                None => core::future::pending::<()>().await,
-            }
+    async fn wait_for_deadline(deadline: Option<u64>) {
+        match deadline {
+            Some(deadline) => Timer::at(Instant::from_millis(deadline)).await,
+            None => core::future::pending::<()>().await,
         }
+    }
+
+    async fn pairing_timeout<C: Controller, P: PacketPool>(stack: &Stack<'_, C, P>) -> ! {
         loop {
             let window = PAIRING_DEADLINE.lock(|d| d.borrow().at());
             let lockout = PAIRING_LOCKOUT_DEADLINE.lock(|d| d.borrow().at());
-            match select3(at(window), at(lockout), PAIRING_TIMER_RESET.wait()).await {
+            match select3(
+                wait_for_deadline(window),
+                wait_for_deadline(lockout),
+                PAIRING_TIMER_RESET.wait(),
+            )
+            .await
+            {
                 Either3::First(()) => {
                     set_pairing_mode(false);
-                    BLE_LED_MODE.store(0, Ordering::Release);
+                    set_ble_led_mode(0);
                     UI_REFRESH.signal(());
                     apply_pairing_gate(stack);
                 }
@@ -2509,7 +2600,7 @@ mod firmware {
                 Either3::Second(false) => {
                     debug_log(format_args!("pairing window closed on request"));
                     set_pairing_mode(false);
-                    BLE_LED_MODE.store(0, Ordering::Release);
+                    set_ble_led_mode(0);
                     UI_REFRESH.signal(());
                     apply_pairing_gate(stack);
                     // Closing always lands: there is no state the device
@@ -2529,7 +2620,7 @@ mod firmware {
                     // the request.
                     if !locked_out {
                         set_pairing_mode(true);
-                        BLE_LED_MODE.store(1, Ordering::Release);
+                        set_ble_led_mode(1);
                         PAIRING_TIMER_RESET.signal(());
                     }
                     let unavailable = locked_out
@@ -2588,7 +2679,7 @@ mod firmware {
                         PAIRING_PIN.store(u32::MAX, Ordering::Release);
                         clear_pairing_lockout();
                         set_pairing_mode(true);
-                        BLE_LED_MODE.store(2, Ordering::Release);
+                        set_ble_led_mode(2);
                         PAIRING_TIMER_RESET.signal(());
                         apply_pairing_gate(stack);
                         debug_log(format_args!("security wipe complete"));
@@ -2943,6 +3034,7 @@ mod firmware {
             if let Some(completion) = outbound.completion {
                 completion.complete(false);
             }
+            #[cfg(feature = "ble-debug")]
             debug_log(format_args!(
                 "ble outbound dropped attached={} bonded={} level={:?}",
                 attached,
@@ -2994,16 +3086,19 @@ mod firmware {
                 return Err(error);
             }
         }
-        let peer = conn.raw().peer_identity();
-        debug_log(format_args!(
-            "connected peer={} kind={} irk={} table_match={} level={:?} mtu={}",
-            peer.addr,
-            peer.addr.to_bytes()[0],
-            peer.irk.is_some(),
-            conn.raw().is_bonded_peer(),
-            conn.raw().security_level(),
-            conn.raw().att_mtu(),
-        ));
+        #[cfg(feature = "ble-debug")]
+        {
+            let peer = conn.raw().peer_identity();
+            debug_log(format_args!(
+                "connected peer={} kind={} irk={} table_match={} level={:?} mtu={}",
+                peer.addr,
+                peer.addr.to_bytes()[0],
+                peer.irk.is_some(),
+                conn.raw().is_bonded_peer(),
+                conn.raw().security_level(),
+                conn.raw().att_mtu(),
+            ));
+        }
         let mut attached = false;
         let mut name_announced = false;
         set_ble_link(BleLinkState::Connected);
@@ -3067,6 +3162,7 @@ mod firmware {
                     security_level,
                     bond,
                 }) => {
+                    #[cfg(feature = "ble-debug")]
                     debug_log(format_args!(
                         "pairing-complete bond={} table_match={} level={:?}",
                         bond.is_some(),
@@ -3169,7 +3265,7 @@ mod firmware {
                     // protected GATT edge. Pairing success still resets the
                     // failure counter and closes the window in that case.
                     publish_pairing_runtime(pairing_runtime().pairing_succeeded());
-                    BLE_LED_MODE.store(0, Ordering::Release);
+                    set_ble_led_mode(0);
                     apply_pairing_gate(stack);
                 }
                 Either3::First(GattConnectionEvent::PassKeyDisplay(_)) => {
@@ -3189,6 +3285,7 @@ mod firmware {
                 }
                 Either3::First(GattConnectionEvent::Encrypted { bond, .. }) => {
                     sync_gap_device_name(server, store).await;
+                    #[cfg(feature = "ble-debug")]
                     debug_log(format_args!(
                         "encrypted event_bond={} table_match={} level={:?}",
                         bond.is_some(),
@@ -3209,7 +3306,7 @@ mod firmware {
                             Err(()) => debug_log(format_args!("bond lru touch=FAILED")),
                         }
                         publish_pairing_runtime(pairing_runtime().bonded_reconnect());
-                        BLE_LED_MODE.store(0, Ordering::Release);
+                        set_ble_led_mode(0);
                         apply_pairing_gate(stack);
                     }
                     // A bonded client caches attributes across connections,
@@ -3282,6 +3379,7 @@ mod firmware {
                         continue;
                     }
 
+                    #[cfg(feature = "ble-debug")]
                     match &event {
                         GattEvent::Read(read) => debug_log(format_args!(
                             "gatt read handle=0x{:04x} level={:?}",
@@ -3372,6 +3470,7 @@ mod firmware {
                     } else {
                         !protected
                     };
+                    #[cfg(feature = "ble-debug")]
                     if protected {
                         let peer = conn.raw().peer_identity();
                         debug_log(format_args!(
@@ -3431,7 +3530,7 @@ mod firmware {
                         break;
                     }
 
-                    if frame_in && bonded {
+                    let (input, link) = if frame_in && bonded {
                         match reassembler.push(&inbound) {
                             Some(Ok(frame)) => {
                                 let mut value: FrameBuf = heapless::Vec::new();
@@ -3441,21 +3540,7 @@ mod firmware {
                                             "gatt frame-in complete len={}",
                                             frame.len()
                                         ));
-                                        // Waits for room, but keeps carrying
-                                        // the driver's BLE output meanwhile:
-                                        // this task is the only one that
-                                        // drains it, and the driver may be
-                                        // blocked sending to it.
-                                        if let Delivered::Disconnected = queue_input(
-                                            server,
-                                            conn,
-                                            attached,
-                                            InEvent::Frame(Transport::Ble, value),
-                                        )
-                                        .await?
-                                        {
-                                            break;
-                                        }
+                                        (InEvent::Frame(Transport::Ble, value), None)
                                     }
                                     Err(()) => {
                                         debug_log(format_args!(
@@ -3478,55 +3563,48 @@ mod firmware {
                                 conn.raw().disconnect();
                                 break;
                             }
-                            None => debug_log(format_args!(
-                                "gatt frame-in segment accepted segment-len={} complete=false",
-                                inbound.len()
-                            )),
+                            None => {
+                                debug_log(format_args!(
+                                    "gatt frame-in segment accepted segment-len={} complete=false",
+                                    inbound.len()
+                                ));
+                                continue;
+                            }
                         }
-                    }
-                    if cccd && bonded {
+                    } else if cccd && bonded {
                         let subscribed = server.ulcp.frame_out.should_notify(conn);
-                        match (attached, subscribed) {
-                            (false, true) => {
-                                debug_log(format_args!("cccd subscribed=true"));
-                                attached = true;
-                                if let Delivered::Disconnected = queue_input(
-                                    server,
-                                    conn,
-                                    attached,
-                                    InEvent::Attached(Transport::Ble),
-                                )
-                                .await?
-                                {
-                                    break;
-                                }
-                                // Publish only after enqueueing, so teardown knows
-                                // whether the protocol session needs a detach.
-                                set_ble_link(BleLinkState::Attached);
-                            }
-                            (true, false) => {
-                                debug_log(format_args!("cccd subscribed=false"));
-                                attached = false;
-                                reassembler.reset();
-                                if let Delivered::Disconnected = queue_input(
-                                    server,
-                                    conn,
-                                    attached,
-                                    InEvent::Detached(Transport::Ble),
-                                )
-                                .await?
-                                {
-                                    break;
-                                }
-                                set_ble_link(BleLinkState::Connected);
-                            }
-                            (false, false) => debug_log(format_args!(
-                                "cccd state unchanged attached=false subscribed=false"
-                            )),
-                            (true, true) => debug_log(format_args!(
-                                "cccd state unchanged attached=true subscribed=true"
-                            )),
+                        if attached == subscribed {
+                            debug_log(format_args!(
+                                "cccd state unchanged attached={attached} subscribed={subscribed}"
+                            ));
+                            continue;
                         }
+                        debug_log(format_args!("cccd subscribed={subscribed}"));
+                        attached = subscribed;
+                        if subscribed {
+                            (
+                                InEvent::Attached(Transport::Ble),
+                                Some(BleLinkState::Attached),
+                            )
+                        } else {
+                            reassembler.reset();
+                            (
+                                InEvent::Detached(Transport::Ble),
+                                Some(BleLinkState::Connected),
+                            )
+                        }
+                    } else {
+                        continue;
+                    };
+                    // Keep draining the driver's BLE output while waiting for input space.
+                    if let Delivered::Disconnected =
+                        queue_input(server, conn, attached, input).await?
+                    {
+                        break;
+                    }
+                    // Publish after enqueueing so teardown knows whether to detach.
+                    if let Some(link) = link {
+                        set_ble_link(link);
                     }
                 }
                 Either3::First(GattConnectionEvent::PhyUpdated { tx_phy, rx_phy }) => {
@@ -3662,25 +3740,17 @@ mod firmware {
                 drop(advertiser);
                 continue;
             }
-            match select3(
+            // Reconfigure after advertise() completes, even if a refresh
+            // deadline passed while HCI setup was in progress.
+            match select4(
                 advertiser.accept(),
-                async {
-                    // Reconfigure only after advertise() has completed. A
-                    // boot deadline crossed during HCI setup fires immediately.
-                    select(ADV_POLICY_CHANGED.wait(), async {
-                        if let Some(deadline) = refresh_at_ms {
-                            Timer::at(Instant::from_millis(deadline)).await;
-                        } else {
-                            core::future::pending::<()>().await;
-                        }
-                    })
-                    .await;
-                },
+                ADV_POLICY_CHANGED.wait(),
+                wait_for_deadline(refresh_at_ms),
                 DEVICE_NAME_CHANGED.wait(),
             )
             .await
             {
-                Either3::First(Ok(connection)) => {
+                Either4::First(Ok(connection)) => {
                     match connection.with_attribute_server(server) {
                         Ok(connection) => {
                             let result =
@@ -3703,10 +3773,10 @@ mod firmware {
                     // gets a fresh RPA and a clean transmit-completion ledger.
                     return;
                 }
-                Either3::First(Err(error)) => {
+                Either4::First(Err(error)) => {
                     debug_log(format_args!("advertising error={error:?}"))
                 }
-                Either3::Second(()) | Either3::Third(()) => {}
+                Either4::Second(()) | Either4::Third(()) | Either4::Fourth(()) => {}
             }
         }
     }
@@ -3729,7 +3799,7 @@ mod firmware {
     {
         #[cfg(feature = "ble-debug")]
         init_foreign_crate_logging();
-        let store = BleStoreMutex::new(store);
+        let mut store = BleStoreMutex::new(store);
         let mut resources: HostResources<
             _,
             DefaultPacketPool,
@@ -3745,14 +3815,11 @@ mod firmware {
         if FORCE_PAIRING_AT_BOOT.load(Ordering::Acquire) {
             INPUT_CH.send(InEvent::ForceBluetoothOn).await;
         }
-        initialize_pairing_deadline().await;
+        initialize_pairing_deadline();
         // The force-on command above is queued, not yet applied. Seed the
         // requested pairing state; heartbeat gates visibility on live BLE
         // enablement so the blink appears as soon as force-on takes effect.
-        BLE_LED_MODE.store(
-            u8::from(PAIRING_MODE.load(Ordering::Acquire)),
-            Ordering::Release,
-        );
+        set_ble_led_mode(u8::from(PAIRING_MODE.load(Ordering::Acquire)));
         UI_REFRESH.signal(());
         BLE_PAIRING_CHANGED.signal(pairing_window_open());
         let mut recovery = ble_privacy::RestartBackoff::default();
@@ -3767,7 +3834,9 @@ mod firmware {
             BLE_REKEY_PENDING.store(false, Ordering::Release);
             BLE_WIPE_WAITING_REPLY.store(false, Ordering::Release);
             let started = Instant::now();
-            let initial = store.lock().await.snapshot().clone();
+            // The connection and configuration tasks borrow the store only
+            // while this iteration's stack is running.
+            let initial = store.get_mut().snapshot();
             if initial.privacy_migration_pending {
                 debug_log(format_args!("BLE blocked: privacy migration not committed"));
                 BLE_CONTROLLER_STATE.fail();
@@ -3864,7 +3933,7 @@ mod firmware {
                     .await
                     {
                         Either4::First(pin) => {
-                            let ok = store.lock().await.set_pin(pin).await.is_ok();
+                            let ok = store.get_mut().set_pin(pin).await.is_ok();
                             if ok {
                                 PAIRING_PIN.store(pin.unwrap_or(u32::MAX), Ordering::Release);
                             }
@@ -3878,7 +3947,7 @@ mod firmware {
                         }
                         Either4::Third(_) => {
                             let irk = next_local_irk(&store).await;
-                            let ok = store.lock().await.forget_hosts(irk).await.is_ok();
+                            let ok = store.get_mut().forget_hosts(irk).await.is_ok();
                             if ok {
                                 set_bond_count(0);
                                 PAIRING_PIN.store(u32::MAX, Ordering::Release);
@@ -4025,7 +4094,9 @@ mod firmware {
     }
 
     /// Writes `parts` as one line of marked text, which an HDLC-Lite host
-    /// skips and a serial terminal shows.
+    /// skips and a serial terminal shows. It ends in a packet that is not
+    /// full, empty if it must be: a host may hold what it has read until
+    /// one comes.
     async fn write_text(tx: &mut DeviceSender, parts: &[&[u8]]) {
         let mut octets = hdlc::TextOctets::new(parts);
         let mut chunk = [0u8; 64];
@@ -4035,7 +4106,7 @@ mod firmware {
                 .zip(&mut octets)
                 .map(|(slot, octet)| *slot = octet)
                 .count();
-            if len == 0 || tx.write_packet(&chunk[..len]).await.is_err() {
+            if tx.write_packet(&chunk[..len]).await.is_err() || len < chunk.len() {
                 return;
             }
         }
@@ -4124,6 +4195,11 @@ mod firmware {
             }) {
                 let _ = tx.write_packet(chunk).await;
             }
+            // A host may hold what it has read until a packet that is not
+            // full ends the transfer.
+            if len.is_multiple_of(64) {
+                let _ = tx.write_packet(&[]).await;
+            }
         }
     }
 
@@ -4188,7 +4264,7 @@ mod firmware {
     #[embassy_executor::task]
     async fn device_task(
         mpsl: &'static MultiprotocolServiceLayer<'static>,
-        boot_reason: Status,
+        boot: BootRecord,
         proto_store: ProtoStore,
         boot_snapshot: Option<BootSnapshot>,
         identity_store: ProtoStore,
@@ -4206,8 +4282,8 @@ mod firmware {
         // PROP_LAST_STATUS query; attach itself never modifies it.
         let session = SESSION.init_with(|| {
             Session::new(
-                session_config(),
-                boot_reason,
+                session_config(boot),
+                boot.status,
                 CryptoEngine::new(SoftwareAes, SoftwareSha256),
             )
         });
@@ -4329,6 +4405,43 @@ mod firmware {
         }
     }
 
+    /// The receiver's latest reading, for the Position card.
+    ///
+    /// A fix the receiver reports without a location is drawn as no fix:
+    /// the card would otherwise print coordinates of zero. A fix code
+    /// newer than this reader still counts as one, as it does for the
+    /// status bar, and its dimension is read from whether it carries an
+    /// altitude.
+    #[cfg(all(feature = "has-display", feature = "cap-gnss"))]
+    fn ui_position() -> screen::PositionModel {
+        use umsh_ulcp::gnss::FixKind;
+        let snapshot = umsh_ulcp_runtime::gnss::snapshot();
+        let location = snapshot.location();
+        let (lat_e6, lon_e6) = if location.is_empty() {
+            (0, 0)
+        } else {
+            let (latitude, longitude) =
+                umsh_node::location::NodeLocation::from_bytes(location).center();
+            ((latitude * 1e6) as i32, (longitude * 1e6) as i32)
+        };
+        screen::PositionModel {
+            fix: match snapshot.fix {
+                _ if location.is_empty() => screen::PositionFix::None,
+                FixKind::None => screen::PositionFix::None,
+                FixKind::TwoD => screen::PositionFix::TwoD,
+                FixKind::ThreeD => screen::PositionFix::ThreeD,
+                FixKind::Other(_) if snapshot.altitude_m.is_some() => screen::PositionFix::ThreeD,
+                FixKind::Other(_) => screen::PositionFix::TwoD,
+            },
+            lat_e6,
+            lon_e6,
+            altitude_m: snapshot.altitude_m,
+            accuracy_dm: snapshot.accuracy_dm,
+            sats_used: snapshot.sats_used,
+            sats_in_view: snapshot.sats_in_view,
+        }
+    }
+
     /// Everything the shared renderer draws that is not menu state.
     ///
     /// The device name and the identity text are passed in rather than
@@ -4348,6 +4461,10 @@ mod firmware {
             gnss_fix: umsh_ulcp_runtime::gnss::has_fix(),
             #[cfg(not(feature = "cap-gnss"))]
             gnss_fix: false,
+            #[cfg(feature = "cap-gnss")]
+            position: Some(ui_position()),
+            #[cfg(not(feature = "cap-gnss"))]
+            position: None,
             identity: identity.model(),
             battery: ui_battery(),
             battery_mv: ui_battery_mv(),
@@ -4458,13 +4575,36 @@ mod firmware {
     }
 
     /// Completes when the receiver gains or loses a fix, so the panel can
-    /// redraw its position glyph. Never completes on a board without GNSS.
+    /// redraw its position glyph, and also when the reading changes while
+    /// `model` shows it. A nonzero `pace_ms` holds a reading change back
+    /// that long, for a panel that is costly to refresh. Never completes
+    /// on a board without GNSS.
     #[cfg(feature = "has-display")]
-    async fn gnss_ui_changed() {
+    async fn gnss_ui_changed(model: &UiModel, shows_home: bool, pace_ms: u64) {
         #[cfg(feature = "cap-gnss")]
-        umsh_ulcp_runtime::gnss::fix_ui_changed().await;
+        {
+            use umsh_ux_display_tracker::menu::{MenuItem, Page};
+            let shown = match model.page() {
+                Page::Menu(MenuItem::Position) => true,
+                Page::Menu(MenuItem::Home) => shows_home,
+                _ => false,
+            };
+            let reading = async {
+                if !shown {
+                    return core::future::pending().await;
+                }
+                umsh_ulcp_runtime::gnss::reading_ui_changed().await;
+                if pace_ms > 0 {
+                    Timer::after_millis(pace_ms).await;
+                }
+            };
+            select(umsh_ulcp_runtime::gnss::fix_ui_changed(), reading).await;
+        }
         #[cfg(not(feature = "cap-gnss"))]
-        core::future::pending::<()>().await
+        {
+            let _ = (model, shows_home, pace_ms);
+            core::future::pending::<()>().await
+        }
     }
 
     /// The application wired to the device's own interface, served on its
@@ -4650,6 +4790,7 @@ mod firmware {
         {
             use umsh_ux_display_tracker::menu::MenuItem;
             items = items
+                .without(MenuItem::Position)
                 .without(MenuItem::GnssToggle)
                 .without(MenuItem::ShareLocation);
         }
@@ -4742,7 +4883,10 @@ mod firmware {
                     UI_ALERT_CHANGED.wait(),
                     select3(
                         battery_ui_changed(),
-                        gnss_ui_changed(),
+                        // Every refresh of this panel flashes it, so a
+                        // reading change redraws only the Position card,
+                        // and no more than twice a minute.
+                        gnss_ui_changed(&model, false, 30_000),
                         display_tick(attention.accepts_redraw(), None),
                     ),
                 ),
@@ -5337,7 +5481,7 @@ mod firmware {
                     // to the model, so they share an arm.
                     select3(
                         UI_REFRESH.wait(),
-                        select(battery_ui_changed(), gnss_ui_changed()),
+                        select(battery_ui_changed(), gnss_ui_changed(&model, true, 0)),
                         display_tick(
                             attention.accepts_redraw(),
                             if splash.is_active() {
@@ -5525,12 +5669,9 @@ mod firmware {
         umsh_bsp_t1000e::buzzer::run(pwm, enable, initially_silenced).await;
     }
 
-    /// Apply the T-1000E device profile: the unsupported single and quadruple
-    /// slots remain inert, double-click toggles persisted Silence State,
-    /// triple-click is reserved for unsupported GPS control, and the
-    /// three-second long press enters persisted Sleep State. A startup-held press has already
-    /// been consumed by the force-pairing ceremony, so it is ignored through
-    /// its release instead of becoming an immediate shutdown.
+    /// A startup-held press (`held_at_boot`) has already been consumed by
+    /// the force-pairing ceremony, so it is ignored through its release
+    /// instead of becoming an immediate shutdown.
     #[cfg(feature = "t1000e")]
     #[embassy_executor::task]
     async fn t1000e_button_task(
@@ -6347,6 +6488,7 @@ mod firmware {
         // channel, before anything shared runs. `debug_log` itself
         // buffers until a transport is up, so installing it this early
         // costs nothing and means the journal mount lines are not lost.
+        #[cfg(feature = "ble-debug")]
         umsh_ulcp_runtime::log::set_debug_log(debug_log);
 
         // Re-power the GNSS backup domain as the very first thing this
@@ -6375,9 +6517,6 @@ mod firmware {
         PREV_BOOT_CRUMB.store(previous_crumb, Ordering::Release);
         PREV_BOOT_BEATS.store(previous_beats, Ordering::Release);
         let wdt_capture = super::panic::wdt_capture_take();
-        let mut pc_ring = [0u32; super::panic::PC_RING_ENTRIES];
-        let pc_ring_count = super::panic::pc_ring_take(&mut pc_ring);
-        PREV_RING_COUNT.store(pc_ring_count as u16, Ordering::Release);
         super::panic::breadcrumb_mark(1);
 
         // Init heap before any alloc-using code (the device node's
@@ -6442,14 +6581,28 @@ mod firmware {
         if t1000e_retained_state.battery_critical && t1000e_external_power {
             umsh_bsp_t1000e::preferences::set_battery_critical(false);
         }
-        // RESETREAS.OFF alone proves a button wake: P0.06 is the only GPIO
-        // DETECT source armed at System OFF entry (USB insertion wakes via
-        // the native VBUS detector and sets its own reason bit). The pin
-        // itself cannot be sampled this early—PIN_CNF resets to
-        // input-disconnected, so the IN register reads 0 regardless of the
-        // physical level.
+        // RESETREAS.OFF proves a button wake: P0.06 is the only GPIO DETECT
+        // source armed at System OFF entry (USB insertion wakes via the
+        // native VBUS detector and sets its own reason bit). The pin itself
+        // cannot be sampled this early—PIN_CNF resets to input-disconnected,
+        // so the IN register reads 0 regardless of the physical level.
+        //
+        // An empty RESETREAS with GPREGRET2 intact is a System OFF wake whose
+        // bit was erased. Seeed's "for LoRaWAN" bootloader is Nordic's nRF5
+        // SDK secure bootloader, which clears OFF (and only OFF) before
+        // starting the application. Power-on and brownout also leave
+        // RESETREAS empty, but they clear GPREGRET2 too, which is what keeps
+        // a Sleep State restored from flash after the cell ran flat asleep.
+        //
+        // Under that bootloader a cable insertion arrives empty as well, so
+        // the erased wake counts as a button press only on battery. With USB
+        // power present it falls through to charging sleep, where a press
+        // still wakes the device.
         #[cfg(feature = "t1000e")]
         let t1000e_wake_requested = hardware_reset_reasons.off()
+            || (hardware_reset_reasons.0 == 0
+                && t1000e_gpregret_state.is_some()
+                && !t1000e_external_power)
             || (hardware_reset_reasons.sreq()
                 && t1000e_gpregret_state.is_some_and(|preferences| !preferences.asleep));
         #[cfg(feature = "t1000e")]
@@ -6600,48 +6753,34 @@ mod firmware {
         }
 
         // TEMPORARY freeze diagnostics: format the previous boot's
-        // watchdog capture and PC-sample ring for the ASCII dump on the
-        // first USB connect.
-        let wdt_report: Option<&'static str> = (wdt_capture.is_some()
-            || (pc_ring_count > 0 && hardware_reset_reasons.dog()))
-        .then(|| {
+        // watchdog capture for the ASCII dump on the first USB connect.
+        let wdt_report: Option<&'static str> = wdt_capture.map(|capture| {
             use core::fmt::Write as _;
             static REPORT: StaticCell<heapless09::String<2048>> = StaticCell::new();
             let report = REPORT.init(heapless09::String::new());
             let _ = write!(report, "\r\n=== WDT CAPTURE (previous boot) ===\r\n");
-            if let Some(capture) = wdt_capture {
-                PREV_WDT_PC.store(capture.pc, Ordering::Release);
-                PREV_WDT_LR.store(capture.lr, Ordering::Release);
-                PREV_WDT_PSR.store(capture.xpsr, Ordering::Release);
-                let _ = write!(
-                    report,
-                    "pc={:#010x} lr={:#010x} psr={:#010x} exc={:#010x} sp={:#010x}\r\n",
-                    capture.pc, capture.lr, capture.xpsr, capture.exc_return, capture.sp,
-                );
-                let _ = write!(
-                    report,
-                    "CLOCK hfstat={:#x} lfstat={:#x} inten={:#x} evhf={} evlf={} evdone={} evctto={} lfsrc={:#x}\r\n",
-                    capture.clock[0],
-                    capture.clock[1],
-                    capture.clock[2],
-                    capture.clock[3],
-                    capture.clock[4],
-                    capture.clock[5],
-                    capture.clock[6],
-                    capture.clock[7],
-                );
-                let _ = write!(report, "stack above frame:\r\n");
-                for row in capture.stack.chunks(4) {
-                    for word in row {
-                        let _ = write!(report, "{word:#010x} ");
-                    }
-                    let _ = write!(report, "\r\n");
-                }
-            } else {
-                let _ = write!(report, "no exception-frame capture (WDT IRQ shielded)\r\n");
-            }
-            let _ = write!(report, "pc ring ({pc_ring_count} samples, oldest first):\r\n");
-            for row in pc_ring[..pc_ring_count].chunks(4) {
+            PREV_WDT_PC.store(capture.pc, Ordering::Release);
+            PREV_WDT_LR.store(capture.lr, Ordering::Release);
+            PREV_WDT_PSR.store(capture.xpsr, Ordering::Release);
+            let _ = write!(
+                report,
+                "pc={:#010x} lr={:#010x} psr={:#010x} exc={:#010x} sp={:#010x}\r\n",
+                capture.pc, capture.lr, capture.xpsr, capture.exc_return, capture.sp,
+            );
+            let _ = write!(
+                report,
+                "CLOCK hfstat={:#x} lfstat={:#x} inten={:#x} evhf={} evlf={} evdone={} evctto={} lfsrc={:#x}\r\n",
+                capture.clock[0],
+                capture.clock[1],
+                capture.clock[2],
+                capture.clock[3],
+                capture.clock[4],
+                capture.clock[5],
+                capture.clock[6],
+                capture.clock[7],
+            );
+            let _ = write!(report, "stack above frame:\r\n");
+            for row in capture.stack.chunks(4) {
                 for word in row {
                     let _ = write!(report, "{word:#010x} ");
                 }
@@ -6792,31 +6931,6 @@ mod firmware {
                 .set_priority(embassy_nrf::pac::Interrupt::WDT, 0);
             cortex_m::peripheral::NVIC::unmask(embassy_nrf::pac::Interrupt::WDT);
         }
-        // Freeze diagnostics: 1 kHz PC sampler on TIMER2 (free on both
-        // boards; MPSL owns TIMER0 only). Priority 1—above the
-        // thread-mode executor and MPSL's low-priority signal
-        // processing, below MPSL's radio-critical priority 0.
-        {
-            let timer = pac::TIMER2;
-            timer
-                .mode()
-                .write(|w| w.set_mode(pac::timer::vals::Mode::Timer));
-            timer
-                .bitmode()
-                .write(|w| w.set_bitmode(pac::timer::vals::Bitmode::_32bit));
-            timer.prescaler().write(|w| w.set_prescaler(4)); // 16 MHz / 2^4 = 1 MHz
-            timer.cc(0).write_value(1_000); // 1 kHz sampling
-            timer.shorts().write(|w| w.set_compare_clear(0, true));
-            timer.intenset().write(|w| w.set_compare(0, true));
-            timer.tasks_start().write_value(1);
-            unsafe {
-                let mut peripherals = cortex_m::Peripherals::steal();
-                peripherals
-                    .NVIC
-                    .set_priority(embassy_nrf::pac::Interrupt::TIMER2, 1 << 5);
-                cortex_m::peripheral::NVIC::unmask(embassy_nrf::pac::Interrupt::TIMER2);
-            }
-        }
         // T-Echo: the RGB LED, **active-low**—Level::High is off. Pins are
         // LilyGO's factory firmware's; the schematic and the Meshtastic
         // variant file each disagree with it and with each other.
@@ -6863,6 +6977,8 @@ mod firmware {
         // report that as the reset reason and keep the message text for
         // the first-USB-reader dump. The slot is cleared either way.
         let mut panic_report: Option<&'static str> = None;
+        static PANIC_MESSAGE: StaticCell<heapless09::String<128>> = StaticCell::new();
+        let panic_message = PANIC_MESSAGE.init(heapless09::String::new());
         let boot_reason = {
             let mut slot = PanicSlot::new(super::panic::panic_region());
             if let Some(message) = slot.read() {
@@ -6872,11 +6988,15 @@ mod firmware {
                 let _ = write!(text, "\r\n=== PANIC (previous boot) ===\r\n");
                 for byte in message.iter().take(1000) {
                     let c = *byte as char;
-                    let _ = text.push(if c.is_ascii_graphic() || c == ' ' {
+                    let c = if c.is_ascii_graphic() || c == ' ' {
                         c
                     } else {
                         '.'
-                    });
+                    };
+                    let _ = text.push(c);
+                    // The property keeps the first 128; a full one
+                    // refuses the rest.
+                    let _ = panic_message.push(c);
                 }
                 let _ = write!(text, "\r\n=== END PANIC ===\r\n");
                 panic_report = Some(text.as_str());
@@ -6893,6 +7013,11 @@ mod firmware {
             } else {
                 Status::RESET_POWER_ON
             }
+        };
+        let boot = BootRecord {
+            status: boot_reason,
+            detail: reset_detail(hardware_reset_reasons.0),
+            panic: panic_message.as_str(),
         };
 
         // ── SX1262 LoRa radio ────────────────────────────────────────────────
@@ -6957,7 +7082,7 @@ mod firmware {
             let lora_config = LoraConfig {
                 chip: Lr1110Chip::with_pa(PaSelection::Hp),
                 tcxo_ctrl: Some(TcxoCtrlVoltage::Ctrl1V6),
-                use_dcdc: false,
+                use_dcdc: true,
                 rx_boost: true,
                 rf_switch: Some(RF_SWITCH),
             };
@@ -7244,8 +7369,9 @@ mod firmware {
         // for good. That boot runs on a volatile key instead, and the
         // record waits for a host to install or clear one.
         let stored_identity = driver::stored_device_identity(identity_payload.as_deref());
-        let boot_identity_keys = match stored_identity {
-            proto_store::StoredIdentity::Keys { secret, public } => Some((secret, public)),
+        let unreadable = matches!(stored_identity, proto_store::StoredIdentity::Unparseable);
+        let (identity_secret, identity_public) = match stored_identity {
+            proto_store::StoredIdentity::Keys { secret, public } => (secret, public),
             proto_store::StoredIdentity::Absent | proto_store::StoredIdentity::Unparseable => {
                 // Redrawn until `admits_identity` accepts its key; the loop
                 // is written out because the TRNG is async.
@@ -7257,7 +7383,7 @@ mod firmware {
                         break (public, record);
                     }
                 };
-                if stored_identity == proto_store::StoredIdentity::Unparseable {
+                if unreadable {
                     debug_log(format_args!(
                         "device identity record UNREADABLE len={}—kept; volatile key={} this boot",
                         identity_payload.as_ref().map_or(0, |payload| payload.len()),
@@ -7279,17 +7405,15 @@ mod firmware {
                         )),
                     }
                 }
-                Some((secret, public))
+                (secret, public)
             }
         };
         // A replaced identity leaves its TX boundary behind in the
         // counter journal; drop it so the map cannot silt up. Not under
         // a volatile key: the boundary it would drop may be the kept
         // record's.
-        if stored_identity != proto_store::StoredIdentity::Unparseable
-            && let Some((_, public)) = boot_identity_keys.as_ref()
-        {
-            prune_stale_tx_counters(node_counters, public).await;
+        if !unreadable {
+            prune_stale_tx_counters(node_counters, &identity_public).await;
         }
         // Seed the identity-generation and device-node CSPRNGs from the
         // TRNG; in the BLE image this must happen while the peripheral
@@ -7397,9 +7521,6 @@ mod firmware {
             super::panic::breadcrumb_mark(7);
             (controller, ble_store)
         };
-        // The session surfaces only the public key; the secret stays with
-        // the device node.
-        let boot_identity = boot_identity_keys.map(|(_secret, public)| public);
 
         // ── USB stack ────────────────────────────────────────────────────────
         // HardwareVbusDetect cannot share POWER with MPSL, so the cable is
@@ -7562,9 +7683,8 @@ mod firmware {
         // The application's UART on D6 (P1.11, TX) and D7 (P1.12, RX), the
         // pads the header I2C bus takes in the default build. This board
         // has no GNSS receiver, so UARTE0, TIMER1, and PPI 0/1 with group
-        // 0 are free: MPSL holds TIMER0 and PPI 19/30/31, the softdevice
-        // controller holds 17/18 and 20–29, and the freeze diagnostics
-        // hold TIMER2.
+        // 0 are free: MPSL holds TIMER0 and PPI 19/30/31, and the
+        // softdevice controller holds 17/18 and 20–29.
         #[cfg(feature = "ulcp-uart")]
         {
             let mut config = UarteConfig::default();
@@ -7595,11 +7715,12 @@ mod firmware {
         spawner.spawn(
             device_task(
                 mpsl,
-                boot_reason,
+                boot,
                 proto_store,
                 boot_snapshot,
                 identity_store,
-                boot_identity,
+                // The session surfaces only the public key.
+                Some(identity_public),
                 identity_rng,
                 node_counters,
                 #[cfg(feature = "ulcp-i2c")]
@@ -7619,9 +7740,6 @@ mod firmware {
         //
         // Report a previous panic independently of node startup. An
         // unrelated crash must not suppress identity or mesh service.
-        let (identity_secret, _public) = boot_identity_keys
-            .as_ref()
-            .expect("a device identity is generated at boot when none is stored");
         let t_frame_ms = umsh_radio_loraphy::airtime_ms(
             lora_phy::mod_params::SpreadingFactor::_7,
             lora_phy::mod_params::Bandwidth::_62KHz,
@@ -7630,7 +7748,7 @@ mod firmware {
         );
         super::device_node::bring_up(
             spawner,
-            identity_secret,
+            &identity_secret,
             node_seed,
             t_frame_ms,
             node_counters,
@@ -7679,8 +7797,8 @@ mod firmware {
             // complete sentence hostage to the start of the next one.
             //
             // TIMER1 and PPI 0/1 with group 0 are free—MPSL holds
-            // TIMER0 and PPI 19/30/31, the softdevice controller holds
-            // 17/18 and 20–29, and the freeze diagnostics hold TIMER2.
+            // TIMER0 and PPI 19/30/31, and the softdevice controller
+            // holds 17/18 and 20–29.
             let mut gnss_config = UarteConfig::default();
             gnss_config.baudrate = UarteBaudrate::Baud9600;
             static GNSS_RX: StaticCell<[u8; 256]> = StaticCell::new();
@@ -7765,8 +7883,8 @@ mod firmware {
             // sentence hostage to the start of the next one.
             //
             // TIMER1 and PPI 0/1 with group 0 are free—MPSL holds TIMER0
-            // and PPI 19/30/31, the softdevice controller holds 17/18 and
-            // 20–29, and the freeze diagnostics hold TIMER2.
+            // and PPI 19/30/31, and the softdevice controller holds 17/18
+            // and 20–29.
             let mut gnss_config = UarteConfig::default();
             gnss_config.baudrate = UarteBaudrate::Baud115200;
             // Twice the L76K boards' buffer. The same sentences arrive
@@ -7825,8 +7943,8 @@ mod firmware {
             // complete sentence hostage to the start of the next one.
             //
             // TIMER1 and PPI 0/1 with group 0 are free—MPSL holds
-            // TIMER0 and PPI 19/30/31, the softdevice controller holds
-            // 17/18 and 20–29, and the freeze diagnostics hold TIMER2.
+            // TIMER0 and PPI 19/30/31, and the softdevice controller
+            // holds 17/18 and 20–29.
             #[cfg(feature = "cap-gnss")]
             {
                 let mut gnss_config = UarteConfig::default();
@@ -8025,8 +8143,8 @@ mod firmware {
             // complete sentence hostage to the start of the next one.
             //
             // TIMER1 and PPI 0/1 with group 0 are free—MPSL holds
-            // TIMER0 and PPI 19/30/31, the softdevice controller holds
-            // 17/18 and 20–29, and the freeze diagnostics hold TIMER2.
+            // TIMER0 and PPI 19/30/31, and the softdevice controller
+            // holds 17/18 and 20–29.
             #[cfg(feature = "cap-gnss")]
             {
                 let mut gnss_config = UarteConfig::default();
@@ -8344,48 +8462,12 @@ mod firmware {
             }
 
             // As above: a pairing blink on a transport that is off is a lie.
-            let ble_mode = match BLE_LED_MODE.load(Ordering::Acquire) {
-                1 if !BLE_ENABLED.load(Ordering::Acquire) => 0,
-                mode => mode,
-            };
-            if ble_mode != 0
-                && !alert_active()
-                && matches!(
-                    battery,
-                    umsh_ux_tracker::battery::BatteryState::BatteryOnly
-                        | umsh_ux_tracker::battery::BatteryState::BatteryCharged
-                        | umsh_ux_tracker::battery::BatteryState::BatteryNotCharging
-                )
-            {
-                let phase = Instant::now().as_millis() % 2_000;
-                let on = if ble_mode == 1 {
-                    phase < 100 || (500..600).contains(&phase)
-                } else {
-                    phase < 100 || (200..300).contains(&phase) || (400..500).contains(&phase)
-                };
-                // This branch bypasses the engine, so it applies the
-                // ambient dim itself—the connection blink dims with
-                // the room like everything else.
-                let brightness = if on {
-                    umsh_ux_tracker::led::ambient_dim_permille(
-                        umsh_bsp_t1000e::light::ambient_millilux(),
-                    )
-                } else {
-                    0
-                };
-                let duty = ((u32::from(led.max_duty()) * u32::from(brightness)) / 1_000) as u16;
-                write_led_duty(&mut led, duty);
-                maybe_request_ambient_sample(&mut last_ambient_sample, brightness);
-                match select(
-                    Timer::after_millis(50),
-                    umsh_bsp_t1000e::indicator::LED_BLANK_CHANGED.wait(),
-                )
-                .await
-                {
-                    Either::First(()) | Either::Second(()) => {}
-                }
-                continue;
-            }
+            // The wipe notice is a completed act and shows regardless.
+            engine.set_pairing(match BLE_LED_MODE.load(Ordering::Acquire) {
+                1 if BLE_ENABLED.load(Ordering::Acquire) => PairingIndication::Window,
+                2 => PairingIndication::Wiped,
+                _ => PairingIndication::Off,
+            });
 
             let decision = engine.tick(Instant::now().as_millis());
             let duty =

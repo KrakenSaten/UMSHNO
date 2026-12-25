@@ -84,6 +84,9 @@ private struct ManageDeviceContent: View {
     var body: some View {
         Form {
             ManageDeviceIdentitySection(model: model)
+            if let host = model.companionHost {
+                ManageDeviceCompanionSection(host: host, model: model, browsing: browsing)
+            }
             if model.enteredDfu {
                 Section {
                     Label("DFU entry confirmed", systemImage: "checkmark.circle")
@@ -227,7 +230,7 @@ final class ManagementLease {
     deinit { model?.release() }
 }
 
-/// The nodes this phone has saved, and how to open one.
+/// The nodes this phone has a record of, and how to open one.
 ///
 /// A device's peer and administrator lists are lists of nodes, so tapping
 /// one should land where tapping a node lands anywhere else. The page is
@@ -236,6 +239,11 @@ final class ManagementLease {
 struct RemotePeerBrowsing {
     let knownPeers: [PeerSummary]
     let open: @MainActor (PeerSummary) -> AnyView
+
+    /// The node with this identity, recorded here or not.
+    func peer(with identity: MeshPublicIdentity) -> PeerSummary {
+        knownPeers.first { $0.identity.canonicalAddress == identity.canonicalAddress } ?? .unrecorded(identity)
+    }
 }
 
 /// One category row: what it is called, and what it opens.
@@ -327,6 +335,11 @@ struct ManageDeviceCategory: Identifiable {
         ) { model, browsing in
             AnyView(RemotePeerNodesScreen(model: model, browsing: browsing))
         },
+        ManageDeviceCategory(
+            category: .limits,
+            title: "Limits",
+            symbol: "lock"
+        ) { model, _ in AnyView(RemoteLimitsScreen(model: model)) },
     ]
 }
 

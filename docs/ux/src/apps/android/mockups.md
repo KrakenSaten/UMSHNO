@@ -17,28 +17,30 @@ drawing are in [Android open decisions](open-decisions.md).
   701 Ã 841.
 - App chrome uses the fallback color scheme. On a device it takes dynamic color
   from the wallpaper, so hues will differ; roles will not.
-- Peer avatars, channel badges, and hint colors are drawn by their canonical
+- Peer avatars, group badges, and hint colors are drawn by their canonical
   rules; the sample hints and names are made up, apart from the four canonical
   examples.
 - A dashed box marks content that a later batch draws.
 - Narrow windows and large text reflow the drawn layouts: navigation labels
   stay on one line and end in an ellipsis, Your identity's actions wrap to a
-  second line, dialog buttons ride above the keyboard, and long dialogs
-  scroll.
+  second line, dialog buttons ride above the keyboard, and long dialogs and
+  empty states scroll. Rows, top bars, banners, and paired buttons reflow as
+  [AQ](#aq-large-text) draws.
 - Message text follows the type scale's Body large (16/24), wherever a board
   draws bubble text smaller.
 - Ages use Android's short relative form, such as "12 min. ago", wherever a
   board draws another form; TalkBack reads the long form.
 
 Where Phase 1 ships less than a section draws, a **Phase 1** note says what is
-left out. The drawing stays the target.
+left out. The drawing stays the target. A **Phase 5** note says where the
+built app shows something its board does not draw.
 
 ## Review status
 
 | Batch | Section | Status |
 |---|---|---|
 | 1 | [A. Design language](#a-design-language) | Approved 2026-11-17 |
-| 1 | [B. Avatars and channel badges](#b-avatars-and-channel-badges) | Approved 2026-11-17 |
+| 1 | [B. Avatars and group badges](#b-avatars-and-group-badges) | Approved 2026-11-17 |
 | 1 | [C. Navigation bar, rail, and back](#c-navigation-bar-rail-and-back) | Approved 2026-11-17 |
 | 1 | [D. Radio control and problem banner](#d-radio-control-and-problem-banner) | Approved 2026-11-17 |
 | 1 | [E. List-detail on tablets and foldables](#e-list-detail-on-tablets-and-foldables) | Approved 2026-11-17 |
@@ -51,7 +53,7 @@ left out. The drawing stays the target.
 | 2 | [K. Composer](#k-composer) | Approved 2026-11-18 |
 | 2 | [L. Conversation info](#l-conversation-info) | Approved 2026-11-18; changed and approved 2026-11-24 |
 | 2 | [M. Notifications](#m-notifications) | Approved 2026-11-18 |
-| 2 | [N. Conversations on tablets](#n-conversations-on-tablets) | Approved 2026-11-18 |
+| 2 | [N. Chats on tablets](#n-conversations-on-tablets) | Approved 2026-11-18 |
 | 3 | [O. Onboarding](#o-onboarding) | Approved 2026-11-18 |
 | 3 | [P. Adding a radio](#p-adding-a-radio) | Approved 2026-11-18 |
 | 3 | [Q. Permissions](#q-permissions) | Approved 2026-11-18; changed and approved 2026-11-24 |
@@ -60,27 +62,28 @@ left out. The drawing stays the target.
 | 4 | [T. Peers list](#t-peers-list) | Approved 2026-11-18 |
 | 4 | [U. Peer page](#u-peer-page) | Approved 2026-11-18; changed and approved 2026-11-24 |
 | 4 | [V. Ping and Route](#v-ping-and-route) | Approved 2026-11-18 |
+| 4 | [AR. Two-way Ping](#ar-two-way-ping) | Proposed 2026-12-08 |
 | 4 | [W. Manual path](#w-manual-path) | Approved 2026-11-18 |
 | 4 | [X. Repeaters and Discover](#x-repeaters-and-discover) | Approved 2026-11-18 |
-| 4 | [Y. Add peer and import](#y-add-peer-and-import) | Approved 2026-11-18; changed and approved 2026-11-24 |
-| 4 | [Z. Exchanging contacts](#z-exchanging-contacts) | Approved 2026-11-18 |
-| 4 | [AA. QR scanner](#aa-qr-scanner) | Approved 2026-11-18; changed and approved 2026-11-24 |
+| 4 | [Y. Add peer and import](#y-add-peer-and-import) | Approved 2026-11-18; changed and approved 2026-11-24; boards 1 and 2 superseded by the radar |
+| 4 | [Z. Exchanging contacts](#z-exchanging-contacts) | Approved 2026-11-18; boards 1, 2, 5, and 7 superseded by the radar |
+| 4 | [AA. QR scanner](#aa-qr-scanner) | Approved 2026-11-18; changed and approved 2026-11-24; scanning from Add peer superseded by Other ways |
 | 4 | [AB. Sharing](#ab-sharing) | Approved 2026-11-18 |
-| 4 | [AC. Channels](#ac-channels) | Approved 2026-11-18 |
-| 4 | [AN. New channel chat](#an-new-channel-chat) | Approved 2026-11-23 |
+| 4 | [AC. Groups](#ac-groups) | Approved 2026-11-18 |
+| 4 | [AN. New group chat](#an-new-group-chat) | Approved 2026-11-23 |
 | 5 | [AD. Map](#ad-map) | Approved 2026-11-18 |
 | 5 | [AE. Place picker](#ae-place-picker) | Approved 2026-11-18; changed and approved 2026-11-25 |
 | 5 | [AF. Region suggestion](#af-region-suggestion) | Approved 2026-11-18; changed and approved 2026-11-25 |
 | 5 | [AG. Radio Detail](#ag-radio-detail) | Approved 2026-11-18 |
 | 5 | [AH. Choosing a radio](#ah-choosing-a-radio) | Approved 2026-11-18 |
-| 5 | [AI. Setting up a device](#ai-setting-up-a-device) | Approved 2026-11-18 |
+| 5 | [AI. Setting up a device](#ai-setting-up-a-device) | Approved 2026-11-18; choosing administrators superseded by the node picker |
 | 5 | [AJ. Remote management](#aj-remote-management) | Approved 2026-11-18; changed and approved 2026-11-25 |
-| 5 | [AK. Remote management, continued](#ak-remote-management-continued) | Approved 2026-11-18; changed and approved 2026-11-25 |
+| 5 | [AK. Remote management, continued](#ak-remote-management-continued) | Approved 2026-11-18; changed and approved 2026-11-25; Peer nodes and the node picker approved 2026-12-16 |
 | 5 | [AL. Settings](#al-settings) | Approved 2026-11-18; changed and approved 2026-11-25 |
 | 6a | [AO. Large-screen dialogs](#ao-large-screen-dialogs) | Approved 2026-11-29 |
 | 6a | [AP. App-level pages on large screens](#ap-app-level-pages-on-large-screens) | Approved 2026-11-29 |
-| 6a | Changed boards: [E](#e-list-detail-on-tablets-and-foldables) 1 and 3 notes, [AC](#ac-channels) 14, [AJ](#aj-remote-management) 10 note, [AK](#ak-remote-management-continued) 4 | Approved 2026-11-29 |
-| 6b | Large text | Not drawn yet |
+| 6a | Changed boards: [E](#e-list-detail-on-tablets-and-foldables) 1 and 3 notes, [AC](#ac-groups) 14, [AJ](#aj-remote-management) 10 note, [AK](#ak-remote-management-continued) 4 | Approved 2026-11-29 |
+| 6b | [AQ. Large text](#aq-large-text) | Approved 2026-11-30 |
 
 # Batch 1: Design language and shell
 
@@ -96,7 +99,7 @@ approved before the others are drawn in detail.
   extrapolated to light. No in-app theme picker.
 - **Warning:** one role added to Material's set, the communicator's amber, for
   attention banners.
-- **Fixed colors:** peer avatars, channel badges, and sent bubbles never take
+- **Fixed colors:** peer avatars, group badges, and sent bubbles never take
   theme color. Public and EMERGENCY follow iOS's light and dark pair. A sent
   bubble is blue, green, or violet by who can read it, the same in every theme.
 - **Type:** the system sans at the Material 3 scale; the system monospace for
@@ -104,26 +107,27 @@ approved before the others are drawn in detail.
 - **Shape:** the Material 3 corner scale for containers; the canonical outlines
   for avatars and badges, outside that scale.
 
-## B. Avatars and channel badges
+## B. Avatars and group badges
 
-[![Avatar and badge mockups: the canonical peer avatar examples and sizes, the sent-bubble tints that show PFS instead, channel badges with their titles, and conversation and peer rows in light and dark](mockups/avatars-and-badges.svg)](mockups/avatars-and-badges.svg)
+[![Avatar and badge mockups: the canonical peer avatar examples and sizes, the sent-bubble tints that show PFS instead, group badges with their titles, and conversation and peer rows in light and dark](mockups/avatars-and-badges.svg)](mockups/avatars-and-badges.svg)
 
 - Drawn from [Peer Identity](../peer-identity-and-sessions.md) and
-  [Channel Badges](../channel-badges.md) without restyling: fill, lettering,
+  [Group Badges](../group-badges.md) without restyling: fill, lettering,
   outline, and text color all follow the canonical rules.
 - Sizes: 32 dp in a top app bar, 40 dp in a list, 56 dp on a card, 96 dp at the
   top of a page.
-- Avatars carry no session state. PFS shows as the violet of a bubble sent under
-  a PFS session, as on iOS and the communicator. Text names PFS only where a
-  choice depends on it, such as resending a message first sent under it.
+- Avatars carry no session state. In a conversation, PFS shows as the violet of
+  a bubble sent under a PFS session, as on iOS and the communicator. The peer
+  page states it with **Automatic PFS** and **PFS session**
+  ([PFS on Peer Detail](../peer-identity-and-sessions.md#pfs-on-peer-detail)).
 
 ## C. Navigation bar, rail, and back
 
-[![Navigation mockups: Conversations and Peers roots with the bottom bar in light and dark, a pushed peer page keeping the bar, a thread hiding it, predictive back from a thread, and the wide rail at medium width](mockups/navigation.svg)](mockups/navigation.svg)
+[![Navigation mockups: Chats and Peers roots with the bottom bar in light and dark, a pushed peer page keeping the bar, a thread hiding it, predictive back from a thread, and the wide rail at medium width](mockups/navigation.svg)](mockups/navigation.svg)
 
 - Four destinations in the iOS order, as a bottom bar under 600 dp and a rail
   from 600 dp.
-- The Conversations item badges the count of conversations with unread
+- The Chats item badges the count of conversations with unread
   messages.
 - Roots carry **Search** and **Scan**; the radio control is always the last
   thing in the top app bar.
@@ -133,7 +137,7 @@ approved before the others are drawn in detail.
 
 ## D. Radio control and problem banner
 
-[![Radio control and banner mockups: every radio control state in light and dark with its TalkBack label, every problem banner in light and dark, and the banner on a Conversations root and in a thread](mockups/radio-control.svg)](mockups/radio-control.svg)
+[![Radio control and banner mockups: every radio control state in light and dark with its TalkBack label, every problem banner in light and dark, and the banner on a Chats root and in a thread](mockups/radio-control.svg)](mockups/radio-control.svg)
 
 - The control is a fixed-width tonal pill holding the link glyph and the power
   glyph, centered as a group, so screen actions never shift as the radio's
@@ -148,9 +152,9 @@ approved before the others are drawn in detail.
 
 ## E. List-detail on tablets and foldables
 
-[![List-detail mockups: Conversations on a tablet with a thread open, Peers on a tablet with nothing open and the radio banner, and Settings on an unfolded foldable](mockups/list-detail.svg)](mockups/list-detail.svg)
+[![List-detail mockups: Chats on a tablet with a thread open, Peers on a tablet with nothing open and the radio banner, and Settings on an unfolded foldable](mockups/list-detail.svg)](mockups/list-detail.svg)
 
-- `ListDetailPaneScaffold` for Conversations, Peers, and Settings from 840 dp.
+- `ListDetailPaneScaffold` for Chats, Peers, and Settings from 840 dp.
 - On rail layouts the radio control lives in the rail's header and the banner
   spans the content area, so neither belongs to a pane.
 - An empty detail pane shows the destination's icon and one line: "No
@@ -159,6 +163,7 @@ approved before the others are drawn in detail.
 - The handle between the panes settles at three points: the 360 dp list,
   half and half, and a 360 dp detail pane. On a foldable the split sits on the
   hinge, with no handle (batch 6a).
+- **Phase 5:** the handle is Material's own drag handle, in its stock look.
 
 ## F. Storage unavailable
 
@@ -193,34 +198,34 @@ notes say so and [open decisions](open-decisions.md#conversations) explain why.
 
 [![Conversation list mockups: the list with every preview kind, empty and loading states, search with results and with none, the new-chat sheet, swipe to delete, and the two delete confirmations](mockups/conversation-list.svg)](mockups/conversation-list.svg)
 
-- One list for direct and channel conversations, newest first, with iOS's
-  previews: "You:", the channel sender, "Draft:", "Message deleted", and
+- One list for direct chats and Group Chats, newest first, with iOS's
+  previews: "You:", the Group Chat sender, "Draft:", "Message deleted", and
   "No messages yet".
 - **New chat** is an extended FAB opening a sheet with iOS's two ways in.
 - Search covers the list pane and its top app bar; on a phone the navigation
   bar stays below it. Results are grouped as on iOS. It finds conversations,
-  peers, joined channels, and heard nodes, not message text.
+  peers, joined groups, and heard nodes, not message text.
 - Swiping a row away shows a delete glyph and "Delete", or "Leave" for a
-  channel chat, then asks first with iOS's wording. A short swipe springs
+  Group Chat, then asks first with iOS's wording. A short swipe springs
   back.
 - **Phase 1:** no **Scan** and no **New chat**. The empty state is its icon
   and "No conversations", without the body and buttons, which point at them.
 
 ## H. Threads
 
-[![Thread mockups: a direct thread, a channel thread with senders and a gap, jump to latest, an empty thread, and the EMERGENCY certification sheet](mockups/threads.svg)](mockups/threads.svg)
+[![Thread mockups: a direct thread, a Group Chat thread with senders and a gap, jump to latest, an empty thread, and the EMERGENCY certification sheet](mockups/threads.svg)](mockups/threads.svg)
 
 - The top app bar holds Back, the avatar and title, and the radio control.
   There is no subtitle, and tapping the title opens conversation info.
 - Threads hide the navigation bar; the composer owns the bottom edge.
 - A time line appears after an hour's gap, in the locale's date and time
-  format; the day is bold only for Today and Yesterday. Channel runs are named
-  above and carry the sender's avatar.
+  format; the day is bold only for Today and Yesterday. Group Chat runs are
+  named above and carry the sender's avatar.
 - A gap of missing messages is a tappable placeholder.
 - EMERGENCY asks for certification before the first such action, and again
   once 24 hours pass with no send there or the app's core restarts.
 - **Jump to latest** shows while newer messages exist beyond the loaded ones.
-- An unnamed channel sender is "Member" and the node hint, never an address
+- An unnamed Group Chat sender is "Member" and the node hint, never an address
   prefix.
 - A conversation is marked read only while its thread is the page shown, the
   app is in the foreground, and the newest message is on screen. A thread seen
@@ -240,8 +245,7 @@ notes say so and [open decisions](open-decisions.md#conversations) explain why.
   red, with a retry button.
 - Long press shows the reaction bar and a menu. Delete is "Delete for
   everyone".
-- Resending a message first sent under PFS offers to send it without forward
-  secrecy, the one place text names PFS.
+- Resending a message first sent under PFS offers **Send without PFS**.
 - Message details is a full page with iOS's sections.
 - **Phase 1:** captions carry no retry button, and there is no long-press
   menu, delete, resend, or details.
@@ -255,7 +259,10 @@ notes say so and [open decisions](open-decisions.md#conversations) explain why.
 - Tapping a quote jumps to the original and highlights it briefly.
 - Reaction chips sit across the bubble's bottom edge. Mine is filled with the
   conversation's color; one that failed is faded.
-- Where the system font lacks ð©·, its chip and TalkBack label show â¤ï¸; the
+- Long press offers the six reactions on one row. Under them, ⊕ opens the
+  platform's emoji picker in a sheet, with the emoji lately picked beside it.
+  Common emoji fill the row until there are enough of those.
+- Where the system font lacks 🩷, its chip and TalkBack label show ❤️; the
   stored reaction is unchanged.
 - **Phase 1:** no swipe to reply and no reply composer.
 
@@ -276,23 +283,24 @@ notes say so and [open decisions](open-decisions.md#conversations) explain why.
   disabled look in every state; the cursor takes the security color. The
   blocked line has no Connect radio button, and there is no editing or
   not-sent alert.
+- **Phase 5:** Send is a 48 dp target.
 
 ## L. Conversation info
 
-[![Conversation info mockups: a channel conversation's page with its routing, the EMERGENCY variant, adding a region, the hop limit menu, the clear confirmation, and the channel member sheet](mockups/conversation-info.svg)](mockups/conversation-info.svg)
+[![Conversation info mockups: a Group Chat's page with its routing, the EMERGENCY variant, adding a region, the hop limit menu, the clear confirmation, and the group member sheet](mockups/conversation-info.svg)](mockups/conversation-info.svg)
 
-- A channel conversation has its own page, as on iOS; a direct conversation's
-  title opens the peer page (batch 4).
-- **Routing** limits what this phone sends in the channel: any number of
+- A Group Chat has its own page, as on iOS; a direct conversation's title
+  opens the peer page (batch 4).
+- **Routing** limits what this phone sends in the group: any number of
   regions, or none, and a maximum hop count. Public and EMERGENCY keep the
   protocol's fixed 10 hops. The section is gated on
-  [several regions on a channel](open-decisions.md#several-regions-on-a-channel),
+  [several regions on a group](open-decisions.md#several-regions-on-a-group),
   a deferred protocol change; until it lands the page is built without it.
 - **Clear all messages** erases only this phone's history and keeps the
   conversation. With nothing to clear it is dimmed, here and on the peer
   page, and the peer page shows it whenever there is a conversation. It is
   also dimmed until the messages are counted, a moment after the page opens.
-- A channel sender's avatar opens a member sheet with **Request identity**
+- A Group Chat sender's avatar opens a member sheet with **Request identity**
   for someone not saved.
 
 ## M. Notifications
@@ -302,15 +310,15 @@ notes say so and [open decisions](open-decisions.md#conversations) explain why.
 - The boards show Android's own shade and lock screen; the app has no
   notification list of its own.
 - Messages use MessagingStyle conversations with the canonical avatar or
-  channel badge, and offer Reply and Mark as read.
+  group badge, and offer Reply and Mark as read.
 - The radio's ongoing notification is silent. It always states the power
   state and opens Radio Detail.
 - The lock screen version hides sender and content. iOS's failure notices are
   kept word for word.
 
-## N. Conversations on tablets
+## N. Chats on tablets {#n-conversations-on-tablets}
 
-[![Tablet conversation mockups: the list and an open channel thread in light, and the same with the radio disconnected in dark](mockups/conversations-tablet.svg)](mockups/conversations-tablet.svg)
+[![Tablet conversation mockups: the list and an open Group Chat thread in light, and the same with the radio disconnected in dark](mockups/conversations-tablet.svg)](mockups/conversations-tablet.svg)
 
 - The batch 1 list-detail layout with a thread in the detail pane. Its top app
   bar has no Back; the overflow holds conversation info.
@@ -333,7 +341,7 @@ key storage. Where Android departs from it, the board's notes say so and
   with what happened and why.
 - Connect a radio lists radios in pairing mode with their board photos, as
   iOS's picker does. Tapping one adds it; **Set up later** skips.
-- Onboarding ends on Conversations with Public listed, joined and muted, as on
+- Onboarding ends on Chats with Public listed, joined and muted, as on
   iOS. EMERGENCY is joined and muted too, and found through search until it
   has a conversation. There is no preset or completion step.
 - **Phase 1:** onboarding is Welcome alone. Connect a radio is built over a
@@ -380,8 +388,11 @@ key storage. Where Android departs from it, the board's notes say so and
   20 min, 30 min, 1 h, or 4 h for the beacon; Off, 1 h, 4 h, 12 h, or 24 h for
   the identity. Choosing applies and closes it.
 - Debug staging hides Erase identity and Start over everywhere, and never
-  touches the live identity or channel keys.
+  touches the live identity or group keys.
 - **Phase 1:** no Share location or Precision.
+- **Phase 5:** cell sizes follow the locale's measurement system, so a US or
+  UK English phone shows feet and miles where the boards draw meters and
+  kilometers.
 
 ## S. Manage space
 
@@ -392,11 +403,11 @@ key storage. Where Android departs from it, the board's notes say so and
 - The screen offers Erase identity and Start over with their usual
   confirmations, then closes back to the system page. Start over asks twice.
 
-# Batch 4: Peers and channels
+# Batch 4: Peers and groups
 
 Drawn from the iOS app as built, with the iOS peer-page redesign. Where Android
 departs from it, the board's notes say so and
-[open decisions](open-decisions.md#peers-and-channels) explain why.
+[open decisions](open-decisions.md#peers-and-groups) explain why.
 
 ## T. Peers list
 
@@ -436,6 +447,31 @@ departs from it, the board's notes say so and
 - An unmatched repeater hint has the lookup button; a named repeater opens its
   page.
 
+## AR. Two-way Ping
+
+[![Two-way Ping mockups: the same path both ways, different paths out and back, waiting, the way out not reported, answered on retry, a trace without signal with a bridged hop, and a truncated way out](mockups/two-way-ping.svg)](mockups/two-way-ping.svg)
+
+Proposed: the Ping sheet of [V](#v-ping-and-route), showing the way out as
+well as the way back.
+
+- Ping asks for a Route Report, so a reply says how the ping went out. A node
+  that sends a plain ack instead leaves the way out a dotted rail with a
+  question mark.
+- The way out runs down the left rail and the way back up the right; the rails
+  never bend. Each stop is a dot. Hints both ways crossed in the same order
+  share a row, tied to both rails; any other hint gets a row of its own, tied
+  to one rail, its name beside that rail. The pairing is the longest common sequence of hints, kept in
+  order, so a row never holds two different hints. A shared row may still be
+  two repeaters that share a hint.
+- Each hop is a triangle pointing the way it was sent, numbered from its
+  sender, in the gap just before the stop that heard it, with that reading
+  beside it. The hop counts and earlier pings use the same triangles.
+- A hop with no signal is a bare triangle; a hop over a link that is not radio
+  reads **Bridged**; a stretch a truncated trace lost is dotted and counts its
+  unnamed repeaters.
+- Answered only on retry, the retry arrows replace the check, and the way out
+  is the retry's.
+
 ## W. Manual path
 
 [![Manual path mockups: the editor, a direct path, adding a hop from a repeater's neighbors, entering a repeater hint, two hints that fit, discarding changes, and the learned-path prompt in a thread](mockups/manual-path.svg)](mockups/manual-path.svg)
@@ -464,14 +500,19 @@ departs from it, the board's notes say so and
 
 [![Add peer mockups: the page with nearby devices, the identity field and your code, without a radio and with a link that does not parse, and the import preview signed and unsigned](mockups/add-peer.svg)](mockups/add-peer.svg)
 
+- **Superseded:** boards 1 and 2. Add peer opens on **Meet in person**, the
+  radar, with **Other ways** below it: **Scan code**, **My code**, and
+  **Enter address**. The radar and tiles are specified in
+  [Exchanging contacts in person](../import-discovery-sharing.md#exchanging-contacts-in-person);
+  `ExchangeShots` and `AddPeerShots` are their visual record. The identity
+  field and **Preview** move to the **Enter address** page.
 - The Add peer FAB pushes a page on the Peers stack; **New message** in
-  Conversations pushes the same page on the Conversations stack. Nearby comes
-  first, then the identity field with its scan button, then **Show your
-  code**.
-- A typed or scanned node link goes through the import preview: a bottom
-  sheet with the advertised details, their signature status, and a local
-  name, ending in **Save peer** or **Message**. An opened node link goes
-  straight to the peer page; only a link that does not parse opens the
+  Chats pushes the same page on the Chats stack.
+- A node link typed on Enter address, or scanned from the Scan code tile,
+  goes through the import preview (boards 3 and 4): a bottom sheet over
+  Enter address with the advertised details, their signature status, and a
+  local name, ending in **Save peer** or **Message**. An opened node link
+  goes straight to the peer page; only a link that does not parse opens the
   preview, to say what is wrong with it.
 - That link opens Add peer as a sheet (board 5) over whatever was showing:
   the field holds the link with what is wrong under it, and **Preview**
@@ -481,18 +522,25 @@ departs from it, the board's notes say so and
 
 [![Contact exchange mockups: being asked, waiting, comparing codes, after Same, codes that differ, the unsaved peer afterward, and the nearby glyphs](mockups/nearby-exchange.svg)](mockups/nearby-exchange.svg)
 
-- The iOS flow on Android pages: being asked is a sheet over Add peer; the
-  exchange is pushed in the Peers stack.
-- Same and Different sit at the bottom. The new peer's page replaces the
-  exchange, so Back never returns to the code.
+- **Superseded:** boards 1, 2, and 5, and the nearness bars in board 7.
+  Asking, being asked, and endings stay on Add peer's radar, as
+  [Exchanging contacts in person](../import-discovery-sharing.md#exchanging-contacts-in-person)
+  specifies; `ExchangeShots` is their visual record. There is no asking
+  sheet.
+- Comparing codes (boards 3 and 4) is the one page pushed in the Peers
+  stack. Same and Different sit at the bottom. The new peer's page (board 6)
+  replaces Add peer and the code page, so Back never returns to the code.
 
 ## AA. QR scanner
 
-[![QR scanner mockups: scanning, a code that is not a UMSH code, a node code opening the import preview over Peers, and a channel code opening the join preview over Conversations](mockups/qr-scanner.svg)](mockups/qr-scanner.svg)
+[![QR scanner mockups: scanning, a code that is not a UMSH code, a node code opening the import preview over Peers, and a group code opening the join preview over Chats](mockups/qr-scanner.svg)](mockups/qr-scanner.svg)
 
 - One scanner, full screen above the shell, opened by **Scan** on the
-  Conversations and Peers roots and by the scan button in the Add peer and
-  Join channel fields.
+  Chats and Peers roots, by Add peer's **Scan code** tile, and by the scan
+  button in the Enter address and Join group fields.
+- **Superseded:** a node code scanned from Add peer opens Enter address with
+  its preview, not a sheet over the radar, as
+  [Other ways](../import-discovery-sharing.md#other-ways) specifies.
 - Only `umsh:` codes are accepted; anything else is reported as **Not a UMSH
   code** while scanning continues.
 - Another app holding the camera for more than about 2 s puts **Camera in
@@ -511,32 +559,32 @@ departs from it, the board's notes say so and
 - On Android 13 and later the system confirms a copy, so the app shows
   nothing of its own.
 
-## AC. Channels
+## AC. Groups
 
-[![Channel mockups: the channels list, the add menu, the empty state, creating a private channel, joining by name or invitation with each preview, the channel page, leaving, the invitation sheet, and the list-detail layout on a tablet](mockups/channels.svg)](mockups/channels.svg)
+[![Group mockups: the groups list, the add menu, the empty state, creating a private group, joining by name or invitation with each preview, the group page, leaving, the invitation sheet, and the list-detail layout on a tablet](mockups/groups.svg)](mockups/groups.svg)
 
-- **Settings âº Channels** lists the channels this phone has joined. The FAB
-  offers **Join channel** and **New private channel**.
-- Join channel takes a name or an invitation and previews it without joining.
+- **Settings › Groups** lists the groups this phone has joined. The FAB
+  offers **Join group** and **New private group**.
+- Join group takes a name or an invitation and previews it without joining.
   A key already held updates its details; a name already in use gets a
   suggestion to choose another, never a requirement.
-- The channel page holds the channel's details, alias, Share, and Leave
-  channel. Routing stays in Conversation info.
-- Nothing here concerns the radio's own channels, which will be managed
+- The group page holds the group's details, alias, Share, and Leave group.
+  Routing stays in Conversation info.
+- Nothing here concerns the radio's own groups, which will be managed
   separately.
-- A private channel's invitation shows its warning before the code.
-- On a tablet, Channels opens in the Settings detail pane's card in a 600 dp
+- A private group's invitation shows its warning before the code.
+- On a tablet, Groups opens in the Settings detail pane's card in a 600 dp
   column (board 14, redrawn in batch 6a).
 
-## AN. New channel chat
+## AN. New group chat
 
-[![New channel chat mockups: the sheet of joined channels without a conversation and Join a channel, the sheet with only Join a channel, and the sheet in dark](mockups/new-channel-chat.svg)](mockups/new-channel-chat.svg)
+[![New group chat mockups: the sheet of joined groups without a conversation and Join a group, the sheet with only Join a group, and the sheet in dark](mockups/new-group-chat.svg)](mockups/new-group-chat.svg)
 
-- **New channel chat** on the New chat sheet opens a bottom sheet of the
-  joined channels that have no conversation yet. Tapping one starts its
-  conversation.
-- **Join a channelâ¦** opens Join channel. A channel joined from here opens
-  its conversation; joining from Settings does not.
+- **New group chat** on the New chat sheet opens a bottom sheet of the
+  joined groups that have no conversation yet. Tapping one starts its
+  Group Chat.
+- **Join a group…** opens Join group. A group joined from here opens its
+  Group Chat; joining from Settings does not.
 
 # Batch 5: Map, radio, and management
 
@@ -544,7 +592,7 @@ Drawn from the iOS app as built. Where the built screen is weaker than the iOS
 spec, as with Radio Detail and the Settings overview, the drawing follows the
 spec instead. Where Android departs from iOS, the board's notes say so and
 [open decisions](open-decisions.md#map-radio-and-management) explain why. No
-screen in this batch shows or edits the radio's own channel list.
+screen in this batch shows or edits the radio's own group list.
 
 ## AD. Map
 
@@ -631,6 +679,8 @@ screen in this batch shows or edits the radio's own channel list.
 - A device row's long press offers **Remove**, which stops this phone listing
   it. A repeater's regions are filled from the phone only when location is
   already allowed, with **Undo** beside a one-line note.
+- **Add administrators** opens the [node picker](#ak-remote-management-continued),
+  in place of the **Add a node** menu these boards draw.
 - A session that ends on purpose (DFU, restart, factory reset, Bluetooth off,
   cleared pairings) returns to the goal; one that fails says why first.
 
@@ -652,6 +702,13 @@ screen in this batch shows or edits the radio's own channel list.
   attached, as Radio Detail does.
 - In a detail pane, Manage device and its pages draw the pane's card; beside
   the rail they draw without one (batch 6a).
+- **Phase 5:** under the device card, **Companion radio for** names the node
+  whose companion radio the device is, and says **Connected** or
+  **Detached** when the device does. A tap opens that node's page; **This
+  phone** has none. This phone's own radio has no such section.
+- **Phase 5:** altitude follows the locale's measurement system: a US or UK
+  English phone shows and takes feet. The time-zone list draws the
+  pane's card like the rest of Manage.
 
 ## AK. Remote management, continued
 
@@ -660,11 +717,29 @@ screen in this batch shows or edits the radio's own channel list.
 - Bluetooth, Wi-Fi, Network, Bridge, Peer nodes, and Time, each with iOS's
   rows and confirmations.
 - Joining or editing a Wi-Fi network is a full-screen dialog.
-- Peer nodes applies each change at once, so it has no Apply.
+- Peer nodes applies each change at once, so it has no Apply. Its rows and
+  how nodes are added are as the next board draws them.
 - Network's gateway is **Router**, the IP term. Bridge names a device that
   does not forward **Leaf**.
 - Time names the zone by its rule and offset, gives the device time with its
   date, and says which clock is ahead ("3 sec ahead of this phone").
+
+[![Peer nodes and node picker mockups: a device's administrators and peers across the mesh, choosing peers, three of them picked, a search reaching nodes not saved, a full administrator list, adding a node by its address, and a device's nodes over Bluetooth with this phone's menu](mockups/node-picker.svg)](mockups/node-picker.svg)
+
+- **Administrators** come first, with how many of the eight places are
+  taken. This phone heads a list it is on. Where it is missing it is dimmed,
+  after the nodes the device holds, with **Add** beside it.
+- A tap opens a node's page, a long press offers **Remove**. This phone
+  can't be removed as administrator over the mesh, and the footer says so.
+- An unknown node lists last. Its own page can ask it who it is.
+- The **node picker** is a full-screen dialog that any list of nodes can
+  open: Peer nodes and device setup do. It knows only the list's name, what
+  the list holds, what it never takes, and its limit.
+- It uses the Peers list's sort and filter chips. A search reaches every
+  node heard, and a whole address, or a scanned code, names one node this
+  phone may never have heard. Choosing a node doesn't save it.
+- The nodes picked wait in a bar at the bottom, above the keyboard. Back
+  clears the search first, then closes.
 
 ## AL. Settings
 
@@ -673,8 +748,8 @@ screen in this batch shows or edits the radio's own channel list.
 - The overview: Identity, Radios, Mesh, and This app. Nothing destructive is
   on it.
 - **Routing** holds Reach; **Storage** holds Start over, which also clears
-  the map's cached tiles. Routing's "Channels can set their own." waits until a
-  channel can set its own hops.
+  the map's cached tiles. Routing's "Groups can set their own." waits until a
+  group can set its own hops.
 - **Notifications** lists the notification channels and the lock-screen
   option. **Diagnostics** follows iOS's page: versions, this app's log, and
   **Share diagnostics**, with no share preview. **About** is new.
@@ -685,16 +760,17 @@ screen in this batch shows or edits the radio's own channel list.
 
 Batch 6a places the approved screens on wide windows: tablets, unfolded
 foldables, medium-width windows, and phones in landscape. Each screen's content
-stays as its phone board draws it. Batch 6b, large text, follows the audits.
+stays as its phone board draws it. Batch 6b draws the same screens at large
+font sizes, from what the audits found. Both are built (Phase 5).
 [Open decisions](open-decisions.md#large-screens) explain the choices, and
 [product structure](product-structure.md#app-level-pages-and-dialogs-on-wide-windows)
 states the rules.
 
 ## AO. Large-screen dialogs
 
-[![Large-screen dialog mockups: New channel in the dialog surface over Settings on a tablet, Join channel with the keyboard up, a dialog open with the radio disconnected, the dialog on an unfolded foldable and the full-screen form on the folded one, and New channel beside the rail at medium width](mockups/large-screen-dialogs.svg)](mockups/large-screen-dialogs.svg)
+[![Large-screen dialog mockups: New group in the dialog surface over Settings on a tablet, Join group with the keyboard up, a dialog open with the radio disconnected, the dialog on an unfolded foldable and the full-screen form on the folded one, and New group beside the rail at medium width](mockups/large-screen-dialogs.svg)](mockups/large-screen-dialogs.svg)
 
-- From 840 dp wide and 480 dp tall, **Join channel**, **New channel**, a
+- From 840 dp wide and 480 dp tall, **Join group**, **New group**, a
   device's **Wi-Fi network**, **Regions for this place**, and **Choose a
   radio** open in a dialog surface: at most 640 dp wide, over a scrim on the
   content area only. The rail stays live.
@@ -706,6 +782,9 @@ states the rules.
 - Narrower or shorter windows, a phone in landscape included, show the
   full-screen form in the content area beside the rail. Folding keeps the
   entry and its text.
+- **Phase 5:** the surface is a fixed size, 90% of the window or the space
+  above the keyboard, rather than wrapping a short form. Choose a
+  radio in the surface keeps its Back arrow.
 
 ## AP. App-level pages on large screens
 
@@ -719,4 +798,34 @@ states the rules.
   selection closes these pages first, through their guards.
 - No host row and no **Replace host**, as on a phone.
 - Beside the rail, pages draw without the detail pane's card.
+- **Phase 5:** pages and the surface open and close without motion; the back
+  gesture shrinks the top one only when going back reveals what is beneath
+ . **Apply and go back**, chosen when a rail selection asks, applies
+  and stays on the destination; a second tap switches.
+
+## AQ. Large text
+
+[![Large-text mockups at 200% font size: reflowed conversation and peer rows with a tablet list pane at 150%, settings and management rows with stacked segmented buttons, the top bar with the title on its own rows, dialogs in landscape and portrait, map, neighbor, and group rows, a thread with the reaction sheet, the problem banner at 200% and 130%, contact exchange with stacked buttons, and the peer page](mockups/large-text.svg)](mockups/large-text.svg)
+
+- Boards are a 360 × 800 dp phone at 200%, unless a board says otherwise.
+- A row reflows when its width divided by the font scale is under 250 dp.
+  Reflowed, titles take every line they need; a value or a time moves under
+  the text at the start, and a switch moves under it at the end. Below the
+  threshold, a value takes at most half the row and wraps there.
+- When rows reflow, a top bar whose title would be cut, or that has a
+  subtitle, puts the title on its own rows under Back, the actions, and the
+  radio control; they scroll away with the content. Threads keep one line.
+- When rows reflow, the problem banner shows its title and action only. At
+  any size its action moves under the text when beside it would leave the
+  text less than half the row.
+- Two buttons that do not fit side by side stack full width, the main action
+  on top. Segmented buttons whose labels would wrap stack one option per
+  line. Dialog buttons stack at the end, confirm on top.
+- The map's scale bar and attribution keep their size at every font size.
+- **Phase 5:**
+  - Reflowed, the peer page's verbs keep one row in thirds only when each
+    word fits its third; otherwise they stack one per line.
+  - Diagnostics' filter, IP method, Reach, the hint form, and Add hop's tabs
+    stack by AQ-2's rule, as Forwarding does.
+  - The stored-data banner drops its detail line too.
 

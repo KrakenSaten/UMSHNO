@@ -4,7 +4,7 @@
 //! [`run`] takes the host's side of the link as [`HostEvent`]s, each
 //! attach bringing the sink its replies go to, and puts what the device
 //! transmits on a [`Medium`], which also brings it what it hears. The LAN
-//! virtual radio's medium is its multicast group (`lan::LanGroup`); a
+//! virtual radio's medium is its IP multicast group (`lan::LanGroup`); a
 //! staged mesh's is memory. [`spawn`] gives such a device a thread of its
 //! own.
 
@@ -97,10 +97,9 @@ where
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(name.to_owned())
-        // A whole device, its MAC included, lives inside the future, which
-        // is polled (and moved during construction) on this thread's stack.
-        // The platform default for a secondary thread (512 KiB–2 MiB) is
-        // not enough headroom for that, as for the mobile mesh worker.
+        // What runs here is a whole node, or several, polled on this
+        // thread's stack; an unoptimized build's poll frames outgrow the
+        // platform default (512 KiB–2 MiB for secondary threads).
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

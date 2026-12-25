@@ -1,74 +1,86 @@
 //! The node, against the soft device's real session through the device's
-//! own interface, and fed channel frames as the device node hands them
+//! own interface, and fed group frames as the device node hands them
 //! over.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod support;
 
 use support::{Port, SharedFlash, config, device, phone_inserts, provision, starting_keys};
-use umsh_communicator::settings::{SAVE_DELAY_MS, STATISTICS_READ_MS};
+use umsh_communicator::settings::{SAVE_DELAY_MS, STATISTICS_READ_MS, Settings};
 use umsh_communicator::task::Command;
-use umsh_communicator::task::{Arrival, AskWay, HeldRoute, Learned, Secrecy};
+use umsh_communicator::task::{
+    Arrival, AskWay, HeldRoute, Learned, Secrecy, SecrecyRead, WayTrace,
+};
 use umsh_communicator::{
-    ChannelCrypto, ChatStore, Clock, CommunicatorNode, FlashMap, FlashMapStore, MemoryStore, Quota,
+    ChatStore, Clock, CommunicatorNode, FlashMap, FlashMapStore, GroupCrypto, MemoryStore, Quota,
     Seeds,
 };
 use umsh_core::options::HopSignal;
 use umsh_core::{
-    ChannelId, ChannelKey, ChannelTag, Fcf, PacketHeader, PacketType, ParsedOptions, PayloadType,
-    PublicKey, RepeaterHint, SourceAddrRef,
+    Fcf, GroupHint, GroupKey, PacketHeader, PacketType, ParsedOptions, PayloadType, PublicKey,
+    RepeaterHint, ShortGroupId, SourceAddrRef,
 };
 use umsh_crypto::CryptoEngine;
 use umsh_crypto::NodeIdentity;
 use umsh_crypto::software::{SoftwareAes, SoftwareIdentity, SoftwareSha256};
-use umsh_mac::{CachedRoute, ChannelInfoRef, ReceivedPacketRef, RxMetadata, SignatureStatus, Snr};
-use umsh_node::{IdentityUpdate, NodeCapabilities, NodeIdentityPayload, NodeRole};
-use umsh_text::ConversationKey;
-use umsh_text::chat::ChatFacade;
-use umsh_text::engine::{ComposeIntent, EngineConfig, RegardingRef};
-use umsh_text::node_adapter::{
-    Inbound, InboundText, RxSummary, Sent, WellKnownChannels, inbound_text,
+use umsh_mac::{CachedRoute, GroupInfoRef, ReceivedPacketRef, RxMetadata, SignatureStatus, Snr};
+use umsh_node::{
+    IdentityUpdate, NodeCapabilities, NodeIdentityPayload, NodeRole, PfsEndReason, PfsFailure,
 };
-use umsh_text::validate::DirectChannelProfile;
+use umsh_text::ConversationKey;
+use umsh_text::chat::{ChatFacade, ChatOutput, TextSource};
+use umsh_text::engine::{ArchiveResult, ComposeIntent, EngineConfig, RegardingRef};
+use umsh_text::node_adapter::{
+    Inbound, InboundText, RxSummary, Sent, WellKnownGroups, inbound_text,
+};
+use umsh_text::validate::DirectAndGroupProfile;
 use umsh_ulcp::frame;
 use umsh_ulcp::hdlc;
 use umsh_ulcp::ids::prop;
 use umsh_ulcp::profiles::VETTED;
 use umsh_ulcp_simdev::{SessionConfig, SimulatedDevice, TimeConfig};
 use umsh_ux_communicator::model::{
-    ChannelAccess, ChannelEntry, ChatKind, Chats, Delivery, Direction, Forwarding, HintRead,
-    KeyboardSettings, Leg, ListingAsk, MESSAGE_LEN, Node, NodeEvent, PeerEntry, PeerSummary,
-    PingView, Presence, Profile, Reaction, RouteKind, Rule, Setting, Shareable, Signal,
+    ChatKind, Chats, Delivery, Direction, DiscoverFilter, Forwarding, GroupAccess, GroupEntry,
+    HintRead, KeyboardSettings, Leg, Limits, LimitsLevel, ListingAsk, LostStretch, MAX_PATH,
+    MESSAGE_LEN, Node, NodeEvent, Parts, PeerEntry, PeerSummary, PingHop, PingReply, PingRow,
+    PingView, Presence, Profile, Reaction, RouteKind, Rule, SecrecyOutcome, SecrecyStatus, Setting,
+    Shareable, Signal, Stop, Unlock, Way,
 };
 
 /// 14:32 UTC, when the test clock starts.
 const STARTED: u32 = 1_792_247_520;
 
 /// A clock the test moves by hand.
-struct TestClock(AtomicU64);
+#[derive(Default)]
+struct TestClock {
+    ms: AtomicU64,
+    /// The time of day is not known.
+    unset: AtomicBool,
+}
 
 impl TestClock {
     fn set(&self, ms: u64) {
-        self.0.store(ms, Ordering::Relaxed);
+        self.ms.store(ms, Ordering::Relaxed);
     }
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.ms.load(Ordering::Relaxed)
     }
 
     fn wall(&self) -> Option<u32> {
-        Some(STARTED + (self.now_ms() / 1_000) as u32)
+        let known = !self.unset.load(Ordering::Relaxed);
+        known.then(|| STARTED + (self.now_ms() / 1_000) as u32)
     }
 }
 
-fn tag(key: &ChannelKey) -> ChannelTag {
-    CryptoEngine::new(SoftwareAes, SoftwareSha256).derive_channel_tag(key)
+fn short_id(key: &GroupKey) -> ShortGroupId {
+    CryptoEngine::new(SoftwareAes, SoftwareSha256).derive_short_group_id(key)
 }
 
 /// Anyone's key but the device's: the device's own is made at random.
@@ -85,11 +97,11 @@ fn node_with<S: ChatStore>(
     sim: &Rc<RefCell<SimulatedDevice>>,
     store: S,
 ) -> (CommunicatorNode<Port, S>, &'static TestClock) {
-    let clock: &'static TestClock = Box::leak(Box::new(TestClock(AtomicU64::new(0))));
+    let clock: &'static TestClock = Box::leak(Box::new(TestClock::default()));
     let node = CommunicatorNode::new(
         Port(sim.clone()),
         store,
-        ChannelCrypto::software(),
+        GroupCrypto::software(),
         &std::alloc::System,
         clock,
         Seeds {
@@ -145,11 +157,11 @@ fn chats<S: ChatStore>(node: &CommunicatorNode<Port, S>) -> Chats {
     chats
 }
 
-/// What a channel member's own chat session sends: `body` under the
+/// What a group member's own chat session sends: `body` under the
 /// Sender Handle `handle`, as the payload of one frame.
-fn composed(from: PublicKey, key: ChannelKey, handle: &str, body: &str) -> Vec<u8> {
+fn composed(from: PublicKey, key: GroupKey, handle: &str, body: &str) -> Vec<u8> {
     let mut peer: ChatFacade = ChatFacade::new(
-        DirectChannelProfile,
+        DirectAndGroupProfile,
         from,
         EngineConfig::default(),
         Seeds {
@@ -157,9 +169,11 @@ fn composed(from: PublicKey, key: ChannelKey, handle: &str, body: &str) -> Vec<u
             jitter_seed: 8,
         },
     );
-    peer.channels_mut().register(tag(&key), key, None);
+    peer.groups_mut().register(short_id(&key), key, None, None);
     peer.set_local_handle(handle);
-    let conversation = ConversationKey::ChannelGroup { channel: tag(&key) };
+    let conversation = ConversationKey::GroupChat {
+        group: short_id(&key),
+    };
     let batch = peer
         .compose(
             conversation,
@@ -176,14 +190,14 @@ fn composed(from: PublicKey, key: ChannelKey, handle: &str, body: &str) -> Vec<u
     outbound.transmissions()[0].payload.to_vec()
 }
 
-/// A channel frame from `from`, as the MAC hands it to the device node
-/// once its channel key has authenticated it.
-fn received(key: &ChannelKey, from: PublicKey, payload: &[u8]) -> InboundText {
-    channel_frame(key, from, true, payload)
+/// A group frame from `from`, as the MAC hands it to the device node
+/// once its group key has authenticated it.
+fn received(key: &GroupKey, from: PublicKey, payload: &[u8]) -> InboundText {
+    group_frame(key, from, true, payload)
 }
 
-/// A channel frame from `from`, naming them by full key or by hint.
-fn channel_frame(key: &ChannelKey, from: PublicKey, full_key: bool, payload: &[u8]) -> InboundText {
+/// A group frame from `from`, naming them by full key or by hint.
+fn group_frame(key: &GroupKey, from: PublicKey, full_key: bool, payload: &[u8]) -> InboundText {
     let mut bytes = vec![PayloadType::TextMessage as u8];
     bytes.extend_from_slice(payload);
     let header = PacketHeader {
@@ -191,7 +205,7 @@ fn channel_frame(key: &ChannelKey, from: PublicKey, full_key: bool, payload: &[u
         options_range: 0..0,
         flood_hops: None,
         dst: None,
-        channel: Some(ChannelId([0, 0])),
+        group: Some(GroupHint([0, 0])),
         source: if full_key {
             SourceAddrRef::FullKeyAt { offset: 0 }
         } else {
@@ -211,21 +225,102 @@ fn channel_frame(key: &ChannelKey, from: PublicKey, full_key: bool, payload: &[u
         full_key.then_some(from),
         Some(from.hint()),
         false,
-        Some(ChannelInfoRef {
-            id: ChannelId([0, 0]),
+        Some(GroupInfoRef {
+            hint: GroupHint([0, 0]),
             key,
         }),
         RxMetadata::new(Some(-97), Some(Snr::from_centibels(65)), None, None),
     );
     // Signed where a member's chat signs it, and verified, as the MAC
     // would have.
-    let well_known = WellKnownChannels::derive();
+    let well_known = WellKnownGroups::derive();
     let packet = if well_known.is_emergency(key) {
         packet.with_signature(SignatureStatus::Verified)
     } else {
         packet
     };
     match inbound_text(&packet, &LOCAL, &well_known) {
+        Some(Inbound::Text(text)) => text,
+        _ => panic!("not a text frame"),
+    }
+}
+
+/// What `from`'s chat session sends this device: `body` in a direct chat,
+/// or in a group-direct one on `group`, as the payload of one frame.
+fn composed_to(from: PublicKey, group: Option<GroupKey>, body: &str) -> Vec<u8> {
+    let mut peer: ChatFacade = ChatFacade::new(
+        DirectAndGroupProfile,
+        from,
+        EngineConfig::default(),
+        Seeds {
+            session_id: 7,
+            jitter_seed: 8,
+        },
+    );
+    let conversation = match group {
+        Some(key) => {
+            peer.groups_mut().register(short_id(&key), key, None, None);
+            ConversationKey::GroupDirect {
+                group: short_id(&key),
+                peer: LOCAL,
+            }
+        }
+        None => ConversationKey::Direct { peer: LOCAL },
+    };
+    let intent = ComposeIntent::Text {
+        body,
+        status: false,
+    };
+    let batch = peer.compose(conversation, 1, intent, None, 0).unwrap();
+    let outbound = peer.commit(batch).unwrap();
+    outbound.transmissions()[0].payload.to_vec()
+}
+
+/// A frame `from` addressed to this device, as the MAC hands it to the
+/// device node: a unicast, or on `group` a group unicast, asking for
+/// acknowledgment if `acked`.
+fn addressed_frame(
+    group: Option<&GroupKey>,
+    from: PublicKey,
+    payload: &[u8],
+    acked: bool,
+) -> InboundText {
+    let mut bytes = vec![PayloadType::TextMessage as u8];
+    bytes.extend_from_slice(payload);
+    let packet_type = match (group, acked) {
+        (Some(_), false) => PacketType::GroupUnicast,
+        (Some(_), true) => PacketType::GroupUnicastAckReq,
+        (None, false) => PacketType::Unicast,
+        (None, true) => PacketType::UnicastAckReq,
+    };
+    let header = PacketHeader {
+        fcf: Fcf::new(packet_type, true, false),
+        options_range: 0..0,
+        flood_hops: None,
+        dst: None,
+        group: group.map(|_| GroupHint([0, 0])),
+        source: SourceAddrRef::FullKeyAt { offset: 0 },
+        sec_info: None,
+        signature: None,
+        body_range: 0..0,
+        mic_range: 0..0,
+        total_len: 0,
+    };
+    let packet = ReceivedPacketRef::new(
+        &[],
+        &bytes,
+        header,
+        ParsedOptions::default(),
+        Some(from),
+        Some(from.hint()),
+        false,
+        group.map(|key| GroupInfoRef {
+            hint: GroupHint([0, 0]),
+            key,
+        }),
+        RxMetadata::new(Some(-97), Some(Snr::from_centibels(65)), None, None),
+    );
+    match inbound_text(&packet, &LOCAL, &WellKnownGroups::derive()) {
         Some(Inbound::Text(text)) => text,
         _ => panic!("not a text frame"),
     }
@@ -487,6 +582,107 @@ fn a_new_device_is_not_set_up_until_setup_finishes() {
 }
 
 #[test]
+fn refusing_strangers_is_a_saved_device_setting() {
+    let sim = device();
+    let (node, clock) = node(&sim);
+    assert_eq!(node.refuse_strangers(), Some(false));
+    let before = sim.borrow().saved_snapshot().unwrap().to_vec();
+    node.set_refuse_strangers(true);
+    assert_eq!(node.refuse_strangers(), Some(true));
+    clock.set(1_000);
+    node.pump();
+    assert_eq!(node.refuse_strangers(), Some(true));
+    assert_ne!(sim.borrow().saved_snapshot().unwrap(), &before[..]);
+}
+
+/// Whom the chats last published as accepted.
+static PUBLISHED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+
+fn publish(keys: &[[u8; 32]]) {
+    *PUBLISHED.lock().unwrap() = keys.to_vec();
+}
+
+/// The device's administrator.
+const DEE: PublicKey = PublicKey([0x3d; 32]);
+
+/// Refusing strangers, text that asked for no acknowledgment is judged by
+/// its sender's key: one accepted in a group-direct chat is taken in a
+/// direct one, and one accepted in a direct chat is taken in a
+/// group-direct one, while a stranger's is dropped. What asked for
+/// acknowledgment the device node judged before acknowledging it, and is
+/// never dropped: whoever sent it.
+#[test]
+fn refusing_strangers_judges_each_sender_by_key() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    node.publish_accepted(publish);
+    let group = GroupKey([0x5a; 32]);
+    let alice = PublicKey([0x37; 32]);
+    let robin = PublicKey([0x38; 32]);
+    let sam = PublicKey([0x39; 32]);
+    let hear = |group: Option<&GroupKey>, from: PublicKey, body: &str, acked: bool| {
+        let payload = composed_to(from, group.copied(), body);
+        node.arrive(Arrival::Text(addressed_frame(group, from, &payload, acked)));
+    };
+
+    // Alice's group-direct message opens a request, which the user takes
+    // up; Robin's direct chat is opened from here.
+    hear(Some(&group), alice, "Over by the gate", false);
+    assert_eq!(node.request_count(), 1);
+    node.accept_chat(node.request_at(0).unwrap());
+    assert!(PUBLISHED.lock().unwrap().contains(&alice.0));
+    node.direct_chat(&address_of(&robin), "Robin", &node.avatar())
+        .unwrap();
+    assert!(PUBLISHED.lock().unwrap().contains(&robin.0));
+
+    node.set_refuse_strangers(true);
+    clock.set(1_000);
+    node.pump();
+    assert_eq!(node.refuse_strangers(), Some(true));
+    events(&node);
+
+    // Alice's direct message, which asked for no acknowledgment, opens a
+    // chat of the user's.
+    hear(None, alice, "Hello", false);
+    let direct = node
+        .find_direct_chat(&address_of(&alice))
+        .expect("Alice's direct message was kept");
+    assert!(!node.chat(direct).unwrap().request);
+
+    // Robin's group-direct message is kept too.
+    let before = node.chat_count();
+    hear(Some(&group), robin, "Coming round", false);
+    assert_eq!(node.chat_count(), before + 1);
+    assert_eq!(node.request_count(), 0);
+    assert_eq!(node.strangers_refused(), 0);
+
+    // A stranger's is dropped, group-direct or direct. Nothing here asks
+    // the device node, so this holds while its set is unnamed or has
+    // overflowed and it admits everyone.
+    hear(Some(&group), sam, "Anyone there?", false);
+    hear(None, sam, "Anyone there?", false);
+    assert_eq!(node.strangers_refused(), 2);
+    assert_eq!(node.chat_count(), before + 1);
+    assert_eq!(node.request_count(), 0);
+
+    // What the device node acknowledged from a stranger, as it does while
+    // its set is unnamed or has overflowed, or before the user declined
+    // them, is kept, as a request; so is the administrator's, which it
+    // admits besides.
+    hear(None, sam, "Anyone there?", true);
+    assert_eq!(node.strangers_refused(), 2);
+    assert_eq!(node.request_count(), 1);
+    hear(None, DEE, "Checking in", true);
+    assert_eq!(node.strangers_refused(), 2);
+    assert_eq!(node.request_count(), 2);
+
+    // The administrator's text that asked for none, the chats judge as
+    // anyone's: the user has not accepted them.
+    hear(Some(&group), DEE, "Checking in again", false);
+    assert_eq!(node.strangers_refused(), 3);
+}
+
+#[test]
 fn auto_lock_is_a_device_setting_and_0_is_never() {
     let sim = device();
     let (node, clock) = node(&sim);
@@ -523,6 +719,7 @@ fn statistics_are_read_only_while_watched() {
     let read = node.statistics();
     assert_eq!(read.sent, Some(0));
     assert!(read.uptime.is_some());
+    assert!(read.last_restart.is_some());
     assert!(events(&node).contains(&NodeEvent::SettingsChanged));
     // Read again on its schedule, and not once let go of.
     assert!(node.next_deadline() <= Some(1_000 + STATISTICS_READ_MS));
@@ -600,7 +797,7 @@ fn the_address_and_share_link_come_from_the_device_identity() {
     assert_eq!(address.len(), 44);
     let uri = node.share_uri(Shareable::Identity).unwrap();
     assert_eq!(uri.as_str(), format!("umsh:n:{address}"));
-    assert_eq!(node.share_uri(Shareable::Channel(99)), None);
+    assert_eq!(node.share_uri(Shareable::Group(99)), None);
 }
 
 // ─── Chats ───────────────────────────────────────────────────────────
@@ -620,49 +817,49 @@ fn a_communicator_starts_out_on_public_and_emergency() {
     assert!(names.contains(&"EMERGENCY".into()), "{names:?}");
 }
 
-/// A channel a phone joins is listed by its tag alone; its chat appears
-/// once the device node's key for it is learned.
+/// A group a phone joins is listed by its short group ID alone; its chat
+/// appears once the device node's key for it is learned.
 #[test]
-fn a_channel_joined_elsewhere_is_taken_from_the_device_node() {
+fn a_group_joined_elsewhere_is_taken_from_the_device_node() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let crew = ChannelKey([0x5c; 32]);
-    phone_inserts(&sim, prop::DEV_CHANNEL_KEYS, &crew.0);
+    let crew = GroupKey([0x5c; 32]);
+    phone_inserts(&sim, prop::DEV_GROUP_KEYS, &crew.0);
     clock.set(2_000);
     node.pump();
-    assert!(node.misses_channel_keys());
+    assert!(node.misses_group_keys());
     assert_eq!(chats(&node).len(), 2);
 
-    node.learn_channel_keys(&[WellKnownChannels::derive().public, crew]);
-    assert!(!node.misses_channel_keys());
+    node.learn_group_keys(&[WellKnownGroups::derive().public, crew]);
+    assert!(!node.misses_group_keys());
     let names: Vec<String> = chats(&node)
         .iter()
         .map(|chat| chat.name.as_str().into())
         .collect();
     assert_eq!(names.len(), 3, "{names:?}");
     assert!(
-        names.iter().any(|name| name.starts_with("Channel ")),
+        names.iter().any(|name| name.starts_with("Group ")),
         "{names:?}"
     );
 }
 
-/// A channel joined by its name is held by the device, and shared by the
+/// A group joined by its name is held by the device, and shared by the
 /// name its key derives from.
 #[test]
-fn a_channel_is_joined_by_its_name_and_shared_by_it() {
+fn a_group_is_joined_by_its_name_and_shared_by_it() {
     let sim = device();
     let (node, clock) = started(&sim);
-    assert_eq!(node.inspect_channel(" "), ChannelEntry::Empty);
-    assert_eq!(node.inspect_channel("Trail Crew"), ChannelEntry::Named);
-    assert_eq!(node.inspect_channel("trail:crew"), ChannelEntry::Invalid);
-    assert_eq!(node.inspect_channel("umsh:gs:"), ChannelEntry::Empty);
+    assert_eq!(node.inspect_group(" "), GroupEntry::Empty);
+    assert_eq!(node.inspect_group("Trail Crew"), GroupEntry::Public);
+    assert_eq!(node.inspect_group("trail:crew"), GroupEntry::Invalid);
+    assert_eq!(node.inspect_group("umsh:gs:"), GroupEntry::Empty);
 
-    let crew = node.add_channel("Trail Crew").unwrap();
+    let crew = node.add_group("Trail Crew").unwrap();
     assert_eq!(crew.name, "Trail Crew");
     assert_eq!(
         crew.kind,
-        ChatKind::Channel {
-            access: ChannelAccess::Named
+        ChatKind::Group {
+            access: GroupAccess::Public
         }
     );
     clock.set(1_000);
@@ -672,57 +869,55 @@ fn a_channel_is_joined_by_its_name_and_shared_by_it() {
             .iter()
             .any(|event| matches!(event, NodeEvent::ChatRemoved(_)))
     );
-    let uri = node.share_uri(Shareable::Channel(crew.id)).unwrap();
+    let uri = node.share_uri(Shareable::Group(crew.id)).unwrap();
     assert_eq!(uri.as_str(), "umsh:gs:trail%20crew");
-    // The same channel, by its invitation: joined already.
-    assert_eq!(node.add_channel(&uri).unwrap().id, crew.id);
-    assert_eq!(node.add_channel("public").unwrap().name, "Public");
+    // The same group, by its invitation: joined already.
+    assert_eq!(node.add_group(&uri).unwrap().id, crew.id);
+    assert_eq!(node.add_group("public").unwrap().name, "Public");
     assert_eq!(chats(&node).len(), 3);
 
-    // The device holds it: a node started over it again lists its tag.
+    // The device holds it: a node started over it again lists it.
     drop(node);
-    assert!(node_over(&sim).misses_channel_keys());
+    assert!(node_over(&sim).misses_group_keys());
 }
 
 /// The base58 digits of `key`.
-fn digits(key: &ChannelKey) -> String {
+fn digits(key: &GroupKey) -> String {
     String::from_utf8(umsh_core::base58::encode(&key.0).to_vec()).unwrap()
 }
 
-/// A private channel's invitation is read as it is typed, joined under
+/// A private group's invitation is read as it is typed, joined under
 /// the name it gives, and shared as it came.
 #[test]
-fn a_private_channel_is_joined_by_its_invitation() {
+fn a_private_group_is_joined_by_its_invitation() {
     let sim = device();
     let (node, _) = started(&sim);
-    let key = ChannelKey([0x6d; 32]);
+    let key = GroupKey([0x6d; 32]);
     let uri = format!("umsh:gk:{}?n=Base%20Camp", digits(&key));
     assert_eq!(
-        node.inspect_channel("umsh:gk"),
-        ChannelEntry::Partial { missing: 44 }
+        node.inspect_group("umsh:gk"),
+        GroupEntry::Partial { missing: 44 }
     );
     assert_eq!(
-        node.inspect_channel(&uri[..20]),
-        ChannelEntry::Partial { missing: 32 }
+        node.inspect_group(&uri[..20]),
+        GroupEntry::Partial { missing: 32 }
     );
-    assert_eq!(node.inspect_channel("umsh:gk:0"), ChannelEntry::Invalid);
-    assert_eq!(node.inspect_channel(&uri), ChannelEntry::Private);
+    assert_eq!(node.inspect_group("umsh:gk:0"), GroupEntry::Invalid);
+    assert_eq!(node.inspect_group(&uri), GroupEntry::Private);
     // The deprecated kinds are still read.
     let deprecated = uri.replacen("umsh:gk:", "UMSH:ck:", 1);
-    assert_eq!(node.inspect_channel(&deprecated), ChannelEntry::Private);
+    assert_eq!(node.inspect_group(&deprecated), GroupEntry::Private);
 
-    let camp = node.add_channel(&uri).unwrap();
+    let camp = node.add_group(&uri).unwrap();
     assert_eq!(camp.name, "Base Camp");
     assert_eq!(
         camp.kind,
-        ChatKind::Channel {
-            access: ChannelAccess::Private
+        ChatKind::Group {
+            access: GroupAccess::Private
         }
     );
     assert_eq!(
-        node.share_uri(Shareable::Channel(camp.id))
-            .unwrap()
-            .as_str(),
+        node.share_uri(Shareable::Group(camp.id)).unwrap().as_str(),
         uri
     );
 }
@@ -733,9 +928,9 @@ fn a_private_channel_is_joined_by_its_invitation() {
 fn an_invitation_in_a_message_is_joined() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
-    let key = ChannelKey([0x6d; 32]);
+    let key = GroupKey([0x6d; 32]);
     let uri = format!("umsh:gk:{}?n=Base%20Camp", digits(&key));
     let payload = composed(robin, public, "Robin", &format!(" {uri}\n"));
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
@@ -752,7 +947,7 @@ fn an_invitation_in_a_message_is_joined() {
         .cloned()
         .unwrap();
     assert_eq!(&*invite.name, "Base Camp");
-    assert_eq!(invite.access, ChannelAccess::Private);
+    assert_eq!(invite.access, GroupAccess::Private);
     assert_eq!(invite.key, key.0);
 
     let camp = node.join(&invite, "Camp").unwrap();
@@ -761,9 +956,7 @@ fn an_invitation_in_a_message_is_joined() {
     node.pump();
     assert_eq!(node.join(&invite, "Camp").unwrap().id, camp.id);
     assert_eq!(
-        node.share_uri(Shareable::Channel(camp.id))
-            .unwrap()
-            .as_str(),
+        node.share_uri(Shareable::Group(camp.id)).unwrap().as_str(),
         format!("umsh:gk:{}?n=Camp", digits(&key))
     );
 
@@ -780,21 +973,21 @@ fn an_invitation_in_a_message_is_joined() {
     assert_eq!(node.message(chat, message).unwrap().card, None);
 }
 
-/// A channel the device has no room for goes again, chat and all.
+/// A group the device has no room for goes again, chat and all.
 #[test]
-fn a_channel_the_device_will_not_hold_goes_again() {
+fn a_group_the_device_will_not_hold_goes_again() {
     let sim = device();
     let (node, clock) = started(&sim);
     // Public and EMERGENCY, and six more, fill the device's list.
     for index in 0..6 {
-        node.add_channel(&format!("crew{index}")).unwrap();
+        node.add_group(&format!("crew{index}")).unwrap();
         clock.set(1_000 * (index + 1));
         node.pump();
     }
     events(&node);
     assert_eq!(chats(&node).len(), 8);
 
-    let more = node.add_channel("one too many").unwrap();
+    let more = node.add_group("one too many").unwrap();
     assert_eq!(chats(&node).len(), 9);
     clock.set(10_000);
     node.pump();
@@ -809,16 +1002,17 @@ fn a_channel_the_device_will_not_hold_goes_again() {
 fn a_chat_evicted_for_room_is_removed() {
     let sim = device();
     identify(&sim);
-    let clock: &'static TestClock = Box::leak(Box::new(TestClock(AtomicU64::new(0))));
-    // Public and EMERGENCY, and one more.
+    let clock: &'static TestClock = Box::leak(Box::new(TestClock::default()));
+    // Public and EMERGENCY, and one more; no requests.
     let quota = Quota {
         chats: 3,
+        requests: 0,
         ..Quota::DEFAULT
     };
     let node = CommunicatorNode::new(
         Port(sim.clone()),
         MemoryStore::with_quota(quota),
-        ChannelCrypto::software(),
+        GroupCrypto::software(),
         &std::alloc::System,
         clock,
         Seeds {
@@ -873,20 +1067,20 @@ fn the_identity_link_carries_a_signed_mobile_contact() {
     assert_eq!(contact.location, None);
 }
 
-/// A channel left goes, chat and all, and stays gone: the device lets go
+/// A group left goes, chat and all, and stays gone: the device lets go
 /// of it, the well-known Public as much as one joined here.
 #[test]
-fn a_channel_left_goes_and_stays_gone() {
+fn a_group_left_goes_and_stays_gone() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let crew = node.add_channel("Trail Crew").unwrap();
-    let public = node.add_channel("public").unwrap();
+    let crew = node.add_group("Trail Crew").unwrap();
+    let public = node.add_group("public").unwrap();
     clock.set(1_000);
     node.pump();
     events(&node);
 
-    node.leave_channel(public.id);
-    node.leave_channel(crew.id);
+    node.leave_group(public.id);
+    node.leave_group(crew.id);
     let left = events(&node);
     assert!(
         left.contains(&NodeEvent::ChatRemoved(public.id)),
@@ -911,13 +1105,13 @@ fn a_channel_left_goes_and_stays_gone() {
     assert_eq!(kept(&node_over(&sim)), ["EMERGENCY"]);
 }
 
-/// A chat renamed goes by the new name, and by its channel's own again
+/// A chat renamed goes by the new name, and by its group's own again
 /// once the name is taken away; one muted says so.
 #[test]
 fn a_chat_is_renamed_and_muted() {
     let sim = device();
     let (node, _) = started(&sim);
-    let crew = node.add_channel("Trail Crew").unwrap();
+    let crew = node.add_group("Trail Crew").unwrap();
     events(&node);
     node.rename_chat(crew.id, Some("Crew"));
     assert_eq!(events(&node), [NodeEvent::ChatChanged(crew.id)]);
@@ -934,7 +1128,7 @@ fn a_chat_is_renamed_and_muted() {
 fn a_public_message_arrives_with_its_sender_and_details() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
 
@@ -965,7 +1159,7 @@ fn a_public_message_arrives_with_its_sender_and_details() {
     assert_eq!(details.snr, Some(65));
     assert!(
         !details.sender_verified,
-        "a channel's key proves only membership"
+        "a group's key proves only membership"
     );
 
     let member = node.member(chat, message).unwrap();
@@ -985,7 +1179,7 @@ fn a_public_message_arrives_with_its_sender_and_details() {
 fn an_emergency_message_shows_its_sender_verified() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let emergency = WellKnownChannels::derive().emergency;
+    let emergency = WellKnownGroups::derive().emergency;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, emergency, "Robin", "Smoke at the trailhead");
 
@@ -1007,7 +1201,7 @@ fn an_emergency_message_shows_its_sender_verified() {
 fn a_test_message_on_emergency_is_quiet_unless_asked_for() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let emergency = WellKnownChannels::derive().emergency;
+    let emergency = WellKnownGroups::derive().emergency;
     // Each from someone new: one sender's session would start each
     // message at the same sequence number, as a repeat of the first.
     let arrived = |from: u8, text: &str| {
@@ -1048,10 +1242,10 @@ fn a_test_message_on_emergency_is_quiet_unless_asked_for() {
 
 /// Only `EMERGENCY` has test messages: anywhere else, `TEST:` is words.
 #[test]
-fn test_on_another_channel_arrives_like_anything_else() {
+fn test_on_another_group_arrives_like_anything_else() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, public, "Robin", "TEST: radio check");
     clock.set(5_000);
@@ -1068,7 +1262,7 @@ fn test_on_another_channel_arrives_like_anything_else() {
 fn a_sender_without_a_name_is_shown_by_address() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let quiet = PublicKey([0x91; 32]);
     let payload = composed(quiet, public, "", "hello");
     node.arrive(Arrival::Text(received(&public, quiet, &payload)));
@@ -1096,11 +1290,11 @@ fn drafts_are_kept_until_cleared() {
 
 // ─── The transcript by row ───────────────────────────────────────────
 
-/// A member's own chat session on the channel `key`, under the Sender
+/// A member's own chat session on the group `key`, under the Sender
 /// Handle `handle`, and the conversation it speaks in.
-fn member_session(from: PublicKey, key: ChannelKey, handle: &str) -> (ChatFacade, ConversationKey) {
+fn member_session(from: PublicKey, key: GroupKey, handle: &str) -> (ChatFacade, ConversationKey) {
     let mut facade: ChatFacade = ChatFacade::new(
-        DirectChannelProfile,
+        DirectAndGroupProfile,
         from,
         EngineConfig::default(),
         Seeds {
@@ -1108,9 +1302,16 @@ fn member_session(from: PublicKey, key: ChannelKey, handle: &str) -> (ChatFacade
             jitter_seed: 8,
         },
     );
-    facade.channels_mut().register(tag(&key), key, None);
+    facade
+        .groups_mut()
+        .register(short_id(&key), key, None, None);
     facade.set_local_handle(handle);
-    (facade, ConversationKey::ChannelGroup { channel: tag(&key) })
+    (
+        facade,
+        ConversationKey::GroupChat {
+            group: short_id(&key),
+        },
+    )
 }
 
 /// What `facade` sends of `intent`, the payload of one frame, and what a
@@ -1159,13 +1360,13 @@ fn row_texts<S: ChatStore>(node: &CommunicatorNode<Port, S>, chat: u32) -> Vec<S
         .collect()
 }
 
-/// A channel's transcript reads by row, oldest first: who said each, and
+/// A group's transcript reads by row, oldest first: who said each, and
 /// when, as its neighbors see it.
 #[test]
-fn a_channel_reads_by_row() {
+fn a_group_reads_by_row() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let (mut robin, conversation) = member_session(PublicKey([0x37; 32]), public, "Robin");
     let (mut ash, _) = member_session(PublicKey([0x38; 32]), public, "Ash");
     for (at, (from, body)) in [
@@ -1231,12 +1432,12 @@ fn a_channel_reads_by_row() {
 
 /// Messages missed and asked for again are one row while they are on
 /// their way, and their own rows as each comes. Having spoken in the
-/// channel lately, the node asks for them on its own.
+/// group lately, the node asks for them on its own.
 #[test]
 fn a_run_on_its_way_again_is_one_row_until_it_comes() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let key = PublicKey([0x37; 32]);
     let (mut robin, conversation) = member_session(key, public, "Robin");
     let payloads: Vec<Vec<u8>> = ["one", "two", "three", "four"]
@@ -1268,14 +1469,14 @@ fn a_run_on_its_way_again_is_one_row_until_it_comes() {
     );
 }
 
-/// A node that has not spoken in a channel lately leaves a message it
+/// A node that has not spoken in a group lately leaves a message it
 /// missed there for the user to ask for: each one its own row, asked for
 /// by itself.
 #[test]
 fn a_message_missed_while_quiet_waits_to_be_asked_for() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let key = PublicKey([0x37; 32]);
     let (mut robin, conversation) = member_session(key, public, "Robin");
     let payloads: Vec<Vec<u8>> = ["one", "two", "three", "four"]
@@ -1352,7 +1553,7 @@ fn allocations(read: impl FnOnce()) -> usize {
 fn reading_a_row_for_its_neighbors_allocates_nothing() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin_key = PublicKey([0x37; 32]);
     let ash_key = PublicKey([0x38; 32]);
     let (mut robin, conversation) = member_session(robin_key, public, "Robin");
@@ -1563,7 +1764,7 @@ fn node_and_clock_on(
     CommunicatorNode<Port, FlashMapStore<SharedFlash>>,
     &'static TestClock,
 ) {
-    let clock: &'static TestClock = Box::leak(Box::new(TestClock(AtomicU64::new(0))));
+    let clock: &'static TestClock = Box::leak(Box::new(TestClock::default()));
     let buffer = Box::leak(vec![0u8; umsh_communicator::FLASH_BUFFER_LEN].into_boxed_slice());
     let size = flash.0.borrow().bytes().len() as u32;
     let store = FlashMapStore::mount(
@@ -1574,7 +1775,7 @@ fn node_and_clock_on(
     let node = CommunicatorNode::new(
         Port(sim.clone()),
         store,
-        ChannelCrypto::software(),
+        GroupCrypto::software(),
         &std::alloc::System,
         clock,
         Seeds {
@@ -1674,7 +1875,7 @@ fn sending_clears_the_draft() {
     let summary = node.chat(chat).unwrap();
     assert_eq!(summary.draft.text(), "");
     assert_eq!(chats(&node)[0].id, chat);
-    // A channel message goes as one multicast.
+    // A group message goes as one multicast.
     assert!(node.depart().is_some());
 }
 
@@ -1683,7 +1884,7 @@ fn sending_clears_the_draft() {
 fn a_reaction_is_kept_and_sent() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
@@ -1711,10 +1912,10 @@ fn a_reaction_is_kept_and_sent() {
 fn a_message_about_something_unknown_is_shown_and_says_so() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
 
-    // Sequence 7, then a Regarding too narrow for a channel, and a body.
+    // Sequence 7, then a Regarding too narrow for a group, and a body.
     let payload = [0x21, 0x07, 0x21, 0x03, 0xFF, b'h', b'i'];
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
     let Some(NodeEvent::Arrived { chat, message }) = events(&node)
@@ -1745,7 +1946,7 @@ fn a_message_about_something_unknown_is_shown_and_says_so() {
 fn a_status_message_opens_with_its_senders_name() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
 
     // Message Type 1, then Sequence 7, and a body.
@@ -1780,10 +1981,10 @@ fn a_status_message_opens_with_its_senders_name() {
 fn a_reaction_from_another_node_is_shown_and_withdrawn() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let mut facade: ChatFacade = ChatFacade::new(
-        DirectChannelProfile,
+        DirectAndGroupProfile,
         robin,
         EngineConfig::default(),
         Seeds {
@@ -1791,9 +1992,11 @@ fn a_reaction_from_another_node_is_shown_and_withdrawn() {
             jitter_seed: 8,
         },
     );
-    facade.channels_mut().register(tag(&public), public, None);
-    let conversation = ConversationKey::ChannelGroup {
-        channel: tag(&public),
+    facade
+        .groups_mut()
+        .register(short_id(&public), public, None, None);
+    let conversation = ConversationKey::GroupChat {
+        group: short_id(&public),
     };
     fn say(
         facade: &mut ChatFacade,
@@ -1878,10 +2081,10 @@ fn a_reaction_from_another_node_is_shown_and_withdrawn() {
 fn a_reply_quotes_what_it_answers() {
     let sim = device();
     let (node, _) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let mut facade: ChatFacade = ChatFacade::new(
-        DirectChannelProfile,
+        DirectAndGroupProfile,
         robin,
         EngineConfig::default(),
         Seeds {
@@ -1889,10 +2092,12 @@ fn a_reply_quotes_what_it_answers() {
             jitter_seed: 8,
         },
     );
-    facade.channels_mut().register(tag(&public), public, None);
+    facade
+        .groups_mut()
+        .register(short_id(&public), public, None, None);
     facade.set_local_handle("Robin");
-    let conversation = ConversationKey::ChannelGroup {
-        channel: tag(&public),
+    let conversation = ConversationKey::GroupChat {
+        group: short_id(&public),
     };
     let mut say = |intent| {
         let batch = facade.compose(conversation, 1, intent, None, 0).unwrap();
@@ -1940,6 +2145,7 @@ fn rx(hop_count: u8) -> RxSummary {
         source_authenticated: true,
         sender_authenticated: true,
         forward_secret: false,
+        ack_requested: false,
         buffered_age_s: 0,
     }
 }
@@ -1999,7 +2205,7 @@ fn a_heard_node_is_found_by_name() {
 fn a_saved_member_is_kept_by_the_device() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
@@ -2027,12 +2233,209 @@ fn a_saved_member_is_kept_by_the_device() {
     events(&node);
 
     node.forget_peer(summary.id);
-    assert_eq!(events(&node), [NodeEvent::PeerRemoved(summary.id)]);
+    assert_eq!(
+        events(&node),
+        [NodeEvent::PeerRemoved(summary.id), NodeEvent::HeardChanged]
+    );
     clock.set(2_000);
     node.pump();
     assert!(peers(&node).is_empty());
     assert!(peers(&node_over(&sim)).is_empty());
     assert!(!node.member(chat, message).unwrap().saved);
+}
+
+/// A node only heard has a page of its own but no row among the peers.
+#[test]
+fn an_unsaved_node_has_a_page_but_no_row() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let robin = PublicKey([0x37; 32]);
+    clock.set(5_000);
+    node.arrive(Arrival::Identity {
+        key: robin,
+        identity: chatter("Robin Ridge"),
+        payload: Vec::new(),
+        update: IdentityUpdate::Replace,
+        rx: rx(1),
+    });
+    assert!(events(&node).contains(&NodeEvent::HeardChanged));
+    let peer = node.keep_peer(&address_of(&robin)).expect("heard, so kept");
+    assert!(events(&node).is_empty(), "kept already: nothing written");
+    let summary = node.peer(peer).unwrap();
+    assert_eq!(summary.name, "Robin Ridge");
+    assert!(!summary.saved);
+    let detail = node.peer_detail(peer).unwrap();
+    assert!(!detail.saved);
+    assert_eq!(detail.secrecy, None);
+    assert_eq!(detail.advertised.as_deref(), Some("Robin Ridge"));
+    assert!(node.contact_uri(peer).is_some());
+    assert!(peers(&node).is_empty());
+    // Our own address is never kept.
+    assert_eq!(node.keep_peer(&node.address()), None);
+}
+
+/// A typed address no record holds is kept once, as a nameless node.
+#[test]
+fn keeping_a_typed_address_writes_once() {
+    let sim = device();
+    let (node, _) = started(&sim);
+    let lee = address_of(&PublicKey([0x52; 32]));
+    let peer = node.keep_peer(&lee).unwrap();
+    assert_eq!(events(&node), [NodeEvent::HeardChanged]);
+    assert_eq!(node.keep_peer(&lee), Some(peer));
+    assert!(events(&node).is_empty());
+    assert!(!node.peer(peer).unwrap().saved);
+    assert!(peers(&node).is_empty());
+}
+
+/// Saving a node from its page keeps its id, and the device holds it
+/// through the next pump. Naming it saves it too.
+#[test]
+fn saving_from_the_page_keeps_the_id_and_the_device_holds_it() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let lee = PublicKey([0x52; 32]);
+    let peer = node.keep_peer(&address_of(&lee)).unwrap();
+    events(&node);
+    node.save_kept_peer(peer);
+    assert_eq!(
+        events(&node),
+        [NodeEvent::PeerChanged(peer), NodeEvent::HeardChanged]
+    );
+    clock.set(1_000);
+    node.pump();
+    let listed = peers(&node);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, peer);
+    assert!(listed[0].saved);
+    assert_eq!(peers(&node_over(&sim)).len(), 1);
+
+    let kit = node.keep_peer(&address_of(&PublicKey([0x53; 32]))).unwrap();
+    node.set_peer_alias(kit, Some("Kit"));
+    clock.set(2_000);
+    node.pump();
+    assert!(node.peer_detail(kit).unwrap().saved);
+    assert_eq!(node.peer(kit).unwrap().name, "Kit");
+    assert_eq!(peers(&node_over(&sim)).len(), 2);
+}
+
+/// Past the nodes heard it keeps, the oldest is let go, and its page with
+/// it.
+#[test]
+fn the_33rd_node_heard_lets_the_oldest_go() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let hear = |n: u8| {
+        clock.set(1_000 * u64::from(n));
+        node.arrive(Arrival::Identity {
+            key: PublicKey([n; 32]),
+            identity: chatter("Hiker"),
+            payload: Vec::new(),
+            update: IdentityUpdate::Replace,
+            rx: rx(1),
+        });
+    };
+    hear(1);
+    let first = node.keep_peer(&address_of(&PublicKey([1; 32]))).unwrap();
+    for n in 2..=32 {
+        hear(n);
+    }
+    events(&node);
+    hear(33);
+    let events = events(&node);
+    assert!(
+        events.contains(&NodeEvent::PeerRemoved(first)),
+        "{events:?}"
+    );
+    assert!(node.peer(first).is_none());
+}
+
+/// Discover nearby asks once, then waits 40 seconds; an ask that could
+/// not be sent gives its wait back, and a stale one does not.
+#[test]
+fn discover_waits_its_turn_and_a_failed_ask_gives_it_back() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    clock.set(10_000);
+    while node.command().is_some() {}
+    assert_eq!(node.discovery_wait(), None);
+    assert!(node.discover(DiscoverFilter::Trackers));
+    let Some(Command::Discover {
+        filter: DiscoverFilter::Trackers,
+        ready_at_ms,
+    }) = node.command()
+    else {
+        panic!("nothing asked");
+    };
+    assert_eq!(ready_at_ms, 50_000);
+    assert_eq!(node.discovery_wait(), Some(40));
+    assert!(!node.discover(DiscoverFilter::All));
+    assert!(node.command().is_none());
+    clock.set(49_001);
+    assert_eq!(node.discovery_wait(), Some(1));
+
+    // Word of an older ask changes nothing.
+    node.arrive(Arrival::Undiscovered { ready_at_ms: 1 });
+    assert_eq!(node.discovery_wait(), Some(1));
+    node.arrive(Arrival::Undiscovered { ready_at_ms });
+    assert_eq!(node.discovery_wait(), None);
+    assert!(node.discover(DiscoverFilter::All));
+    clock.set(89_001);
+    assert_eq!(node.discovery_wait(), None);
+}
+
+/// The Heard section is the nodes heard but not saved in the past day,
+/// most recently heard first; one that answers an ask stands out while
+/// the ask waits.
+#[test]
+fn the_heard_list_is_unsaved_nodes_of_the_past_day() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let hear = |key: u8, name: &str| {
+        node.arrive(Arrival::Identity {
+            key: PublicKey([key; 32]),
+            identity: chatter(name),
+            payload: Vec::new(),
+            update: IdentityUpdate::Replace,
+            rx: rx(1),
+        });
+    };
+    clock.set(1_000);
+    hear(0x41, "Old Camp");
+    clock.set(1_000 + 25 * 60 * 60 * 1_000);
+    hear(0x42, "Basin Ridge");
+    clock.set(1_000 + 25 * 60 * 60 * 1_000 + 60_000);
+    hear(0x43, "Lena Marsh");
+    let lena = node.keep_peer(&address_of(&PublicKey([0x43; 32]))).unwrap();
+    node.sort_peers();
+    let names = |node: &CommunicatorNode<Port>| -> Vec<String> {
+        (0..node.heard_count())
+            .filter_map(|i| node.heard_at(i).and_then(|id| node.peer(id)))
+            .map(|peer| peer.name.to_string())
+            .collect()
+    };
+    assert_eq!(names(&node), ["Lena Marsh", "Basin Ridge"]);
+    assert!(!node.peer(lena).unwrap().answered);
+
+    // Heard again after an ask, it answered.
+    assert!(node.discover(DiscoverFilter::All));
+    clock.set(1_000 + 25 * 60 * 60 * 1_000 + 70_000);
+    events(&node);
+    hear(0x42, "Basin Ridge");
+    assert!(events(&node).contains(&NodeEvent::HeardChanged));
+    node.sort_peers();
+    assert_eq!(names(&node), ["Basin Ridge", "Lena Marsh"]);
+    let basin = node.heard_at(0).unwrap();
+    assert!(node.peer(basin).unwrap().answered);
+    assert!(!node.peer(lena).unwrap().answered);
+    clock.set(1_000 + 25 * 60 * 60 * 1_000 + 110_000);
+    assert!(!node.peer(basin).unwrap().answered);
+
+    // Saved, it moves up.
+    node.save_kept_peer(lena);
+    node.sort_peers();
+    assert_eq!(names(&node), ["Basin Ridge"]);
+    assert_eq!(node.peer_at(0), Some(lena));
 }
 
 /// A device can hold more peers than it can return from a read. The ones
@@ -2094,7 +2497,7 @@ fn a_saved_peers_row_follows_how_they_are_heard() {
     assert_eq!(peers(&node)[0].hops, None);
     events(&node);
 
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     let mut inbound = received(&public, robin, &payload);
     inbound.rx.hop_count = Some(1);
@@ -2155,14 +2558,14 @@ fn a_saved_peer_is_asked_for_their_identity() {
     assert_eq!(peers(&node)[0].name, "Robin");
 }
 
-/// A member saved by the name they gave in a channel goes by each name
+/// A member saved by the name they gave in a group goes by each name
 /// their identity gives after; an alias given here goes before all of
 /// them, in their chat as well, until it is taken away.
 #[test]
 fn a_saved_peer_follows_their_identity_until_given_an_alias() {
     let sim = device();
     let (node, _clock) = started(&sim);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
@@ -2264,7 +2667,7 @@ fn forward_secrecy_is_asked_for_and_kept() {
     }
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     node.service();
     assert!(node.command().is_none(), "not asked again when it ends");
@@ -2273,7 +2676,7 @@ fn forward_secrecy_is_asked_for_and_kept() {
 
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Failed,
+        change: Secrecy::Failed(PfsFailure::Timeout),
     });
     node.service();
     assert!(node.command().is_none(), "not asked again at once");
@@ -2298,6 +2701,111 @@ fn forward_secrecy_is_asked_for_and_kept() {
     let plain = node.depart().expect("the next leaves");
     assert_eq!(plain.forward_secrecy(), Some(false));
     assert!(node.command().is_none(), "no longer asked");
+}
+
+/// The PFS session page starts a session whatever Automatic PFS says, and
+/// ends one leaving it as it is. Only the device's own request fails: a
+/// failure while a session is held leaves it held. How the last ended is
+/// kept, and what the device node reads, a retired session's time left
+/// included, counts down on the board's clock.
+#[test]
+fn the_pfs_session_page_starts_and_ends_sessions() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let robin = PublicKey([0x37; 32]);
+    phone_inserts(&sim, prop::DEV_PEERS, &robin.0);
+    clock.set(2_000);
+    node.pump();
+    let peer = peers(&node)[0].id;
+    let status = |node: &CommunicatorNode<Port>| node.peer_detail(peer).unwrap().secrecy;
+    let asked = |node: &CommunicatorNode<Port>| matches!(node.command(), Some(Command::StartSecrecy { peer, .. }) if peer == robin);
+    assert_eq!(status(&node), Some(SecrecyStatus::None));
+
+    node.load_secrecy(peer);
+    assert!(matches!(
+        node.command(),
+        Some(Command::ReadSecrecy { peer }) if peer == robin
+    ));
+    node.arrive(Arrival::SecrecyRead {
+        peer: robin,
+        read: SecrecyRead {
+            retired: Some(3 * 3_600_000),
+            ..SecrecyRead::default()
+        },
+    });
+    let view = node.secrecy_view(peer).unwrap();
+    assert_eq!(view.status, SecrecyStatus::None);
+    assert_eq!(view.retired.unwrap().ends_in.as_str(), "3 hr");
+
+    node.start_secrecy(peer);
+    assert!(asked(&node), "asked though Automatic PFS is off");
+    assert_eq!(status(&node), Some(SecrecyStatus::Starting));
+    assert!(!node.peer_detail(peer).unwrap().forward_secrecy);
+    while node.command().is_some() {}
+    node.arrive(Arrival::Secrecy {
+        peer: robin,
+        change: Secrecy::Failed(PfsFailure::Timeout),
+    });
+    assert_eq!(status(&node), Some(SecrecyStatus::None));
+    assert_eq!(
+        node.secrecy_view(peer).unwrap().last,
+        Some(SecrecyOutcome::NoResponse)
+    );
+
+    node.start_secrecy(peer);
+    while node.command().is_some() {}
+    node.arrive(Arrival::Secrecy {
+        peer: robin,
+        change: Secrecy::Established,
+    });
+    node.arrive(Arrival::SecrecyRead {
+        peer: robin,
+        read: SecrecyRead {
+            active_ms: Some(90 * 60_000),
+            requested_here: true,
+            ..SecrecyRead::default()
+        },
+    });
+    // A renewal or a stray answer failing leaves the session held.
+    node.arrive(Arrival::Secrecy {
+        peer: robin,
+        change: Secrecy::Failed(PfsFailure::Timeout),
+    });
+    assert_eq!(status(&node), Some(SecrecyStatus::Active));
+    clock.set(2_000 + 30 * 60_000);
+    let view = node.secrecy_view(peer).unwrap();
+    assert_eq!(view.status, SecrecyStatus::Active);
+    assert_eq!(view.ends_in.as_deref(), Some("60 min"));
+    assert!(view.started_here);
+
+    while node.command().is_some() {}
+    node.end_secrecy(peer);
+    assert!(matches!(
+        node.command(),
+        Some(Command::EndSecrecy { peer, .. }) if peer == robin
+    ));
+    assert_eq!(status(&node), Some(SecrecyStatus::None));
+    assert_eq!(
+        node.secrecy_view(peer).unwrap().last,
+        Some(SecrecyOutcome::EndedHere)
+    );
+    assert!(!node.peer_detail(peer).unwrap().forward_secrecy);
+    while node.command().is_some() {}
+    node.end_secrecy(peer);
+    assert!(
+        !matches!(node.command(), Some(Command::EndSecrecy { .. })),
+        "nothing left to end"
+    );
+
+    // A retired session's end changes no session here.
+    node.arrive(Arrival::Secrecy {
+        peer: robin,
+        change: Secrecy::Ended(PfsEndReason::Retired),
+    });
+    assert_eq!(
+        node.secrecy_view(peer).unwrap().last,
+        Some(SecrecyOutcome::EndedHere)
+    );
 }
 
 /// The chat with a peer who prefers forward secrecy shows it at once, and
@@ -2349,7 +2857,7 @@ fn a_message_shown_under_forward_secrecy_never_goes_without() {
     assert!(node.departed(departure, Sent::NoSession));
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     node.service();
     assert!(matches!(
@@ -2370,13 +2878,13 @@ fn a_message_shown_under_forward_secrecy_never_goes_without() {
     assert!(node.departed(resumed, Sent::NoSession));
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     node.service();
     while node.command().is_some() {}
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Failed,
+        change: Secrecy::Failed(PfsFailure::Timeout),
     });
     let failed = node.message(chat.id, message.id).unwrap();
     assert_eq!(failed.delivery, Delivery::Undelivered, "it never went");
@@ -2393,7 +2901,7 @@ fn a_message_shown_under_forward_secrecy_never_goes_without() {
     ));
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Failed,
+        change: Secrecy::Failed(PfsFailure::Timeout),
     });
 
     events(&node);
@@ -2448,7 +2956,7 @@ fn a_message_caught_by_its_session_ending_asks_for_another() {
     // Robin ended it before it went.
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     assert!(!node.chat(chat.id).unwrap().forward_secret);
     assert!(node.departed(departure, Sent::NoSession));
@@ -2470,13 +2978,13 @@ fn a_message_caught_by_its_session_ending_asks_for_another() {
     assert!(node.departed(resumed, Sent::NoSession));
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     node.service();
     assert!(asked(&node));
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Failed,
+        change: Secrecy::Failed(PfsFailure::Timeout),
     });
     node.service();
     assert!(node.command().is_none(), "asked once");
@@ -2544,7 +3052,7 @@ fn a_reaction_under_forward_secrecy_says_so_and_never_goes_without() {
     node.set_forward_secrecy(peer, false);
     node.arrive(Arrival::Secrecy {
         peer: robin,
-        change: Secrecy::Ended,
+        change: Secrecy::Ended(PfsEndReason::EndedByPeer),
     });
     while node.command().is_some() {}
     node.react(chat.id, message.id, Some(Reaction::ThumbsUp));
@@ -2559,19 +3067,19 @@ fn a_reaction_under_forward_secrecy_says_so_and_never_goes_without() {
     assert_eq!(departure.forward_secrecy(), Some(false));
 }
 
-/// A member known only by their hint is asked about on their channel,
+/// A member known only by their hint is asked about on their group,
 /// and known by name and address once they answer.
 #[test]
 fn a_member_known_by_hint_is_asked_for() {
     let sim = device();
     let (node, clock) = started(&sim);
-    let crew = ChannelKey([0x5C; 32]);
-    phone_inserts(&sim, prop::DEV_CHANNEL_KEYS, &crew.0);
+    let crew = GroupKey([0x5C; 32]);
+    phone_inserts(&sim, prop::DEV_GROUP_KEYS, &crew.0);
     clock.set(1_000);
     node.pump();
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, crew, "", "hello");
-    node.arrive(Arrival::Text(channel_frame(&crew, robin, false, &payload)));
+    node.arrive(Arrival::Text(group_frame(&crew, robin, false, &payload)));
     let Some(NodeEvent::Arrived { chat, message }) = events(&node)
         .into_iter()
         .find(|event| matches!(event, NodeEvent::Arrived { .. }))
@@ -2581,10 +3089,10 @@ fn a_member_known_by_hint_is_asked_for() {
     assert_eq!(node.member(chat, message).unwrap().address, None);
 
     node.request_identity(chat, message);
-    let Some(Command::AskChannel { channel, hint, .. }) = node.command() else {
+    let Some(Command::AskGroup { group, hint, .. }) = node.command() else {
         panic!("nothing asked");
     };
-    assert_eq!(channel, crew);
+    assert_eq!(group, crew);
     assert_eq!(hint, robin.hint());
 
     clock.set(3_000);
@@ -2640,18 +3148,23 @@ fn peers(node: &CommunicatorNode<Port>) -> Vec<PeerSummary> {
 /// `signer`'s chatting identity named `name`, signed by it, and the link
 /// that carries it.
 fn signed_link(signer: &SoftwareIdentity, name: &str) -> (Vec<u8>, String) {
-    let identity = chatter(name);
-    let mut buf = [0u8; 128];
-    let len = identity.encode_for_signing(&mut buf).unwrap();
-    let signature = ready(signer.sign(&buf[..len])).unwrap();
-    let mut payload = buf[..len].to_vec();
-    payload.extend_from_slice(&signature);
+    let payload = signed_payload(signer, &chatter(name));
     let link = format!(
         "umsh:n:{}:{}",
         address_of(signer.public_key()),
         umsh_uri::encode_base58_bytes(&payload)
     );
     (payload, link)
+}
+
+/// `identity`, signed by `signer`.
+fn signed_payload(signer: &SoftwareIdentity, identity: &NodeIdentityPayload) -> Vec<u8> {
+    let mut buf = [0u8; 128];
+    let len = identity.encode_for_signing(&mut buf).unwrap();
+    let signature = ready(signer.sign(&buf[..len])).unwrap();
+    let mut payload = buf[..len].to_vec();
+    payload.extend_from_slice(&signature);
+    payload
 }
 
 /// An unsigned link for `key`, naming it `name`.
@@ -2679,7 +3192,7 @@ fn said_on_public(
     from: u8,
     text: &str,
 ) -> umsh_ux_communicator::model::Message {
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let member = PublicKey([from; 32]);
     let payload = composed(member, public, "Robin", text);
     node.arrive(Arrival::Text(received(&public, member, &payload)));
@@ -2817,7 +3330,7 @@ fn a_saved_peer_is_shared_with_their_own_signed_identity() {
     assert_eq!(member.sender.name, "Kit");
     assert!(!member.saved);
 
-    // Without a signed identity kept, the link is the address alone.
+    // Without an identity kept, the link carries the name known.
     let ash = PublicKey([0x38; 32]);
     node.arrive(Arrival::Identity {
         key: ash,
@@ -2829,10 +3342,68 @@ fn a_saved_peer_is_shared_with_their_own_signed_identity() {
     let saved = node
         .save_peer(&node.known_member(&address_of(&ash)).unwrap())
         .unwrap();
+    let link = node.contact_uri(saved.id).unwrap();
+    let (address, carried) = link
+        .strip_prefix("umsh:n:")
+        .and_then(|rest| rest.split_once(':'))
+        .unwrap();
+    assert_eq!(address, address_of(&ash));
+    let carried =
+        NodeIdentityPayload::from_bytes(&umsh_uri::decode_base58_bytes(carried).unwrap()).unwrap();
+    assert_eq!(carried.name.as_deref(), Some("Ash"));
+    assert!(carried.signature.is_none());
+}
+
+/// A saved peer's link carries a fixed node's position, signed as the node
+/// gave it, but never a mobile node's: that goes without its position, and
+/// so unsigned, keeping its name, role, and capabilities.
+#[test]
+fn a_saved_peers_link_places_only_a_fixed_node() {
+    let sim = device();
+    let (node, _) = started(&sim);
+    let shared = |signer: &SoftwareIdentity, capabilities: NodeCapabilities| {
+        let key = *signer.public_key();
+        let mut identity = chatter("Kit");
+        identity.capabilities |= capabilities;
+        identity.location = Some(umsh_node::location::NodeLocation::from_lat_lon(
+            44.05, -123.09, 5,
+        ));
+        identity.altitude_m = Some(130);
+        let payload = signed_payload(signer, &identity);
+        node.arrive(Arrival::Identity {
+            key,
+            identity: NodeIdentityPayload::from_bytes(&payload).unwrap(),
+            payload: payload.clone(),
+            update: IdentityUpdate::Replace,
+            rx: rx(1),
+        });
+        let saved = node
+            .save_peer(&node.known_member(&address_of(&key)).unwrap())
+            .unwrap();
+        let link = node.contact_uri(saved.id).unwrap();
+        let (_, carried) = link
+            .strip_prefix("umsh:n:")
+            .and_then(|rest| rest.split_once(':'))
+            .unwrap();
+        (payload, umsh_uri::decode_base58_bytes(carried).unwrap())
+    };
+
+    let fixed = SoftwareIdentity::from_secret_bytes(&[0x52; 32]);
+    let (payload, carried) = shared(&fixed, NodeCapabilities::empty());
+    assert_eq!(carried, payload);
+
+    let mobile = SoftwareIdentity::from_secret_bytes(&[0x53; 32]);
+    let (_, carried) = shared(&mobile, NodeCapabilities::MOBILE);
+    let carried = NodeIdentityPayload::from_bytes(&carried).unwrap();
+    assert_eq!(carried.name.as_deref(), Some("Kit"));
+    assert_eq!(carried.role, NodeRole::Chat);
     assert_eq!(
-        node.contact_uri(saved.id).unwrap().as_str(),
-        format!("umsh:n:{}", address_of(&ash))
+        carried.capabilities,
+        NodeCapabilities::TEXT_MESSAGES | NodeCapabilities::MOBILE
     );
+    assert!(carried.location.is_none());
+    assert!(carried.altitude_m.is_none());
+    assert!(carried.signature.is_none());
 }
 
 /// Whether `node` asks the device node for something `wanted` picks out,
@@ -2901,7 +3472,7 @@ fn a_saved_peers_route_is_read_from_the_device_node() {
     });
     assert!(events(&node).is_empty());
 
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     node.arrive(Arrival::Text(received(&public, robin, &payload)));
     assert!(asks(
@@ -3105,8 +3676,10 @@ fn a_ping_along_a_route_goes_by_it_and_holds_nothing() {
     node.ping_along(peer, &[along[0].0, along[1].0], 2);
     assert!(asks(&node, |c| matches!(
         c,
-        Command::Ping { peer, options }
+        Command::Ping { peer, options, report }
+            // A report would teach the route the ping only tests.
             if *peer == robin
+                && !report
                 && options.source_route.as_deref() == Some(&along[..])
                 && options.route_slack == Some(2)
                 && options.flood_hops == Some(2)
@@ -3122,6 +3695,8 @@ fn a_ping_along_a_route_goes_by_it_and_holds_nothing() {
         signal: Vec::new(),
         truncated: false,
         flooded: true,
+        forward: None,
+        retried: false,
     });
     let Some(PingView::Reply(reply)) = node.ping_view(peer) else {
         panic!("no reply");
@@ -3149,7 +3724,7 @@ fn a_direct_route_has_its_reading_and_a_flood_its_unnamed_repeaters() {
     let sim = device();
     let (node, clock) = started(&sim);
     let (robin, peer) = saved_robin(&sim, &node, clock);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let payload = composed(robin, public, "Robin", "Anyone near the trailhead?");
     let mut inbound = received(&public, robin, &payload);
     inbound.rx = rx(1);
@@ -3190,7 +3765,11 @@ fn a_ping_answer_keeps_its_path_and_how_each_hop_was_heard() {
     let (node, clock) = started(&sim);
     let (robin, peer) = saved_robin(&sim, &node, clock);
     node.ping(peer);
-    assert!(matches!(node.command(), Some(Command::Ping { peer, .. }) if peer == robin));
+    // It asks how it went out.
+    assert!(matches!(
+        node.command(),
+        Some(Command::Ping { peer, report: true, .. }) if peer == robin
+    ));
     assert_eq!(node.ping_view(peer), Some(PingView::Waiting));
 
     let mut heard = rx(4);
@@ -3202,26 +3781,56 @@ fn a_ping_answer_keeps_its_path_and_how_each_hop_was_heard() {
         signal: vec![HopSignal::new(-104, 38), HopSignal::POINT_TO_POINT],
         truncated: false,
         flooded: false,
+        forward: None,
+        retried: false,
     });
     assert!(events(&node).contains(&NodeEvent::PingSettled(peer)));
     let Some(PingView::Reply(reply)) = node.ping_view(peer) else {
         panic!("no reply");
     };
     assert_eq!(reply.round_trip_ms, 1_380);
-    assert_eq!(reply.hops, Some(4));
-    let named: Vec<[u8; 2]> = reply.repeaters.iter().map(|r| r.hint).collect();
-    assert_eq!(named, [[0xA1, 0x01], [0xB2, 0x02]]);
-    // One hop more than were traced: a repeater that named none.
-    assert_eq!(reply.unnamed, Some(1));
+    let ways = &reply.ways;
+    assert_eq!(ways.back_hops, Some(4));
+    let stops: Vec<Stop> = ways.rows.iter().map(|row| row.stop).collect();
     assert_eq!(
-        reply.legs.as_slice(),
+        stops,
         [
-            Leg::Heard(Signal { rssi: -97, snr: 65 }),
-            Leg::Heard(Signal {
-                rssi: -104,
-                snr: 38
-            }),
-            Leg::Bridge,
+            Stop::You,
+            Stop::Repeater([0xA1, 0x01]),
+            Stop::Repeater([0xB2, 0x02]),
+            Stop::Peer,
+        ]
+    );
+    // One hop more than were traced: a repeater that named none, between
+    // the last named and the peer.
+    assert_eq!(
+        ways.back_lost,
+        Some(LostStretch {
+            from_row: 2,
+            to_row: 3,
+            unnamed: Some(1),
+        })
+    );
+    // The hop into this device first; the one into the farthest named
+    // came from the unnamed one, so is left out.
+    let hop = |number, heard_by, leg| PingHop {
+        way: Way::Back,
+        number: Some(number),
+        heard_by,
+        leg,
+    };
+    assert_eq!(
+        ways.hops.as_slice(),
+        [
+            hop(
+                3,
+                1,
+                Leg::Heard(Signal {
+                    rssi: -104,
+                    snr: 38
+                })
+            ),
+            hop(4, 0, Leg::Heard(Signal { rssi: -97, snr: 65 })),
         ]
     );
     // The answer can have taught the device node a route.
@@ -3254,14 +3863,264 @@ fn a_truncated_ping_answer_never_shows_a_whole_path() {
             signal: Vec::new(),
             truncated: true,
             flooded: false,
+            forward: None,
+            retried: false,
         });
         let Some(PingView::Reply(reply)) = node.ping_view(peer) else {
             panic!("no reply");
         };
-        assert_eq!(reply.hops, hop_count);
-        assert_eq!(reply.repeaters.len(), route_hints.len());
-        assert_eq!(reply.unnamed, unnamed, "{hop_count:?} {route_hints:?}");
+        let ways = &reply.ways;
+        assert_eq!(ways.back_hops, hop_count);
+        let named = ways
+            .rows
+            .iter()
+            .filter(|row| matches!(row.stop, Stop::Repeater(_)))
+            .count();
+        assert_eq!(named, route_hints.len());
+        let lost = ways.back_lost.expect("a lost stretch");
+        assert_eq!(lost.unnamed, unnamed, "{hop_count:?} {route_hints:?}");
+        // No hop is drawn out of the lost stretch.
+        assert!(
+            ways.hops
+                .iter()
+                .all(|hop| usize::from(hop.heard_by) < named)
+        );
     }
+}
+
+const OUT_ONLY: RepeaterHint = RepeaterHint([0xA1, 0x01]);
+const SHARED: RepeaterHint = RepeaterHint([0x5B, 0x02]);
+const BACK_ONLY: RepeaterHint = RepeaterHint([0xC3, 0x03]);
+
+/// How a hop's signal reads once carried in a trace.
+fn carried(signal: HopSignal) -> Leg {
+    Leg::Heard(Signal {
+        rssi: signal.rssi_dbm().unwrap(),
+        snr: signal.snr_centibels().unwrap(),
+    })
+}
+
+/// Pings `peer` and answers it with `back` as the answer's own trace, and
+/// `forward` as the way out the peer reported.
+fn answered(
+    node: &CommunicatorNode<Port>,
+    robin: PublicKey,
+    peer: u32,
+    back: &[RepeaterHint],
+    signal: Vec<HopSignal>,
+    forward: Option<WayTrace>,
+    retried: bool,
+) -> PingReply {
+    node.ping(peer);
+    let mut heard = rx(back.len() as u8 + 1);
+    heard.route_hints = back.to_vec();
+    node.arrive(Arrival::Pong {
+        peer: robin,
+        round_trip_ms: 1_200,
+        rx: heard,
+        signal,
+        truncated: false,
+        flooded: false,
+        forward,
+        retried,
+    });
+    let Some(PingView::Reply(reply)) = node.ping_view(peer) else {
+        panic!("no reply");
+    };
+    reply
+}
+
+/// An answer with the way out lays out both ways: a repeater both crossed
+/// on one row, one each crossed on a row of its own, and each hop numbered
+/// from its way's sender and heard by the row it reached.
+#[test]
+fn a_reported_way_out_shares_rows_with_the_way_back() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let (robin, peer) = saved_robin(&sim, &node, clock);
+    let (out_a, out_b) = (HopSignal::new(-88, 72), HopSignal::new(-101, 25));
+    let (back_a, back_b) = (HopSignal::new(-93, 51), HopSignal::POINT_TO_POINT);
+    // Out: this device, OUT_ONLY, SHARED, the peer. Back: the peer,
+    // BACK_ONLY, SHARED, this device.
+    let forward = WayTrace::new(
+        Some(3),
+        &[OUT_ONLY, SHARED],
+        &[out_a, out_b],
+        false,
+        true,
+        (Some(-99), Some(40)),
+    );
+    let reply = answered(
+        &node,
+        robin,
+        peer,
+        &[SHARED, BACK_ONLY],
+        vec![back_a, back_b],
+        Some(forward),
+        false,
+    );
+    let ways = &reply.ways;
+    let row = |stop, out, back| PingRow { stop, out, back };
+    assert_eq!(
+        ways.rows.as_slice(),
+        [
+            row(Stop::You, true, true),
+            row(Stop::Repeater(OUT_ONLY.0), true, false),
+            row(Stop::Repeater(SHARED.0), true, true),
+            row(Stop::Repeater(BACK_ONLY.0), false, true),
+            row(Stop::Peer, true, true),
+        ]
+    );
+    let hop = |way, number, heard_by, leg| PingHop {
+        way,
+        number: Some(number),
+        heard_by,
+        leg,
+    };
+    assert_eq!(
+        ways.hops.as_slice(),
+        [
+            hop(Way::Out, 1, 1, carried(out_a)),
+            hop(Way::Out, 2, 2, carried(out_b)),
+            hop(Way::Out, 3, 4, Leg::Heard(Signal { rssi: -99, snr: 40 })),
+            hop(Way::Back, 1, 3, Leg::Bridge),
+            hop(Way::Back, 2, 2, carried(back_a)),
+            hop(Way::Back, 3, 0, Leg::Heard(Signal { rssi: -97, snr: 65 })),
+        ]
+    );
+    let gaps: Vec<u8> = ways.hops.iter().map(PingHop::gap).collect();
+    assert_eq!(gaps, [1, 2, 4, 4, 3, 1]);
+    assert!(ways.out_reported);
+    assert_eq!((ways.out_hops, ways.back_hops), (Some(3), Some(3)));
+    assert_eq!((ways.out_lost, ways.back_lost), (None, None));
+    // Each repeater is reached by the way that crossed it.
+    assert_eq!(ways.before(1).as_deref(), Some(&[][..]));
+    assert_eq!(ways.before(3).as_deref(), Some(&[SHARED.0][..]));
+    assert!(!reply.retried);
+}
+
+/// A plain acknowledgment says nothing of the way out: only the way back
+/// is laid out.
+#[test]
+fn a_plain_ping_answer_leaves_the_way_out_unreported() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let (robin, peer) = saved_robin(&sim, &node, clock);
+    let reply = answered(&node, robin, peer, &[SHARED], Vec::new(), None, false);
+    let ways = &reply.ways;
+    assert!(!ways.out_reported);
+    assert_eq!(ways.out_hops, None);
+    assert_eq!(ways.back_hops, Some(2));
+    let stops: Vec<Stop> = ways.rows.iter().map(|row| row.stop).collect();
+    assert_eq!(stops, [Stop::You, Stop::Repeater(SHARED.0), Stop::Peer]);
+    assert!(ways.hops.iter().all(|hop| hop.way == Way::Back));
+    assert_eq!(ways.hops.len(), 2);
+    assert_eq!(ways.hops[0].leg, Leg::Unknown);
+}
+
+/// A way out whose report lost its start shows that stretch as lost, with
+/// as many unnamed repeaters as its hop count says; one longer than a path
+/// shows keeps the repeaters nearest the peer, and reads as lost too.
+#[test]
+fn a_truncated_way_out_shows_its_lost_stretch() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let (robin, peer) = saved_robin(&sim, &node, clock);
+    let forward = WayTrace::new(Some(4), &[SHARED], &[], true, true, (Some(-99), Some(40)));
+    let reply = answered(
+        &node,
+        robin,
+        peer,
+        &[SHARED],
+        Vec::new(),
+        Some(forward),
+        false,
+    );
+    let ways = &reply.ways;
+    assert_eq!(
+        ways.out_lost,
+        Some(LostStretch {
+            from_row: 0,
+            to_row: 1,
+            unnamed: Some(2),
+        })
+    );
+    assert_eq!(ways.back_lost, None);
+    // The hop out of the lost stretch is left out.
+    let out: Vec<u8> = ways
+        .hops
+        .iter()
+        .filter(|hop| hop.way == Way::Out)
+        .map(|hop| hop.heard_by)
+        .collect();
+    assert_eq!(out, [2]);
+    // The way back reaches the repeater whole.
+    assert_eq!(ways.before(1).as_deref(), Some(&[][..]));
+
+    let long: Vec<RepeaterHint> = (0..MAX_PATH as u8 + 2)
+        .map(|i| RepeaterHint([0xD0, i]))
+        .collect();
+    let signal: Vec<HopSignal> = long.iter().map(|_| HopSignal::new(-90, 50)).collect();
+    let cut = WayTrace::new(None, &long, &signal, false, true, (None, None));
+    assert!(cut.truncated);
+    assert_eq!(cut.hints.as_slice(), &long[2..]);
+    assert_eq!(cut.signal.len(), MAX_PATH);
+}
+
+/// The way out a Route Report tells keeps its repeaters in the order the
+/// ping crossed them, each with its signal, and how the peer heard the
+/// last hop; one longer than a path shows keeps the repeaters nearest the
+/// peer and reads as truncated.
+#[test]
+fn a_reported_way_out_keeps_the_repeaters_nearest_the_peer() {
+    let signal = [HopSignal::new(-80, 60), HopSignal::new(-95, 20)];
+    let report = umsh_node::ForwardLeg {
+        hop_count: Some(3),
+        route_hints: vec![RepeaterHint([0xA1, 0x01]), RepeaterHint([0xA2, 0x02])],
+        trace_signal: signal.to_vec(),
+        trace_truncated: false,
+        rssi_dbm: Some(-101),
+        snr_centibels: Some(-35),
+        accepted: true,
+    };
+    let out = WayTrace::out(&report);
+    assert_eq!(out.hop_count, Some(3));
+    assert_eq!(
+        out.hints.as_slice(),
+        [RepeaterHint([0xA1, 0x01]), RepeaterHint([0xA2, 0x02])]
+    );
+    assert_eq!(out.signal.as_slice(), signal);
+    assert!(!out.truncated);
+    assert_eq!((out.rssi_dbm, out.snr_centibels), (Some(-101), Some(-35)));
+
+    let long: Vec<RepeaterHint> = (0..MAX_PATH as u8 + 2)
+        .map(|i| RepeaterHint([0xE0, i]))
+        .collect();
+    let signal: Vec<HopSignal> = (0..long.len() as i16)
+        .map(|i| HopSignal::new(-70 - i, 40))
+        .collect();
+    let cut = WayTrace::out(&umsh_node::ForwardLeg {
+        hop_count: None,
+        route_hints: long.clone(),
+        trace_signal: signal.clone(),
+        trace_truncated: false,
+        rssi_dbm: None,
+        snr_centibels: None,
+        accepted: true,
+    });
+    assert!(cut.truncated);
+    assert_eq!(cut.hints.as_slice(), &long[2..]);
+    assert_eq!(cut.signal.as_slice(), &signal[2..]);
+}
+
+/// An answer only to the Route Retry says so.
+#[test]
+fn a_ping_answered_only_by_its_retry_says_so() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let (robin, peer) = saved_robin(&sim, &node, clock);
+    let reply = answered(&node, robin, peer, &[], Vec::new(), None, true);
+    assert!(reply.retried);
 }
 
 /// A ping nobody answers ends as no reply; word of a timeout with no ping
@@ -3293,6 +4152,25 @@ fn a_repeater_is_asked_by_way_of_those_before_it() {
     };
     assert_eq!(hint, RepeaterHint([0xB2, 0x02]));
     assert_eq!(route, [RepeaterHint([0xA1, 0x01])]);
+}
+
+/// A node a repeater lists is asked who it is past that repeater, by the
+/// route held to it when the ask goes.
+#[test]
+fn a_listed_node_is_asked_past_the_repeater_that_lists_it() {
+    let sim = device();
+    let (node, _) = started(&sim);
+    let repeater = PublicKey([0x52; 32]);
+    node.identify_neighbor(&address_of(&repeater), [0xB2, 0x02]);
+    let Some(Command::AskPastRepeater {
+        hint,
+        repeater: past,
+    }) = node.command()
+    else {
+        panic!("nothing asked");
+    };
+    assert_eq!(hint, RepeaterHint([0xB2, 0x02]));
+    assert_eq!(past, repeater);
 }
 
 /// A repeater's listing is asked for a page at a time. A page answers only
@@ -3577,11 +4455,11 @@ impl Counted {
 
 mod counted {
     use umsh_communicator::{
-        Batch, ChannelChange, ChannelRecord, ChatChange, ChatId, ChatRecord, ChatStore, Committed,
+        Batch, ChatChange, ChatId, ChatRecord, ChatStore, Committed, GroupChange, GroupRecord,
         MessageId, MessageMeta, MessageRecord, PeerChange, PeerFilter, PeerId, PeerRecord,
         ReactorRecord, StoreError, Usage, WireAlias,
     };
-    use umsh_core::{ChannelTag, NodeHint, PublicKey, RepeaterHint};
+    use umsh_core::{NodeHint, PublicKey, RepeaterHint, ShortGroupId};
     use umsh_text::ConversationKey;
     use umsh_text::engine::{ArchiveKey, StreamCheckpoint};
 
@@ -3648,6 +4526,21 @@ mod counted {
         fn chat_at(&self, index: usize) -> Option<ChatId> {
             self.read().chat_at(index)
         }
+        fn request_count(&self) -> usize {
+            self.read().request_count()
+        }
+        fn request_at(&self, index: usize) -> Option<ChatId> {
+            self.read().request_at(index)
+        }
+        fn accepted(&self, conversation: &ConversationKey) -> bool {
+            self.read().accepted(conversation)
+        }
+        fn acceptance(&self) -> u32 {
+            self.read().acceptance()
+        }
+        fn accepted_senders(&self) -> impl Iterator<Item = PublicKey> + '_ {
+            self.read().accepted_senders()
+        }
         fn unread_chats(&self) -> usize {
             self.read().unread_chats()
         }
@@ -3670,6 +4563,9 @@ mod counted {
         }
         fn evicted(&self) -> &[ChatId] {
             self.read().evicted()
+        }
+        fn evicted_peers(&self) -> &[PeerId] {
+            self.read().evicted_peers()
         }
         fn peer(&self, key: &PublicKey) -> Result<Option<PeerRecord>, StoreError> {
             self.read().peer(key)
@@ -3696,15 +4592,15 @@ mod counted {
         ) -> Result<PeerId, StoreError> {
             self.store.update_peer(key, change)
         }
-        fn channels(&self) -> impl Iterator<Item = Result<ChannelRecord, StoreError>> + '_ {
-            self.read().channels()
+        fn groups(&self) -> impl Iterator<Item = Result<GroupRecord, StoreError>> + '_ {
+            self.read().groups()
         }
-        fn update_channel(
+        fn update_group(
             &mut self,
-            tag: &ChannelTag,
-            change: ChannelChange<'_>,
+            short_id: &ShortGroupId,
+            change: GroupChange<'_>,
         ) -> Result<(), StoreError> {
-            self.store.update_channel(tag, change)
+            self.store.update_group(short_id, change)
         }
         fn device_lists<'b>(&self, out: &'b mut [u8]) -> Result<Option<&'b [u8]>, StoreError> {
             self.read().device_lists(out)
@@ -3774,14 +4670,14 @@ fn store_reads(reads: &Rc<Cell<usize>>, read: impl FnOnce()) -> usize {
     reads.get() - before
 }
 
-/// A long channel conversation: `count` messages from three members, by
+/// A long Group Chat: `count` messages from three members, by
 /// name, each a second after the last, and every fifth of them mine.
 fn long_public<S: ChatStore>(
     node: &CommunicatorNode<Port, S>,
     clock: &TestClock,
     count: usize,
 ) -> u32 {
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let mut members: Vec<(PublicKey, ChatFacade, ConversationKey)> =
         [(0x37, "Robin"), (0x38, "Ash"), (0x39, "Kit")]
             .into_iter()
@@ -3815,7 +4711,16 @@ fn a_build_read_again_reads_nothing_from_the_store() {
     let (store, reads) = Counted::new();
     let (node, clock) = started_with(&sim, store);
     let chat = long_public(&node, clock, 60);
-    assert_eq!(node.rows(chat), 60);
+    // One more, torn, whose missing parts can be asked for.
+    let public = WellKnownGroups::derive().public;
+    let wren = PublicKey([0x3A; 32]);
+    let (mut facade, conversation) = member_session(wren, public, "Wren");
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    let parts = spoken_in_parts(&mut facade, conversation, text(&said));
+    node.arrive(Arrival::Text(received(&public, wren, &parts[0])));
+    clock.set(200_000);
+    node.tick();
+    assert_eq!(node.rows(chat), 61);
 
     let window = 20..50;
     let first = store_reads(&reads, || _ = build(&node, chat, window.clone()));
@@ -3833,6 +4738,12 @@ fn a_build_read_again_reads_nothing_from_the_store() {
     eprintln!("store reads: turned a row {turned}");
     assert!(turned > 0 && turned * 10 < first, "{turned} of {first}");
     assert_eq!(store_reads(&reads, || _ = build(&node, chat, 21..51)), 0);
+
+    let first = store_reads(&reads, || _ = build(&node, chat, 55..61));
+    let again = store_reads(&reads, || shown = build(&node, chat, 55..61));
+    assert!(first > 0);
+    assert_eq!(again, 0);
+    assert!(shown[5].0.parts.unwrap().askable);
 }
 
 /// Asking for the ids of rows not built, as the engine does for the heights
@@ -3876,7 +4787,7 @@ fn each_change_shows_at_the_next_read() {
     let sim = device();
     let (store, reads) = Counted::new();
     let (node, clock) = started_with(&sim, store);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let robin = PublicKey([0x37; 32]);
     let (mut facade, conversation) = member_session(robin, public, "Robin");
     let hear = |payload: &[u8]| node.arrive(Arrival::Text(received(&public, robin, payload)));
@@ -4058,13 +4969,13 @@ fn a_member_learned_is_shown_at_the_next_read() {
     let sim = device();
     let (store, reads) = Counted::new();
     let (node, clock) = started_with(&sim, store);
-    let crew = ChannelKey([0x5C; 32]);
-    phone_inserts(&sim, prop::DEV_CHANNEL_KEYS, &crew.0);
+    let crew = GroupKey([0x5C; 32]);
+    phone_inserts(&sim, prop::DEV_GROUP_KEYS, &crew.0);
     clock.set(1_000);
     node.pump();
     let robin = PublicKey([0x37; 32]);
     let payload = composed(robin, crew, "", "hello");
-    node.arrive(Arrival::Text(channel_frame(&crew, robin, false, &payload)));
+    node.arrive(Arrival::Text(group_frame(&crew, robin, false, &payload)));
     let Some(NodeEvent::Arrived { chat, .. }) = events(&node)
         .into_iter()
         .find(|event| matches!(event, NodeEvent::Arrived { .. }))
@@ -4872,7 +5783,7 @@ fn the_missing_parts_of_a_message_are_asked_for_after_a_restart() {
     let sim = device();
     identify(&sim);
     let flash = SharedFlash::new(64 * 4096);
-    let public = WellKnownChannels::derive().public;
+    let public = WellKnownGroups::derive().public;
     let key = PublicKey([0x37; 32]);
     let (mut robin, conversation) = member_session(key, public, "Robin");
     let said = "The upper trail is washed out past the second crossing. ".repeat(6);
@@ -4892,8 +5803,8 @@ fn the_missing_parts_of_a_message_are_asked_for_after_a_restart() {
     assert!(!second.repairable(chat, partial), "asked already");
     let shown = second.message(chat, partial).unwrap();
     assert_eq!(
-        shown.parts.map(|parts| parts.lost),
-        Some(0),
+        shown.parts.map(|parts| parts.coming),
+        Some(true),
         "awaited again"
     );
 
@@ -4903,7 +5814,7 @@ fn the_missing_parts_of_a_message_are_asked_for_after_a_restart() {
         second.tick();
         while let Some(departure) = second.depart() {
             let request = umsh_text::codec::parse(departure.payload()).unwrap();
-            assert!(request.channel_group_resend);
+            assert!(request.group_resend);
             asked.extend(request.sequence.and_then(|sequence| sequence.fragment));
             second.departed(departure, Sent::Unsendable);
         }
@@ -4918,4 +5829,486 @@ fn the_missing_parts_of_a_message_are_asked_for_after_a_restart() {
     assert_eq!(&*whole.text, said.as_str());
     assert_eq!(whole.parts, None);
     assert_eq!(second.rows(chat), 1, "{:?}", row_ids(&second, chat));
+}
+
+/// What `facade`, a member with nothing left to send again, answers
+/// `request` from `node` with.
+fn refused(
+    facade: &mut ChatFacade,
+    conversation: ConversationKey,
+    node: PublicKey,
+    request: &[u8],
+    now_ms: u64,
+) -> Vec<Vec<u8>> {
+    let ConversationKey::GroupChat { group } = conversation else {
+        panic!("a member's conversation");
+    };
+    let source = TextSource::GroupDirect { group, peer: node };
+    facade.receive(source, request, now_ms).unwrap();
+    let mut answers = Vec::new();
+    loop {
+        let drain = facade.drain();
+        if drain.is_empty() {
+            return answers;
+        }
+        for output in &drain.outputs {
+            if let ChatOutput::Lookup(lookup) = output {
+                facade.archive_result(lookup.request_id, ArchiveResult::Unknown, now_ms);
+            }
+        }
+        let sent = drain.outbound.transmissions().iter();
+        answers.extend(sent.map(|transmission| transmission.payload.to_vec()));
+    }
+}
+
+/// A member who no longer has a message answers so for each part asked
+/// for, and the missing ones are not offered to be asked for again.
+#[test]
+fn missing_parts_their_sender_no_longer_has_are_not_asked_for_again() {
+    let sim = device();
+    identify(&sim);
+    let flash = SharedFlash::new(64 * 4096);
+    let public = WellKnownGroups::derive().public;
+    let key = PublicKey([0x37; 32]);
+    let (mut robin, conversation) = member_session(key, public, "Robin");
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    let parts = spoken_in_parts(&mut robin, conversation, text(&said));
+    _ = robin.drain();
+    let first = node_on(&sim, &flash);
+    first.arrive(Arrival::Text(received(&public, key, &parts[0])));
+    let chat = public_chat(&first);
+    let partial = first.row_id(chat, 0).unwrap();
+    drop(first);
+
+    let (second, clock) = node_and_clock_on(&sim, &flash);
+    let device = PublicKey(umsh_core::base58::decode(second.address().as_bytes()).unwrap());
+    assert!(second.request_repair(chat, partial));
+    let mut refusals = 0;
+    for at in 1..=2 * parts.len() as u64 + 2 {
+        clock.set(at * 1_000);
+        second.tick();
+        while let Some(departure) = second.depart() {
+            let request = departure.payload().to_vec();
+            second.departed(departure, Sent::Unsendable);
+            for answer in refused(&mut robin, conversation, device, &request, at * 1_000) {
+                let message = umsh_text::codec::parse(&answer).unwrap();
+                assert_eq!(
+                    message.message_type,
+                    umsh_text::MessageType::MessageUnavailable
+                );
+                assert!(message.sequence.unwrap().fragment.is_some());
+                refusals += 1;
+                second.arrive(Arrival::Text(received(&public, key, &answer)));
+            }
+        }
+    }
+    assert!(refusals > 0);
+
+    let settled = |shown: Parts| {
+        assert!(!shown.coming);
+        assert!(!shown.askable);
+        assert!(shown.gaps.is_settled(), "{shown:?}");
+    };
+    settled(second.row_message(chat, 0).unwrap().parts.unwrap());
+    assert!(!second.repairable(chat, partial));
+    drop(second);
+    let third = node_on(&sim, &flash);
+    settled(third.row_message(chat, 0).unwrap().parts.unwrap());
+    assert!(!third.repairable(chat, partial));
+}
+
+/// A message edited or deleted while it was still arriving stays so once
+/// what was reassembling it would have given up.
+#[test]
+fn a_revision_of_a_message_still_arriving_stands() {
+    let public = WellKnownGroups::derive().public;
+    let key = PublicKey([0x37; 32]);
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    for body in ["The upper trail is out", ""] {
+        let sim = device();
+        let (node, clock) = started(&sim);
+        let (mut robin, conversation) = member_session(key, public, "Robin");
+        let batch = robin
+            .compose(conversation, 1, text(&said), None, 0)
+            .unwrap();
+        let original = umsh_text::engine::ComposeRef::Handle(batch.mutations[0].handle);
+        let outbound = robin.commit(batch).unwrap();
+        let part = &outbound.transmissions()[0].payload;
+        node.arrive(Arrival::Text(received(&public, key, part)));
+        let chat = public_chat(&node);
+        assert!(node.row_message(chat, 0).unwrap().parts.unwrap().coming);
+
+        let intent = if body.is_empty() {
+            ComposeIntent::Delete { original }
+        } else {
+            ComposeIntent::Edit { original, body }
+        };
+        let (_, payload) = spoken(&mut robin, conversation, intent);
+        node.arrive(Arrival::Text(received(&public, key, &payload)));
+        for at in [1_000, 100_000, 200_000] {
+            clock.set(at);
+            node.tick();
+            let shown = node.row_message(chat, 0).unwrap();
+            assert_eq!(&*shown.text, body);
+            assert_eq!(shown.deleted, body.is_empty());
+            assert_eq!(shown.parts, None);
+        }
+    }
+}
+
+/// The missing parts of a message can be asked for until its sender no
+/// longer answers for it, and the row says so when they cannot.
+#[test]
+fn a_row_is_read_again_once_its_missing_parts_cannot_be_asked_for() {
+    const WINDOW_MS: u64 = 15 * 60 * 1_000;
+    let sim = device();
+    let (store, reads) = Counted::new();
+    let (node, clock) = started_with(&sim, store);
+    let public = WellKnownGroups::derive().public;
+    let key = PublicKey([0x37; 32]);
+    let (mut robin, conversation) = member_session(key, public, "Robin");
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    let parts = spoken_in_parts(&mut robin, conversation, text(&said));
+    node.arrive(Arrival::Text(received(&public, key, &parts[0])));
+    let chat = public_chat(&node);
+    let partial = node.row_id(chat, 0).unwrap();
+    let askable = || node.row_message(chat, 0).unwrap().parts.unwrap().askable;
+    assert!(!askable(), "still arriving");
+    clock.set(100_000);
+    node.tick();
+    assert!(askable());
+
+    assert!(node.request_repair(chat, partial));
+    assert!(!askable(), "asked for");
+    while let Some(departure) = node.depart() {
+        node.departed(departure, Sent::Unsendable);
+    }
+    for at in 101..300 {
+        clock.set(at * 1_000);
+        node.tick();
+    }
+    assert!(askable(), "with no answer");
+
+    clock.set(WINDOW_MS - 1);
+    node.tick();
+    events(&node);
+    assert_eq!(store_reads(&reads, || assert!(askable())), 0);
+    clock.set(WINDOW_MS);
+    node.tick();
+    let changed = NodeEvent::MessageChanged {
+        chat,
+        message: partial,
+    };
+    assert_eq!(events(&node), [changed]);
+    assert!(!askable());
+    assert!(!node.repairable(chat, partial));
+}
+
+/// How long ago a message from before a restart came is not known until
+/// the time is, and neither is whether its sender may still be asked.
+#[test]
+fn a_row_is_read_again_once_the_time_is_known() {
+    let sim = device();
+    identify(&sim);
+    let flash = SharedFlash::new(64 * 4096);
+    let public = WellKnownGroups::derive().public;
+    let key = PublicKey([0x37; 32]);
+    let (mut robin, conversation) = member_session(key, public, "Robin");
+    let said = "The upper trail is washed out past the second crossing. ".repeat(6);
+    let parts = spoken_in_parts(&mut robin, conversation, text(&said));
+    let first = node_on(&sim, &flash);
+    first.arrive(Arrival::Text(received(&public, key, &parts[0])));
+    let chat = public_chat(&first);
+    drop(first);
+
+    let (second, clock) = node_and_clock_on(&sim, &flash);
+    let askable = || second.row_message(chat, 0).unwrap().parts.unwrap().askable;
+    clock.unset.store(true, Ordering::Relaxed);
+    assert!(!askable());
+    clock.unset.store(false, Ordering::Relaxed);
+    assert!(askable());
+}
+
+// ─── Limits ──────────────────────────────────────────────────────────
+
+/// Whom the chats of a limited node last published as accepted.
+static PUBLISHED_LIMITED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+
+fn publish_limited(keys: &[[u8; 32]]) {
+    *PUBLISHED_LIMITED.lock().unwrap() = keys.to_vec();
+}
+
+/// Sets a PIN and limits the node to `level` from its own interface.
+fn limit<S: ChatStore>(node: &CommunicatorNode<Port, S>, clock: &TestClock, level: LimitsLevel) {
+    node.set_limits_pin("2468");
+    node.pump();
+    assert!(node.limits().unwrap().pin_set);
+    node.set_limits(level);
+    clock.set(clock.now_ms() + 1_000);
+    node.pump();
+    let limits = node.limits().unwrap();
+    assert_eq!(limits.level, level);
+    assert!(limits.pin_set);
+    assert!(!limits.unlocked);
+    events(node);
+}
+
+/// Enters `pin` as the PIN screen does, and what it came to.
+fn enter<S: ChatStore>(node: &CommunicatorNode<Port, S>, pin: &str) -> Unlock {
+    if let Some(outcome) = node.unlock(pin) {
+        return outcome;
+    }
+    node.pump();
+    assert!(events(node).contains(&NodeEvent::SettingsChanged));
+    let outcome = node.unlock_outcome().expect("the session answered");
+    assert_eq!(node.unlock_outcome(), None, "taken once");
+    outcome
+}
+
+#[test]
+fn limits_need_a_pin_and_lift_while_it_is_entered() {
+    let sim = device();
+    let (node, clock) = node(&sim);
+    assert_eq!(
+        node.limits(),
+        Some(Limits {
+            level: LimitsLevel::Off,
+            pin_set: false,
+            unlocked: false,
+        })
+    );
+
+    // No PIN, no limits: nothing could lift them here.
+    node.set_limits(LimitsLevel::Settings);
+    assert!(events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+    assert_eq!(node.limits().unwrap().level, LimitsLevel::Off);
+
+    limit(&node, clock, LimitsLevel::Settings);
+    assert!(node.limits().unwrap().covers(LimitsLevel::Settings));
+    assert!(!node.limits().unwrap().covers(LimitsLevel::Supervised));
+    assert!(sim.borrow().kept_limits().is_some(), "kept apart");
+
+    // A covered setting is refused, and one the limits leave free is not.
+    node.set_name("Borrowed");
+    node.set_brightness(40);
+    clock.set(3_000);
+    node.pump();
+    let seen = events(&node);
+    assert!(seen.contains(&NodeEvent::SettingRefused(Setting::Name)));
+    assert!(!seen.contains(&NodeEvent::SettingRefused(Setting::Brightness)));
+    assert_ne!(node.device_name().as_str(), "Borrowed");
+
+    assert_eq!(enter(&node, "1357"), Unlock::Wrong);
+    assert!(!node.limits().unwrap().unlocked);
+    assert_eq!(enter(&node, "2468"), Unlock::Ok);
+    assert!(node.limits().unwrap().unlocked);
+    assert!(!node.limits().unwrap().covers(LimitsLevel::Settings));
+    node.set_name("Borrowed");
+    clock.set(4_000);
+    node.pump();
+    assert_eq!(node.device_name().as_str(), "Borrowed");
+
+    // Locking brings them back.
+    node.relock();
+    node.pump();
+    assert!(events(&node).contains(&NodeEvent::SettingsChanged));
+    assert!(node.limits().unwrap().covers(LimitsLevel::Settings));
+}
+
+/// Wrong PINs past the free tries impose a wait, which the node answers
+/// itself until it is over.
+#[test]
+fn too_many_wrong_pins_are_waited_out() {
+    let sim = device();
+    let (node, clock) = node(&sim);
+    limit(&node, clock, LimitsLevel::Settings);
+    for _ in 0..5 {
+        assert_eq!(enter(&node, "0000"), Unlock::Wrong);
+    }
+    let wait = node.unlock_wait();
+    assert!(wait > 0);
+    assert_eq!(node.unlock("2468"), Some(Unlock::Wait(wait)));
+    clock.set(clock.now_ms() + 5_000);
+    assert_eq!(node.unlock_wait(), wait - 5);
+    clock.set(clock.now_ms() + u64::from(wait) * 1_000);
+    assert_eq!(node.unlock_wait(), 0);
+    // A PIN longer than any is never right, and never asked about.
+    assert_eq!(node.unlock("123456789"), Some(Unlock::Wrong));
+}
+
+/// What would change the chats before the device answers is refused here
+/// first, so a refusal loses nothing.
+#[test]
+fn limited_changes_to_the_chats_are_refused_before_they_are_made() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    let crew = node.add_group("Trail Crew").unwrap();
+    let robin = PublicKey([0x37; 32]);
+    let peer = node.keep_peer(&address_of(&robin)).unwrap();
+    let member = node.known_member(&address_of(&robin)).unwrap();
+    node.save_peer(&member).unwrap();
+    clock.set(1_000);
+    node.pump();
+    limit(&node, clock, LimitsLevel::Settings);
+
+    let before = chats(&node).len();
+    node.leave_group(crew.id);
+    assert!(events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+    assert_eq!(chats(&node).len(), before, "its messages are kept");
+    assert!(node.add_group("Night Shift").is_none());
+    assert!(events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+
+    // Lifting the limits without the PIN opens nothing while the device
+    // has yet to answer, and it refuses.
+    node.set_limits(LimitsLevel::Off);
+    node.leave_group(crew.id);
+    assert!(events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+    assert_eq!(chats(&node).len(), before, "its messages are kept");
+    clock.set(1_500);
+    node.pump();
+    assert!(node.limits().unwrap().covers(LimitsLevel::Settings));
+    events(&node);
+
+    // Peers are free until they are limited too.
+    node.forget_peer(peer);
+    assert!(!events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+    node.save_peer(&node.known_member(&address_of(&robin)).unwrap())
+        .unwrap();
+    clock.set(2_000);
+    node.pump();
+
+    assert_eq!(enter(&node, "2468"), Unlock::Ok);
+    node.set_limits(LimitsLevel::Supervised);
+    node.relock();
+    clock.set(3_000);
+    node.pump();
+    assert!(node.limits().unwrap().covers(LimitsLevel::Supervised));
+    events(&node);
+    node.forget_peer(peer);
+    assert!(events(&node).contains(&NodeEvent::SettingRefused(Setting::Limits)));
+    assert!(node.peer(peer).unwrap().saved, "still saved");
+}
+
+/// Supervised, only saved peers are reached and accepted: a stranger's
+/// request chat taken up earlier is refused, and no one unsaved is saved
+/// or messaged, but for the peer a contact exchange in person admits.
+#[test]
+fn supervised_reaches_saved_peers_alone() {
+    let sim = device();
+    let (node, clock) = started(&sim);
+    node.publish_accepted(publish_limited);
+    let alice = PublicKey([0x37; 32]);
+    let robin = PublicKey([0x38; 32]);
+    let sam = PublicKey([0x39; 32]);
+    let hear = |from: PublicKey, body: &str| {
+        let payload = composed_to(from, None, body);
+        node.arrive(Arrival::Text(addressed_frame(None, from, &payload, false)));
+    };
+    // Alice's request is taken up, and Robin is saved.
+    hear(alice, "Over by the gate");
+    node.accept_chat(node.request_at(0).unwrap());
+    node.save_peer(&node.known_member(&address_of(&robin)).unwrap())
+        .unwrap();
+    clock.set(1_000);
+    node.pump();
+    assert!(PUBLISHED_LIMITED.lock().unwrap().contains(&alice.0));
+
+    limit(&node, clock, LimitsLevel::Supervised);
+    assert_eq!(node.refuse_strangers(), Some(false), "never written back");
+    let published = PUBLISHED_LIMITED.lock().unwrap().clone();
+    assert!(published.contains(&robin.0));
+    assert!(!published.contains(&alice.0));
+
+    hear(alice, "Still there?");
+    hear(robin, "On my way");
+    assert_eq!(node.strangers_refused(), 1);
+
+    let sams = node.keep_peer(&address_of(&sam)).unwrap();
+    assert!(!node.can_reach(sams));
+    let robins = node.saved_peer(&address_of(&robin)).unwrap();
+    assert!(node.can_reach(robins));
+    assert!(
+        node.direct_chat(&address_of(&sam), "Sam", &node.avatar())
+            .is_none()
+    );
+    assert!(
+        node.direct_chat(&address_of(&robin), "Robin", &node.avatar())
+            .is_some()
+    );
+    assert!(
+        node.save_peer(&node.known_member(&address_of(&sam)).unwrap())
+            .is_none()
+    );
+    node.set_peer_alias(sams, Some("Sam"));
+    assert_ne!(node.peer(sams).unwrap().name, "Sam", "named only as saved");
+    node.save_kept_peer(sams);
+    assert!(!node.peer(sams).unwrap().saved);
+
+    // Entered, the PIN lifts the limits on reaching, though only saved
+    // peers are still accepted.
+    assert_eq!(enter(&node, "2468"), Unlock::Ok);
+    assert!(node.can_reach(sams));
+    assert!(!PUBLISHED_LIMITED.lock().unwrap().contains(&alice.0));
+}
+
+/// A peer a contact exchange admits may be saved once while the peers are
+/// limited, and no other.
+#[test]
+fn a_contact_exchange_admits_its_peer_once() {
+    let sim = device();
+    identify(&sim);
+    let mut settings = Settings::new(Port(sim.clone()));
+    let mut ignore = |_| {};
+    settings.pump(0, &mut ignore);
+    settings.set_limits_pin("2468");
+    settings.pump(10, &mut ignore);
+    assert!(settings.set_limits(LimitsLevel::Supervised));
+    settings.pump(20, &mut ignore);
+    assert!(settings.limited(LimitsLevel::Supervised));
+
+    let met = [0x51; 32];
+    assert!(!settings.may_save(&met));
+    settings.admit(Some(met));
+    assert!(settings.may_save(&met));
+    assert!(!settings.may_save(&[0x52; 32]));
+    assert!(settings.save_peer(&met));
+    settings.pump(30, &mut ignore);
+    assert!(settings.peers().contains(&met), "the device saved them");
+    // Kept until the exchange closes, which clears it on the device too.
+    assert!(settings.may_save(&met));
+    settings.admit(None);
+    assert!(!settings.may_save(&met));
+
+    // Closing the exchange lets an admission go unspent.
+    let other = [0x53; 32];
+    settings.admit(Some(other));
+    settings.admit(None);
+    assert!(!settings.may_save(&other));
+    assert!(settings.save_peer(&other));
+    settings.pump(40, &mut ignore);
+    assert!(!settings.peers().contains(&other), "the device refused");
+}
+
+/// A level changed elsewhere reaches the node, and locks it again.
+#[test]
+fn limits_changed_elsewhere_reach_the_node() {
+    let sim = device();
+    let (node, clock) = node(&sim);
+    limit(&node, clock, LimitsLevel::Settings);
+    assert_eq!(enter(&node, "2468"), Unlock::Ok);
+
+    sim.borrow_mut().attach();
+    while sim.borrow_mut().take_outbound().is_some() {}
+    let mut request = [0u8; 32];
+    let len = frame::prop_set(&mut request, 2, prop::LIMITS, &[2]).unwrap();
+    let mut encoded = vec![0u8; hdlc::max_encoded_len(len)];
+    let len = hdlc::encode_frame(&request[..len], &mut encoded).unwrap();
+    sim.borrow_mut().ingest(&encoded[..len], 0).unwrap();
+
+    clock.set(5_000);
+    node.pump();
+    assert!(events(&node).contains(&NodeEvent::SettingsChanged));
+    let limits = node.limits().unwrap();
+    assert_eq!(limits.level, LimitsLevel::Supervised);
+    assert!(!limits.unlocked, "locked again");
 }

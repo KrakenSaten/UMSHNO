@@ -73,6 +73,9 @@ pub enum Change<'b> {
     /// mutations are counted afresh: the revisions it was kept at were an
     /// earlier engine's.
     Restart(MessageId),
+    /// That the sender of a kept message no longer has any of the parts it
+    /// is missing.
+    Unavailable(MessageId),
 }
 
 /// The message a change is to: one the engine knows by its handle, as one
@@ -103,6 +106,7 @@ enum Entry {
         forward_secret: bool,
     },
     Restart(MessageId),
+    Unavailable(MessageId),
 }
 
 /// What one commit writes: the outbound checkpoints, then the archive
@@ -287,7 +291,7 @@ impl<'a> Batch<'a> {
             chat::Change::UpdateBody { body, .. } | chat::Change::Edit { body, .. } => {
                 cut(body, BODY_MAX);
             }
-            chat::Change::Delete { .. } => {}
+            chat::Change::Delete { .. } | chat::Change::Placeholder { .. } => {}
         }
         self.entries.push(Entry::Message { mutation, link });
     }
@@ -305,6 +309,12 @@ impl<'a> Batch<'a> {
     /// engine's from now on.
     pub fn restart(&mut self, message: MessageId) {
         self.entries.push(Entry::Restart(message));
+    }
+
+    /// Take that the sender of the kept message `message` no longer has
+    /// any of the parts it is missing.
+    pub fn unavailable(&mut self, message: MessageId) {
+        self.entries.push(Entry::Unavailable(message));
     }
 
     /// Whether the batch says the message the engine knows as `handle` goes
@@ -390,6 +400,7 @@ impl<'a> Batch<'a> {
                 forward_secret: *forward_secret,
             },
             Entry::Restart(message) => Change::Restart(*message),
+            Entry::Unavailable(message) => Change::Unavailable(*message),
         })
     }
 

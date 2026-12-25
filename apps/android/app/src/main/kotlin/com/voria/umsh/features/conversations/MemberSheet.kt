@@ -11,10 +11,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -36,13 +34,16 @@ import com.voria.umsh.designsystem.IdentifierText
 import com.voria.umsh.designsystem.IdentifierTextStyle
 import com.voria.umsh.designsystem.PeerAvatar
 import com.voria.umsh.designsystem.SectionHeader
+import com.voria.umsh.designsystem.UmshBottomSheet
 import com.voria.umsh.designsystem.label
 import com.voria.umsh.designsystem.rememberDisplayNames
 import com.voria.umsh.models.PeerRole
 import com.voria.umsh.models.PeerSummary
+import com.voria.umsh.designsystem.ReflowingRow
+import com.voria.umsh.designsystem.RowTrailing
 
 /**
- * What this phone knows about one channel member (`conversation-info.svg`
+ * What this phone knows about one group member (`conversation-info.svg`
  * 6), from their avatar: what the thread calls them, the name they call
  * themselves when that differs, their hint, and the address once known. A
  * saved node leads to its page; anyone else gets Request identity, which
@@ -51,14 +52,14 @@ import com.voria.umsh.models.PeerSummary
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MemberSheet(
-    member: ChannelMember,
+    member: GroupMember,
     requested: Boolean,
     onRequestIdentity: () -> Unit,
     onOpenPeer: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val name = senderText(member.name)
-    ModalBottomSheet(
+    UmshBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.testTag(Tags.MEMBER_SHEET),
@@ -82,7 +83,7 @@ internal fun MemberSheet(
                 }
             }
             member.address?.let { address ->
-                ListItem(
+                ReflowingRow(
                     headlineContent = { Text(stringResource(R.string.details_address)) },
                     supportingContent = {
                         CanonicalAddress(address, textAlign = TextAlign.Start, modifier = Modifier.testTag(Tags.MEMBER_ADDRESS))
@@ -118,7 +119,7 @@ internal fun MemberSheet(
 @Composable
 private fun PeerHeader(peer: PeerSummary, onOpen: () -> Unit) {
     val names = rememberDisplayNames()
-    ListItem(
+    ReflowingRow(
         leadingContent = { PeerAvatar(peer, size = AvatarSize.List, describe = false) },
         headlineContent = { Text(names.peer(peer)) },
         supportingContent = when {
@@ -126,6 +127,7 @@ private fun PeerHeader(peer: PeerSummary, onOpen: () -> Unit) {
             peer.role != PeerRole.Unknown -> ({ Text(peer.role.label()) })
             else -> null
         },
+        trailing = RowTrailing.Beside,
         trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
@@ -137,7 +139,7 @@ private fun PeerHeader(peer: PeerSummary, onOpen: () -> Unit) {
 /** A label, with its value at the row's end; one node for TalkBack. */
 @Composable
 private fun ValueRow(label: Int, tag: String, value: @Composable () -> Unit) {
-    ListItem(
+    ReflowingRow(
         headlineContent = { Text(stringResource(label)) },
         trailingContent = value,
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),

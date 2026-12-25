@@ -157,7 +157,7 @@ def rrect(x, y, w, h, tl, tr, br, bl):
 
 
 # ---------------------------------------------------------------- glyphs
-# Avatars follow the iOS app's AvatarStyle / ChannelAvatar / PeerAvatarShape,
+# Avatars follow the iOS app's AvatarStyle / GroupAvatar / PeerAvatarShape,
 # which are canonical.
 ROUNDED = "ui-rounded, 'SF Pro Rounded', 'Helvetica Neue', sans-serif"
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -203,7 +203,7 @@ def _hex(r, g, b):
     return "#%02X%02X%02X" % tuple(round(v * 255) for v in (r, g, b))
 
 
-def channel_style(name):
+def group_style(name):
     import colorsys
     canonical = name.lower()
     if canonical == "public":
@@ -272,8 +272,8 @@ def _lines(x, cy, lines, fs, spacing, fill, family):
 def avatar(cx, cy, r, name, kind="peer", ring=None):
     size = 2 * r
     out = []
-    if kind == "channel":
-        fill, text, initials = channel_style(name)
+    if kind == "group":
+        fill, text, initials = group_style(name)
         out.append(R(cx - r, cy - r, size, size, fill, rx=size * 0.25))
         lines = ([initials[:2], initials[2:]] if len(initials) > 2
                  else [initials])
@@ -688,7 +688,7 @@ def layout_items(items):
     prev = None
     for it in items:
         k = it["k"]
-        if k in ("date", "status", "tomb", "parts"):
+        if k in ("date", "status", "tomb"):
             h = 21
         elif k == "invite":
             h = 64
@@ -702,15 +702,20 @@ def layout_items(items):
                 h += QUOTE_H
             if it.get("sender"):
                 h += 18
+            if it.get("torn"):
+                h += TEAR_H
+            if it.get("after"):
+                it["_after"] = wrap(it["after"], B_FS, B_MAX - 2 * B_PX)
+                h += len(it["_after"]) * B_LH + 2 * B_PY + TOOTH_H
             h += reaction_reserve(it)
-        if prev is None or k in ("date", "status", "parts"):
-            gap = 0 if k in ("status", "parts") else 3
+        if prev is None or k in ("date", "status"):
+            gap = 0 if k == "status" else 3
         elif k == "date" or prev["k"] == "date":
             gap = 6
         else:
             same = (prev["k"] == k and prev.get("who") == it.get("who"))
             gap = 3 if same else 8
-        if k not in ("status", "parts"):
+        if k != "status":
             prev = it
         out.append((it, h, gap))
     return out
@@ -741,24 +746,62 @@ def quote_width(who, snippet):
                10 + max(tw(who, F_SMALL, True), tw(snippet, F_SMALL)))
 
 
-def part_dots(x, cy, present, count, missing=()):
-    """One dot per part of a message arriving in pieces: filled when
-    received, hollow while awaited, amber once given up on."""
-    o = []
-    for i in range(count):
-        cx = x + 5 + i * 13
-        if i in missing:
-            o.append(CIRC(cx, cy, 4, stroke=C["amber"], sw=1.6))
-        elif i < present:
-            o.append(CIRC(cx, cy, 4.5, C["text2"]))
-        else:
-            o.append(CIRC(cx, cy, 4, stroke=C["text3"], sw=1.6))
-    return o
+# A message that came in part is torn where a part is missing, with a label
+# at the tear.
+TOOTH_W, TOOTH_H = 14, 6
+LABEL_H = 18
+TEAR_H = TOOTH_H + LABEL_H
+PART_MISSING = "Part missing"
 
 
-def invite_card(x, y, focused, name="Trail Crew", kind="channel",
-                sub="Channel invite"):
-    """A link that is a message's whole body, drawn as a card: a channel
+def teeth(x, y, w):
+    """A tear's line from left to right, its teeth pointing down."""
+    n = max(2, round(w / TOOTH_W))
+    half = w / (2 * n)
+    return [(x + i * half, y + (TOOTH_H if i % 2 else 0))
+            for i in range(2 * n + 1)]
+
+
+def torn_piece(x, y, w, h, fill, top=False, bottom=False):
+    """A stretch of a bubble, torn at its top, its bottom or both; `h`
+    reaches to the points of the teeth."""
+    r, tail = 14, 5
+    d = []
+    if top:
+        d += [f"M{x} {y}"] + [f"L{a:.1f} {b}" for a, b in teeth(x, y, w)]
+    else:
+        d += [f"M{x} {y + r}Q{x} {y} {x + r} {y}L{x + w - r} {y}"
+              f"Q{x + w} {y} {x + w} {y + r}"]
+    if bottom:
+        line = teeth(x, y + h - TOOTH_H, w)
+        d += [f"L{a:.1f} {b}" for a, b in reversed(line)]
+    else:
+        d += [f"L{x + w} {y + h - r}Q{x + w} {y + h} {x + w - r} {y + h}"
+              f"L{x + tail} {y + h}Q{x} {y + h} {x} {y + h - tail}"]
+    return P("".join(d) + "Z", fill=fill)
+
+
+def tear_label(cx, y, state):
+    """What stands at a tear: dots while the part is to come, and words
+    that it is missing, in the accent color while it can be asked for."""
+    cy = y + LABEL_H / 2
+    if state == "coming":
+        return [CIRC(cx + i * 10, cy, 2.5, shade) for i, shade in
+                zip((-1, 0, 1), (C["text2"], C["text3"], "#4B535E"))]
+    half = tw(PART_MISSING, F_SMALL, True) / 2
+    if state == "gone":
+        return [T(cx, cy + 5, PART_MISSING, F_SMALL, C["text2"], 600,
+                  "middle")]
+    ax = cx - half - 5
+    return [P(f"M{ax} {cy - 5}V{cy + 5}M{ax - 4} {cy + 1}L{ax} {cy + 5}"
+              f"L{ax + 4} {cy + 1}", C["accent"], sw=1.6),
+            T(cx + 5, cy + 5, PART_MISSING, F_SMALL, C["accent"], 600,
+              "middle")]
+
+
+def invite_card(x, y, focused, name="Trail Crew", kind="group",
+                sub="Group invite"):
+    """A link that is a message's whole body, drawn as a card: a group
     invitation, or a peer's contact."""
     w, h = 300, 64
     o = []
@@ -773,13 +816,13 @@ def invite_card(x, y, focused, name="Trail Crew", kind="channel",
     return o, w
 
 
-def transcript(items, top, bottom, channel=False):
+def transcript(items, top, bottom, group=False):
     lay = layout_items(items)
     total = sum(h + g for _, h, g in lay)
     y = bottom - 4 - total
     o = []
     pos = {}
-    in_x = 42 if channel else 8
+    in_x = 42 if group else 8
     for idx, (it, h, gap) in enumerate(lay):
         y += gap
         k = it["k"]
@@ -807,9 +850,6 @@ def transcript(items, top, bottom, channel=False):
             else:
                 o.append(T(W - 8, y + 18, it["text"], F_SMALL, col, 600,
                            "end"))
-        elif k == "parts":
-            o += part_dots(in_x + 2, y + 12, it["present"], it["count"],
-                           it.get("missing", ()))
         elif k == "tomb":
             # Mine stands where my bubble stood.
             mine = it.get("side") == "out"
@@ -832,8 +872,11 @@ def transcript(items, top, bottom, channel=False):
         else:
             lines = it["_lines"]
             bw = max(tw(line, B_FS) for line in lines) + 2 * B_PX
-            if it.get("pending"):
-                bw += tw(" ", B_FS) + tw("\u22ef", B_FS, True)
+            if it.get("torn"):
+                bw = max([bw, tw(PART_MISSING, F_SMALL, True) + 10
+                          + 2 * B_PX]
+                         + [tw(line, B_FS) + 2 * B_PX
+                            for line in it.get("_after", ())])
             if it.get("quote"):
                 bw = max(bw, quote_width(*it["quote"]) + 2 * B_PX)
             by = y
@@ -853,25 +896,32 @@ def transcript(items, top, bottom, channel=False):
                 bx = in_x
                 d = rrect(bx, by, bw, bh, 14, 14, 14, 5)
                 fill = C["inb"]
-                if channel and it.get("avatar"):
+                if group and it.get("avatar"):
                     o += avatar(20, by + bh - 15, 15, it["who"], "peer")
+            whole = y + h - by
             if it.get("focused"):
-                o.append(P(rrect(bx - 3.5, by - 3.5, bw + 7, bh + 7, 17, 17,
-                                 17, 17), C["accent"], sw=2.2))
-            o.append(P(d, fill=fill))
+                o.append(P(rrect(bx - 3.5, by - 3.5, bw + 7, whole + 7, 17,
+                                 17, 17, 17), C["accent"], sw=2.2))
+            if it.get("torn"):
+                o.append(torn_piece(bx, by, bw, bh + TOOTH_H, fill,
+                                    bottom=True))
+                ly = by + bh + TOOTH_H
+                o += tear_label(bx + bw / 2, ly, it["torn"])
+                if it.get("after"):
+                    ay = ly + LABEL_H
+                    o.append(torn_piece(bx, ay, bw, y + h - ay, fill,
+                                        top=True))
+                    for li, line in enumerate(it["_after"]):
+                        o.append(T(bx + B_PX, ay + TOOTH_H + B_PY + 18
+                                   + li * B_LH, line, B_FS, C["text"]))
+            else:
+                o.append(P(d, fill=fill))
             if qh:
                 o += quote_block(bx + B_PX, by, bw - 2 * B_PX, k == "out",
                                  *it["quote"], secret=it.get("secret"))
             for li, line in enumerate(lines):
                 o.append(T(bx + B_PX, by + qh + B_PY + 18 + li * B_LH, line,
                            B_FS, "#fff" if k == "out" else C["text"]))
-            if it.get("pending"):
-                # Where the parts still to come will go.
-                lx = bx + B_PX + tw(lines[-1], B_FS) + tw(" ", B_FS)
-                ly = by + qh + B_PY + 18 + (len(lines) - 1) * B_LH
-                o.append(T(lx, ly, "\u22ef", B_FS,
-                           C["amber"] if it["pending"] == "missing"
-                           else C["text3"], 700))
             if it.get("reactions"):
                 o += reaction_cluster(bx, by, bw, k == "out",
                                       it["reactions"])
@@ -971,11 +1021,11 @@ def screen_chats(focus=1, unread=1):
     rows = [
         dict(kind="peer", name="Ridge Medic", preview=DRAFT, time="2m",
              draft=True),
-        dict(kind="channel", name="Trail Crew", preview="Sam: Will wait 10 min",
+        dict(kind="group", name="Trail Crew", preview="Sam: Will wait 10 min",
              time="9m", unread=True),
         dict(kind="peer", name="Pat Okafor",
              preview="You: Bring the spare antenna?", time="41m"),
-        dict(kind="channel", name="Public",
+        dict(kind="group", name="Public",
              preview="Kit: Anyone near Mill Creek?", time="1h", muted=True),
         dict(kind="peer", name="Jo Reyes", preview="Thanks!", time="3h"),
     ]
@@ -1228,23 +1278,23 @@ CREW = [
 ]
 
 
-def screen_channel():
+def screen_group():
     o = [R(0, 0, W, H, C["bg"])]
-    tr, _ = transcript([dict(i) for i in CREW], TOP, COMP_Y, channel=True)
+    tr, _ = transcript([dict(i) for i in CREW], TOP, COMP_Y, group=True)
     o += tr
-    o += screen_header("Trail Crew", "channel", "Channel")
+    o += screen_header("Trail Crew", "group", "Group")
     o += composer(placeholder="Message Trail Crew", mode="inactive")
     o += status()
     return o
 
 
-def screen_channel_actions():
+def screen_group_actions():
     o = [R(0, 0, W, H, C["bg"])]
     items = [dict(i) for i in CREW]
     items[1]["focused"] = True
-    tr, _ = transcript(items, TOP, BAR_Y, channel=True)
+    tr, _ = transcript(items, TOP, BAR_Y, group=True)
     o += tr
-    o += screen_header("Trail Crew", "channel", "Channel")
+    o += screen_header("Trail Crew", "group", "Group")
     o += composer_bar(placeholder="Message Trail Crew")
     mw = 236
     o += reaction_menu(W - 8 - mw, STRIP + 4, mw,
@@ -1254,14 +1304,14 @@ def screen_channel_actions():
     return o
 
 
-def screen_channel_reactions():
+def screen_group_reactions():
     o = [R(0, 0, W, H, C["bg"])]
     items = [dict(i) for i in CREW]
     items[1].update(focused=True,
                     reactions=[("+1", 2, True), ("!", 1, False)])
-    tr, _ = transcript(items, TOP, BAR_Y, channel=True)
+    tr, _ = transcript(items, TOP, BAR_Y, group=True)
     o += tr
-    o += screen_header("Trail Crew", "channel", "Channel")
+    o += screen_header("Trail Crew", "group", "Group")
     o += composer_bar(placeholder="Message Trail Crew")
     o += status()
     return o
@@ -1293,7 +1343,7 @@ def screen_member():
 def screen_invite():
     o = [R(0, 0, W, H, C["bg"])]
     items = [
-        {"k": "out", "who": "me", "text": "Which channel is the crew on?"},
+        {"k": "out", "who": "me", "text": "Which group is the crew in?"},
         {"k": "in", "who": "po", "text": "This one:"},
         {"k": "invite", "who": "po", "focused": True},
     ]
@@ -1307,7 +1357,7 @@ def screen_invite():
 
 def screen_join():
     o = [R(0, 0, W, H, C["bg"])]
-    body = detail_head("Trail Crew", "channel", "Private channel")
+    body = detail_head("Trail Crew", "group", "Private group")
     y = TOP + 58
     body += scaled(glyph_warn(18, y + 12, C["amber"]), 18, y + 12, 0.9)
     body.append(T(34, y + 18, "Anyone with this invite can read and post.",
@@ -1317,10 +1367,10 @@ def screen_join():
     y += 36
     body.append(R(4, y + 1, W - 8, 34, C["focus"], rx=8, stroke=C["accent"],
                   sw=1.6))
-    body.append(T(W / 2, y + 25, "Join channel", F_BODY, C["accent"], 700,
+    body.append(T(W / 2, y + 25, "Join group", F_BODY, C["accent"], 700,
                   "middle"))
     o += clip(body, 0, TOP, W, H - TOP)
-    o += screen_header("Join channel")
+    o += screen_header("Join group")
     o += status()
     return o
 
@@ -1335,9 +1385,9 @@ def screen_emergency():
         {"k": "in", "who": "Ranger Station", "sender": "Ranger Station",
          "text": "Copy. Crew on the way.", "avatar": "peer"},
     ]
-    tr, _ = transcript(items, TOP, COMP_Y, channel=True)
+    tr, _ = transcript(items, TOP, COMP_Y, group=True)
     o += tr
-    o += screen_header("EMERGENCY", "channel", "Not encrypted",
+    o += screen_header("EMERGENCY", "group", "Not encrypted",
                        col=C["red"])
     o += composer(placeholder="Message EMERGENCY", mode="inactive")
     o += status()
@@ -1411,9 +1461,9 @@ def screen_reply_received():
              {"k": "in", "who": "Sam Ito", "sender": "Sam",
               "text": "Wind is up, layer on", "avatar": "peer",
               "quote": ("You", "Switchbacks, 15 min out")}]
-    tr, _ = transcript(items, TOP, BAR_Y, channel=True)
+    tr, _ = transcript(items, TOP, BAR_Y, group=True)
     o += tr
-    o += screen_header("Trail Crew", "channel", "Channel")
+    o += screen_header("Trail Crew", "group", "Group")
     o += composer_bar(placeholder="Message Trail Crew")
     o += status()
     return o
@@ -1473,9 +1523,7 @@ def screen_parts(missing=False):
         {"k": "status", "text": "Delivered"},
         {"k": "in", "who": "rm",
          "text": "Washed out past the second crossing, so take the ridge",
-         "pending": "missing" if missing else "waiting"},
-        {"k": "parts", "present": 2, "count": 3,
-         "missing": (2,) if missing else ()},
+         "torn": "ask" if missing else "coming"},
     ]
     tr, _ = transcript(items, TOP, COMP_Y)
     o += tr
@@ -1522,7 +1570,7 @@ def screen_resend():
     o += tr
     o += ridge_header()
     o += composer(placeholder="Message", mode="away")
-    o += choice_card(["Try again", "Send without forward secrecy", "Cancel"],
+    o += choice_card(["Try again", "Send without PFS", "Cancel"],
                      360)
     o += status()
     return o
@@ -1555,7 +1603,7 @@ def screen_banner():
     o = screen_conversation()[:-len(status())]
     o += banner([("Trail Crew", C["text"], 700),
                  ("Sam: Will wait 10 min", C["text2"], 400)],
-                lambda x, c: avatar(x, c, 12, "Trail Crew", "channel"))
+                lambda x, c: avatar(x, c, 12, "Trail Crew", "group"))
     o += status()
     return o
 
@@ -1623,7 +1671,7 @@ def unread_badge(x, cy, n):
 LOCK_CARDS = [
     ("peer", "Jo Reyes", "now", "Are you on the ridge yet?"),
     ("peer", "Pat Okafor", "2m", "Got the antenna. Bringing two."),
-    ("channel", "Trail Crew", "9m", "Sam: Will wait 10 min at the saddle"),
+    ("group", "Trail Crew", "9m", "Sam: Will wait 10 min at the saddle"),
     ("peer", "Rick Alvarez", "14m", "Road is open past the gate"),
 ]
 
@@ -1826,7 +1874,7 @@ def screen_peer_detail():
         ("Share contact", None, "action", False),
         ("Route", "Direct · −97 dBm", "read", False),
         ("Last heard", "5 min ago", "read", False),
-        ("Forward secrecy", "Off", "read", False),
+        ("Automatic PFS", "Off", "read", False),
         ("Ping", None, "action", False),
     ]:
         body += setting_row(0, yy, label, val, focused, chev=kind == "action",
@@ -2141,7 +2189,7 @@ def screen_share_contact():
     y = TOP + 26
     for i, (name, kind, meta) in enumerate([
             ("Jo Reyes", "peer", "Direct chat"),
-            ("Trail Crew", "channel", "Channel"),
+            ("Trail Crew", "group", "Group"),
             ("Sam Ito", "peer", "Direct chat")]):
         cy = y + ROW / 2
         if i == 0:
@@ -2160,9 +2208,9 @@ def screen_share_contact():
     return o
 
 
-def screen_channel_card():
+def screen_group_card():
     o = [R(0, 0, W, H, C["bg"])]
-    body = detail_head("Trail Crew", "channel", "Private channel · From a card")
+    body = detail_head("Trail Crew", "group", "Private group · From a card")
     y = TOP + 58
     body += scaled(glyph_warn(18, y + 12, C["amber"]), 18, y + 12, 0.9)
     body.append(T(34, y + 18, "Anyone with this card can read and post.",
@@ -2172,10 +2220,10 @@ def screen_channel_card():
     y += 36
     body.append(R(4, y + 1, W - 8, 34, C["focus"], rx=8, stroke=C["accent"],
                   sw=1.6))
-    body.append(T(W / 2, y + 25, "Join channel", F_BODY, C["accent"], 700,
+    body.append(T(W / 2, y + 25, "Join group", F_BODY, C["accent"], 700,
                   "middle"))
     o += clip(body, 0, TOP, W, H - TOP)
-    o += screen_header("Join channel")
+    o += screen_header("Join group")
     o += status()
     return o
 
@@ -2195,7 +2243,7 @@ def screen_device(row=None, preset="Long range", share=False, picker=None):
 
 def _device_categories(preset):
     o = [R(0, 0, W, H, C["bg"])]
-    cats = [("Identity", DEVICE_NAME), ("Channels", "4 joined"),
+    cats = [("Identity", DEVICE_NAME), ("Groups", "4 joined"),
             ("Radio", preset), ("Alerts", "Silent"), ("Display", ""),
             ("Keyboard", ""), ("Clock", "GNSS"), ("Phone link", "Paired"),
             ("Maintenance", "")]
@@ -2243,20 +2291,20 @@ def _device_radio(row, preset, share, picker):
     return o
 
 
-def screen_add_channel():
+def screen_add_group():
     o = [R(0, 0, W, H, C["bg"])]
-    body = [section_label(10, TOP + 20, "Channel name or invitation")]
+    body = [section_label(10, TOP + 20, "Group name or invitation")]
     key = b58(44, 7)
     typed = ("umsh:gk:" + key)[:49]
     f, fh = mono_field(8, TOP + 28, W - 16, typed, 36)
     body += f
     y = TOP + 28 + fh + 8
-    body.append(T(10, y + 16, "Private channel · 3 characters short",
+    body.append(T(10, y + 16, "Private group · 3 characters short",
                   F_SMALL, C["amber"], 600))
     y += 26
     body += setting_row(0, y, "Join", None, muted=True)
     o += clip(body, 0, TOP, W, H - TOP)
-    o += screen_header("Add channel")
+    o += screen_header("Add group")
     o += status(silent=True)
     return o
 
@@ -3067,13 +3115,12 @@ def main(path, native_dir=None):
              "late. Below, its sender could no longer supply the next one, "
              "and a line marks the loss."),
             ("Arriving in parts", screen_parts(),
-             "A long message shows as its parts arrive. The dots count them, "
-             "filled as each comes in, and the ellipsis marks where the rest "
-             "will go."),
+             "A long message shows as its parts arrive. Its bubble is torn "
+             "where the rest will go, and dots move there while it comes."),
             ("Part missing", screen_parts(missing=True),
-             "A part that never came: the message is shown without it, the "
-             "ellipsis and its dot turn amber, and the message no longer "
-             "waits."),
+             "A part that never came: the message is shown without it, and "
+             "the tear says so, in blue while its sender can still be asked "
+             "for it."),
         ]),
         ("Forward secrecy", [
             ("Typing under forward secrecy",
@@ -3091,38 +3138,38 @@ def main(path, native_dir=None):
              "choice sends without it, and the message turns blue. "
              "Backspace cancels."),
         ]),
-        ("Channels", [
-            ("Channel", screen_channel(),
+        ("Groups", [
+            ("Group Chat", screen_group(),
              "Sender label and avatar on each run, by the iOS authority "
-             "order; an unidentified member shows its hint. Group sends end "
-             "at Sent: multicast has no acknowledgment."),
-            ("Channel message actions", screen_channel_actions(),
+             "order; an unidentified member shows its hint. A Group Chat "
+             "message ends at Sent: multicast has no acknowledgment."),
+            ("Group Chat message actions", screen_group_actions(),
              "A member’s message adds View member, the way to reach someone "
-             "you have only heard in a channel."),
-            ("Several reactions", screen_channel_reactions(),
+             "you have only heard in a group."),
+            ("Several reactions", screen_group_reactions(),
              "Matching reactions share a chip with a count. Yours takes the "
              "bubble color and sits in front at the corner, with the "
              "cluster’s one trail of dots."),
             ("Member", screen_member(),
-             "A channel message carries only a hint. Request identity asks "
-             "over the channel; when the identity arrives the address fills "
+             "A Group Chat message carries only a hint. Request identity "
+             "asks the group; when the identity arrives the address fills "
              "in and Message and Save peer appear."),
-            ("Channel invite", screen_invite(),
+            ("Group invite", screen_invite(),
              "An invitation link renders as a card, since a link inside text "
              "cannot take focus. Pressing it opens the actions with Join "
              "Trail Crew first."),
-            ("Join channel", screen_join(),
+            ("Join group", screen_join(),
              "The invitation’s preview. Nothing is joined or sent until Join "
-             "channel. Region and hops from the link apply silently, as on "
+             "group. Region and hops from the link apply silently, as on "
              "iOS."),
-            ("Channel card", screen_channel_card(),
-             "Boards with NFC. A tag carrying a channel invitation opens the "
+            ("Group card", screen_group_card(),
+             "Boards with NFC. A tag carrying a group invitation opens the "
              "same screen; the warning names the card, since a card can be "
              "lent or copied."),
-            ("Add channel", screen_add_channel(),
-             "Device › Channels › Add channel. One field takes a channel name "
-             "or a umsh:gk: invitation, and the preview says which as you "
-             "type. A name is short; a key is the painful case shown."),
+            ("Add group", screen_add_group(),
+             "Device › Groups › Add group. One field takes a public group "
+             "name or a umsh:gk: invitation, and the preview says which as "
+             "you type. A name is short; a key is the painful case shown."),
             ("EMERGENCY", screen_emergency(),
              "Joined from the start. Traffic is signed and unencrypted, so "
              "every sender is named and anyone in range can read it. It "
@@ -3173,12 +3220,12 @@ def main(path, native_dir=None):
             ("Share", screen_share(),
              "A version-4 QR at about 5 px per module, sized for scanning "
              "rather than type. Turning on Shows switches between the "
-             "identity and joined channels. The pattern is illustrative. "
+             "identity and joined groups. The pattern is illustrative. "
              "On boards with NFC, a phone tapping the device while this is "
              "open reads the same link; Add peer never serves it."),
             ("Contact in a chat", screen_contact_in_chat(),
              "A message whose whole body is a umsh:n: link renders as a "
-             "contact card, as invites do for channels. Pressing it opens "
+             "contact card, as invites do for groups. Pressing it opens "
              "its actions with Show first, as Join is for an invite: a "
              "saved peer’s page, or else the unsaved-peer sheet."),
             ("Contact opened", screen_introduced(),
@@ -3290,8 +3337,8 @@ def main(path, native_dir=None):
         ("Deleting a chat", [
             ("Chat menu", screen_chat_menu(),
              "A press opens a chat when the wheel comes back up; holding it "
-             "down opens the chat’s menu instead. A channel’s says Show "
-             "channel."),
+             "down opens the chat’s menu instead. A group’s says Show "
+             "group."),
             ("Delete chat", screen_delete_chat(),
              "Asks to confirm, Cancel focused, as Forget does. The chat and "
              "its messages go; the peer stays saved, and their next message "

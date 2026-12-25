@@ -1,5 +1,5 @@
 //! What this device knows of the mesh, as plain facts for a host that is
-//! not a screen: every node kept, saved or only heard, and every channel
+//! not a screen: every node kept, saved or only heard, and every group
 //! held, with whole keys and numbers rather than the short, formatted text
 //! the interface's lists show.
 //!
@@ -7,9 +7,9 @@
 //! a Linux daemon answering a mesh client over a socket, needs a node's
 //! whole public key to name it and how long ago it was heard as a number;
 //! [`model::PeerSummary`] carries neither. Nothing here changes what the
-//! chats hold, and nothing secret leaves: a channel is its two-byte
-//! identifier, which every frame on it carries in the clear, never its key
-//! or its tag.
+//! chats hold, and nothing secret leaves: a group is its two-byte
+//! hint, which every frame on it carries in the clear, never its key
+//! or its ID.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -52,14 +52,14 @@ pub struct KnownNode {
     pub snr_centibels: Option<i16>,
 }
 
-/// One channel the device holds.
+/// One group the device holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldChannel {
-    /// Its chat, which stays the same while the channel is held.
+pub struct HeldGroup {
+    /// Its chat, which stays the same while the group is held.
     pub chat: model::ChatId,
-    /// The two-byte identifier every frame on it carries in the clear.
-    pub channel_id: [u8; 2],
-    /// It is UMSH's well-known `public` channel.
+    /// The two-byte hint every frame on it carries in the clear.
+    pub group_hint: [u8; 2],
+    /// It is UMSH's well-known `public` group.
     pub public: bool,
 }
 
@@ -97,23 +97,23 @@ impl<S: ChatStore> Chats<S> {
         nodes
     }
 
-    /// Every channel held, in the order their chats were made.
-    pub fn held_channels(&self) -> Vec<HeldChannel> {
-        let public = (self.crypto.tag)(&self.crypto.well_known.public);
-        let mut channels: Vec<HeldChannel> = self
+    /// Every group held, in the order their chats were made.
+    pub fn held_groups(&self) -> Vec<HeldGroup> {
+        let public = (self.crypto.short_group_id)(&self.crypto.well_known.public);
+        let mut groups: Vec<HeldGroup> = self
             .store
             .chats()
             .flatten()
             .filter_map(|record| match record.conversation {
-                ConversationKey::ChannelGroup { channel } => Some(HeldChannel {
+                ConversationKey::GroupChat { group } => Some(HeldGroup {
                     chat: record.id.0,
-                    channel_id: channel.channel_id().0,
-                    public: channel == public,
+                    group_hint: group.group_hint().0,
+                    public: group == public,
                 }),
                 _ => None,
             })
             .collect();
-        channels.sort_by_key(|channel| channel.chat);
-        channels
+        groups.sort_by_key(|group| group.chat);
+        groups
     }
 }

@@ -132,6 +132,12 @@ pub(crate) enum End<'a> {
     ValueChevron(Value<'a>),
     Switch(bool),
     Level(Level),
+    /// Something under way: a spinner at `phase`, then `value`, if any.
+    /// Pressing it does nothing.
+    Working {
+        value: Option<Value<'a>>,
+        phase: u8,
+    },
 }
 
 /// A level from 1 to [`LEVELS`], and how the row's arrows and a finger
@@ -204,6 +210,7 @@ pub(crate) struct Row<'a> {
     danger: bool,
     checked: Option<bool>,
     height: u32,
+    limited: bool,
 }
 
 impl<'a> Row<'a> {
@@ -217,6 +224,16 @@ impl<'a> Row<'a> {
             danger: false,
             checked: None,
             height: ROW,
+            limited: false,
+        }
+    }
+
+    /// A padlock before its end while `on`: the device's limits cover it,
+    /// and pressing it asks for the PIN first.
+    pub(crate) fn limited(self, on: bool) -> Self {
+        Self {
+            limited: on,
+            ..self
         }
     }
 
@@ -261,6 +278,7 @@ impl<'a> Row<'a> {
             danger,
             checked,
             height,
+            limited,
         } = self;
         // What the keys reach, which outlives what the row borrows.
         let switch = match end {
@@ -290,15 +308,39 @@ impl<'a> Row<'a> {
                     let color = if danger { theme::RED } else { theme::TEXT };
                     name.line(ui, face, m.body, color);
                     ui.spacer();
+                    // The padlock, where the limits cover the row, comes
+                    // last before the chevron or the switch.
+                    let lock = |ui: &mut Ui| {
+                        if limited {
+                            padlock(ui);
+                        }
+                    };
                     match end {
-                        End::Nothing | End::Switch(_) => {}
-                        End::Chevron => chevron(ui),
-                        End::Value(value) => value.show(ui, m),
-                        End::ValueChevron(value) => {
-                            value.show(ui, m);
+                        End::Nothing | End::Switch(_) => lock(ui),
+                        End::Chevron => {
+                            lock(ui);
                             chevron(ui);
                         }
-                        End::Level(level) => steps(ui, level.level, level.active),
+                        End::Value(value) => {
+                            value.show(ui, m);
+                            lock(ui);
+                        }
+                        End::ValueChevron(value) => {
+                            value.show(ui, m);
+                            lock(ui);
+                            chevron(ui);
+                        }
+                        End::Level(level) => {
+                            lock(ui);
+                            steps(ui, level.level, level.active);
+                        }
+                        End::Working { value, phase } => {
+                            super::spinner(ui, phase);
+                            if let Some(value) = value {
+                                value.show(ui, m);
+                            }
+                            lock(ui);
+                        }
                     }
                     if let Some(on) = switch {
                         switch_look(ui, on);
@@ -413,6 +455,11 @@ pub(crate) fn framed<'u>(
     .fill_width()
     .pad_x(ROW_MARGIN)
     .pad_y(1)
+}
+
+/// That the device's limits cover what a row does.
+pub(crate) fn padlock(ui: &mut Ui) {
+    ui.mask(&icon::LOCK_SMALL).color(theme::TEXT_SECONDARY);
 }
 
 /// That a row goes on to another screen.
@@ -686,6 +733,17 @@ pub(crate) fn card_beside<'u, R>(
         .on_back(cancel)
 }
 
+/// A card's title, over its choices.
+pub(crate) fn card_title(ui: &mut Ui, m: &'static Metrics, title: &'static str) {
+    ui.text_static(title)
+        .font(&font::BOLD, m.small)
+        .color(theme::TEXT_SECONDARY)
+        .lines(1)
+        .pad_left(16)
+        .pad_y(6)
+        .fill_width();
+}
+
 /// One of a card's choices, saying `text` in `color`. `checked` marks the
 /// current one of choices that show which is current, each keeping the
 /// mark's column; `None` leaves no room for it. What pressing it does is
@@ -697,6 +755,20 @@ pub(crate) fn choice<'u, 'a>(
     key: FocusKey,
     color: Rgb565,
     checked: Option<bool>,
+) -> Node<'u, kind::Button> {
+    choice_limited(ui, m, text, key, color, checked, false)
+}
+
+/// A [`choice`] with a padlock at its end while `limited`: the device's
+/// limits cover it, and pressing it asks for the PIN first.
+pub(crate) fn choice_limited<'u, 'a>(
+    ui: &'u mut Ui,
+    m: &'static Metrics,
+    text: impl Into<Label<'a>>,
+    key: FocusKey,
+    color: Rgb565,
+    checked: Option<bool>,
+    limited: bool,
 ) -> Node<'u, kind::Button> {
     let text = text.into();
     ui.button(key, |ui, choice| {
@@ -716,10 +788,15 @@ pub(crate) fn choice<'u, 'a>(
                 .align_children(Alignment::CENTER);
             }
             text.line(ui, face, m.body, color);
+            if limited {
+                ui.spacer();
+                padlock(ui);
+            }
         })
         .align_children(Align::Center)
         // The check mark's column brings its own margin.
         .pad_left(if checked.is_some() { 6 } else { 11 })
+        .pad_right(if limited { 11 } else { 0 })
         .fill_width()
         .height(CHOICE - 2)
         .radius(7)
@@ -732,7 +809,7 @@ pub(crate) fn choice<'u, 'a>(
     .pad_bottom(2)
 }
 
-/// What a peer's, member's, or channel's page asks before it removes
+/// What a peer's, member's, or group's page asks before it removes
 /// something, which [`removal_card`] asks.
 #[derive(Clone, Copy)]
 pub(crate) enum Removal<'a> {

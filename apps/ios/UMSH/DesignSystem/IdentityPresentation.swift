@@ -12,7 +12,7 @@ enum IdentityPresentation {
     static let accessorySpacing: CGFloat = 4
 }
 
-/// Geometry for peer, channel, and radio labels. Interaction belongs to the
+/// Geometry for peer, group, and radio labels. Interaction belongs to the
 /// enclosing native Button or NavigationLink, not to the label.
 /// Secondary details use UIKit's adaptive label color: SwiftUI's hierarchical
 /// secondary style (including Color.secondary) can disappear on map material.
@@ -32,7 +32,9 @@ struct IdentityRowLayout<Avatar: View, Title: View, Subtitle: View, Trailing: Vi
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 subtitle()
                     .font(.caption)
-                    .foregroundStyle(Color(uiColor: .secondaryLabel))
+                    // Hierarchical, so a list can draw it in white over a
+                    // selected row as it does the title.
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if dynamicTypeSize.isAccessibilitySize { trailingContent }
             }
@@ -45,7 +47,7 @@ struct IdentityRowLayout<Avatar: View, Title: View, Subtitle: View, Trailing: Vi
     private var trailingContent: some View {
         trailing()
             .font(.caption)
-            .foregroundStyle(Color(uiColor: .secondaryLabel))
+            .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 }

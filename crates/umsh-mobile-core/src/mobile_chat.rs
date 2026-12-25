@@ -2,37 +2,40 @@
 //!
 //! Conversations are addressed by an opaque string that discriminates the
 //! kinds the platform can hold: a peer's base58 address for a direct
-//! conversation, `ch:<hex tag>` for a channel's group conversation, and
-//! `chd:<hex tag>:<address>` for a blind-unicast conversation over a channel.
+//! conversation, `ch:<hex short group ID>` for a Group Chat, and
+//! `chd:<hex short group ID>:<address>` for a group-unicast conversation
+//! with one member. The `ch:` and `chd:` prefixes are stored values.
 //! These are a codec over the facade's typed conversation keys. Room profiles
 //! are still outside this facade, and are dropped rather than exported in a
 //! form Swift would have to interpret.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use umsh_core::{ChannelTag, NodeHint, PublicKey};
+use umsh_core::{NodeHint, PublicKey, ShortGroupId};
 use umsh_mac::SendOptions;
-use umsh_node::{LocalNode, MacBackend, PfsStatus};
-use umsh_text::WellKnownChannels;
+use umsh_node::{LocalNode, MacBackend, PfsFailure, PfsStatus};
+use umsh_text::WellKnownGroups;
 use umsh_text::chat::{
-    ArchiveLookup, Change, ChannelRegistry, ChatComposeError, ChatFacade, ChatOutput, Delivery,
-    Drain, Mutation, Outbound, PendingBatch, Repeats, Seeds, SenderResolution,
+    ArchiveLookup, Change, ChatComposeError, ChatFacade, ChatOutput, Delivery, Drain,
+    GroupRegistry, Mutation, Outbound, PendingBatch, Repeats, Seeds, SenderResolution,
 };
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{
     ArchiveKey, CompletionStatus, ComposeIntent, ComposeRef, DeliveryState, Diagnostic, Direction,
-    EngineConfig, Event, PartialMessage, Presence, RegardingRef, ResolvedRef, StreamCheckpoint,
+    EngineConfig, Event, MissingOutcome, PartialMessage, Presence, RegardingRef, ResolvedRef,
+    StreamCheckpoint,
 };
+use umsh_text::gaps::Gaps;
 use umsh_text::model::{ConversationKey, SenderScope, WireRef};
 use umsh_text::node_adapter::{TransmitPolicy, TransmitQueue, with_flood_reach};
-use umsh_text::validate::DirectChannelProfile;
+use umsh_text::validate::DirectAndGroupProfile;
 
-pub(crate) type MobileChatFacade = ChatFacade<DirectChannelProfile>;
+pub(crate) type MobileChatFacade = ChatFacade<DirectAndGroupProfile>;
 
-/// Prefix marking a channel group conversation address.
-pub(crate) const CHANNEL_ADDRESS_PREFIX: &str = "ch:";
-/// Prefix marking a blind-unicast conversation over a channel key.
-const CHANNEL_DIRECT_ADDRESS_PREFIX: &str = "chd:";
+/// Prefix marking a Group Chat address. Stored: do not change it.
+pub(crate) const GROUP_ADDRESS_PREFIX: &str = "ch:";
+/// Prefix marking a group-unicast conversation. Stored: do not change it.
+const GROUP_UNICAST_ADDRESS_PREFIX: &str = "chd:";
 
 /// How long frames held to forward secrecy wait on a session their peer is
 /// still setting up before they fail: as long as a node waits for its own
@@ -71,6 +74,8 @@ pub enum MobileChatMutationKind {
     UpdateBody,
     Edit,
     Delete,
+    /// `presence` for the gap row the handle names, if it is still stored.
+    Placeholder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -121,7 +126,7 @@ pub struct MobileChatRxMetadataRecord {
     pub buffered_age_seconds: u32,
 }
 
-/// A channel member previously known only by their claimed hint has been
+/// A group member previously known only by their claimed hint has been
 /// resolved to a full public key.
 ///
 /// Multicast senders are identified on the wire by a 3-byte hint. The platform
@@ -145,7 +150,7 @@ pub struct MobileChatMutationRecord {
     pub kind: MobileChatMutationKind,
     pub conversation_address: Option<String>,
     pub sender_address: Option<String>,
-    /// The sender's 3-byte claimed hint, for a channel group message. The
+    /// The sender's 3-byte claimed hint, for a Group Chat message. The
     /// only sender identity a multicast frame is required to carry; present
     /// whether or not `sender_address` could be resolved.
     pub sender_hint: Option<Vec<u8>>,
@@ -160,7 +165,7 @@ pub struct MobileChatMutationRecord {
     /// handle for, these export the wire reference the same way the
     /// `original_*` fields do for edits: the target's wire ID within
     /// `regarding_direction`'s stream, plus the hint identifying which
-    /// member's stream in a channel group.
+    /// member's stream in a Group Chat.
     pub regarding_wire_id: Option<u8>,
     pub regarding_direction: Option<MobileChatDirection>,
     pub regarding_sender_hint: Option<Vec<u8>>,
@@ -180,7 +185,7 @@ pub struct MobileChatMutationRecord {
     /// record's `conversation_address` conversation.
     pub original_wire_id: Option<u8>,
     pub original_direction: Option<MobileChatDirection>,
-    /// The claimed hint of the original's sender, for a channel group
+    /// The claimed hint of the original's sender, for a Group Chat
     /// conversation. Inbound group streams are per-member, so matching a wire
     /// reference there needs the hint as well as the ID and direction.
     pub original_sender_hint: Option<Vec<u8>>,
@@ -189,6 +194,8 @@ pub struct MobileChatMutationRecord {
     pub present_fragments: Option<u16>,
     pub fragment_count: Option<u8>,
     pub finalized: Option<bool>,
+    /// Where `body` is missing some of itself.
+    pub gaps: Gaps,
     /// Ordered-slot presence for `Insert` records (spinner placeholder, real
     /// message, or loss marker). `UpdateBody`/`Edit`/`Delete` leave it at
     /// `Present`; the host does not reinterpret presence on those.
@@ -228,8 +235,8 @@ pub struct MobileChatOriginalRef {
 ///
 /// Unlike [`MobileChatOriginalRef`], which only ever names a message we
 /// composed, this can name either party's: `direction` says whose stream the
-/// wire ID belongs to, and `sender_hint` says which member's within a channel
-/// group. Reacting to a message read before the app last launched is the
+/// wire ID belongs to, and `sender_hint` says which member's within a Group
+/// Chat. Reacting to a message read before the app last launched is the
 /// ordinary case, so the wire fields carry the weight here.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileChatRegardingRef {
@@ -280,6 +287,25 @@ pub struct MobileChatAliasRecord {
     pub target_handle: u32,
 }
 
+/// How a request for a message's missing parts stands. `handle` of engine
+/// session `session_id` is what the message goes by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileChatPartsRequestRecord {
+    pub session_id: u64,
+    pub handle: u32,
+    pub state: MobileChatPartsRequestState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileChatPartsRequestState {
+    /// They were asked for, and the answers are awaited.
+    Asked,
+    /// It ended, whatever came of it.
+    Ended,
+    /// It ended with the sender no longer having them.
+    Unavailable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MobileChatDeliveryRecord {
     pub session_id: u64,
@@ -325,8 +351,7 @@ pub enum MobileChatArchiveResultKind {
 pub struct MobileChatComposeBatchRecord {
     pub batch_id: u64,
     pub checkpoint: MobileChatCheckpointRecord,
-    /// Applied before `archives`: archive retirements for superseded
-    /// (edited or deleted) message IDs.
+    /// Clear newly assigned IDs and superseded content before storing `archives`.
     pub archive_deletes: Vec<MobileChatArchiveDeleteRecord>,
     /// These exact payloads must be committed with the checkpoint before the
     /// batch is released to the radio.
@@ -360,6 +385,7 @@ pub(crate) struct ChatDrain {
     pub repeats: Vec<MobileChatRepeatRecord>,
     pub lookups: Vec<MobileChatArchiveLookupRecord>,
     pub resolutions: Vec<MobileChatSenderResolutionRecord>,
+    pub parts_requests: Vec<MobileChatPartsRequestRecord>,
 }
 
 /// A stored message that came in part, whose missing parts the user asks
@@ -382,7 +408,8 @@ pub(crate) struct MobileChatPartial {
     pub age_ms: u64,
     /// The newest wire ID stored from the same sender in the conversation.
     pub newest_wire_id: Option<u8>,
-    pub body: String,
+    /// The text it shows before anything is missing.
+    pub lead: String,
 }
 
 /// The worker's chat state: the facade, the batch Swift is storing, and what
@@ -393,6 +420,9 @@ pub(crate) struct MobileChatState {
     /// The peers a session with forward secrecy is held with: what a direct
     /// conversation's next message goes under.
     held: BTreeSet<[u8; 32]>,
+    /// The peers with Automatic PFS on, whose every message goes under such
+    /// a session.
+    automatic: BTreeSet<[u8; 32]>,
     /// Whether each message of ours to a peer goes under such a session, as
     /// decided when it was composed, by the facade session and handle that
     /// name it. Its frames are held to that each time they go.
@@ -403,34 +433,42 @@ pub(crate) struct MobileChatState {
 
 /// Asks `peer` for a session with forward secrecy when none is held or
 /// asked for; what waits on it follows the request (see
-/// [`TransmitQueue::secrecy_asked`]). By full key, in case the peer has not
-/// registered us, and acknowledged, as a message is, so it is retried and
-/// who carried it can be shown. Returns whether a request went.
+/// [`TransmitQueue::secrecy_asked`]). Acknowledged, as a message is, so it
+/// is retried and who carried it can be shown. Returns whether a request
+/// went.
 async fn ask_secrecy<M: MacBackend>(
     node: &LocalNode<M>,
     queue: &mut TransmitQueue,
     peer: PublicKey,
     flood_hops: u8,
 ) -> bool {
-    if !matches!(node.pfs_status(&peer).await, Ok(PfsStatus::Inactive)) {
-        return false;
-    }
-    let Ok(connection) = node.peer(peer).await else {
-        return false;
-    };
-    let options = with_flood_reach(SendOptions::default(), flood_hops)
-        .with_full_source()
-        .with_ack_requested(true);
-    match connection
-        .request_pfs(umsh_node::DEFAULT_PFS_SESSION_MINUTES, &options)
+    matches!(node.pfs_status(&peer).await, Ok(PfsStatus::Inactive))
+        && request_secrecy(node, queue, peer, flood_hops).await.is_ok()
+}
+
+/// Asks `peer` for a session with forward secrecy, as [`ask_secrecy`]
+/// does, whatever is held.
+async fn request_secrecy<M: MacBackend>(
+    node: &LocalNode<M>,
+    queue: &mut TransmitQueue,
+    peer: PublicKey,
+    flood_hops: u8,
+) -> Result<(), PfsFailure> {
+    let connection = node.peer(peer).await.map_err(|error| error.pfs_failure())?;
+    let ticket = connection
+        .request_pfs(
+            umsh_node::DEFAULT_PFS_SESSION_MINUTES,
+            &secrecy_options(flood_hops),
+        )
         .await
-    {
-        Ok(ticket) => {
-            queue.secrecy_asked(&peer, ticket);
-            true
-        }
-        Err(_) => false,
-    }
+        .map_err(|error| error.pfs_failure())?;
+    queue.secrecy_asked(&peer, ticket);
+    Ok(())
+}
+
+/// How a request for a session, or its end, goes: acknowledged.
+fn secrecy_options(flood_hops: u8) -> SendOptions {
+    with_flood_reach(SendOptions::default(), flood_hops).with_ack_requested(true)
 }
 
 /// Frames waiting on a session with forward secrecy with one peer.
@@ -445,21 +483,22 @@ impl MobileChatState {
     pub fn new(local_key: PublicKey, seeds: Seeds) -> Self {
         Self {
             facade: ChatFacade::new(
-                DirectChannelProfile,
+                DirectAndGroupProfile,
                 local_key,
                 EngineConfig::default(),
                 seeds,
             ),
             pending: None,
             held: BTreeSet::new(),
+            automatic: BTreeSet::new(),
             forward_secret: BTreeMap::new(),
             secrecy_waits: BTreeMap::new(),
         }
     }
 
-    /// Name the well-known channels to the facade (see
+    /// Name the well-known groups to the facade (see
     /// [`ChatFacade::set_well_known`]).
-    pub fn set_well_known(&mut self, well_known: WellKnownChannels) {
+    pub fn set_well_known(&mut self, well_known: WellKnownGroups) {
         self.facade.set_well_known(well_known);
     }
 
@@ -473,11 +512,27 @@ impl MobileChatState {
         true
     }
 
+    /// Takes `peers` as those with Automatic PFS on. Returns whether that
+    /// changed.
+    pub fn automatic_secrecy(&mut self, peers: BTreeSet<[u8; 32]>) -> bool {
+        if self.automatic == peers {
+            return false;
+        }
+        self.automatic = peers;
+        true
+    }
+
+    /// Whether the next message to `peer` goes under a session with forward
+    /// secrecy.
+    fn sends_secret(&self, peer: &[u8; 32]) -> bool {
+        self.held.contains(peer) || self.automatic.contains(peer)
+    }
+
     /// The addresses of the direct conversations whose next message goes
     /// under a session with forward secrecy.
     pub fn forward_secret_conversations(&self) -> Vec<String> {
         self.held
-            .iter()
+            .union(&self.automatic)
             .filter_map(|&peer| {
                 conversation_address(ConversationKey::Direct {
                     peer: PublicKey(peer),
@@ -554,6 +609,38 @@ impl MobileChatState {
         asked
     }
 
+    /// Asks `peer` for a session with forward secrecy, as the user did,
+    /// unless one is held or asked for already. Returns whether a request
+    /// went.
+    pub async fn start_secrecy<M: MacBackend>(
+        &mut self,
+        queue: &mut TransmitQueue,
+        node: &LocalNode<M>,
+        peer: PublicKey,
+        flood_hops: u8,
+    ) -> Result<bool, PfsFailure> {
+        if !matches!(node.pfs_status(&peer).await, Ok(PfsStatus::Inactive)) {
+            return Ok(false);
+        }
+        request_secrecy(node, queue, peer, flood_hops).await?;
+        Ok(true)
+    }
+
+    /// Ends the session with forward secrecy with `peer`, or the request
+    /// for one, as the user did; what waits on it fails, undelivered.
+    pub async fn end_secrecy<M: MacBackend>(
+        &mut self,
+        queue: &mut TransmitQueue,
+        node: &LocalNode<M>,
+        peer: PublicKey,
+        flood_hops: u8,
+        now_ms: u64,
+    ) {
+        let _ = node.end_pfs(&peer, &secrecy_options(flood_hops)).await;
+        self.secrecy_waits.remove(&peer.0);
+        queue.fail_secrecy_waits(&peer, &mut self.facade, now_ms);
+    }
+
     /// The facade-session namespace stamped on records, so the engine's
     /// process-local handles cannot collide after a restart.
     pub fn session_id(&self) -> u64 {
@@ -572,9 +659,9 @@ impl MobileChatState {
         let conversation = self.parse_conversation_address(&partial.conversation_address)?;
         let sender = match conversation {
             ConversationKey::Direct { peer }
-            | ConversationKey::ChannelDirect { peer, .. }
+            | ConversationKey::GroupDirect { peer, .. }
             | ConversationKey::Room { room: peer } => SenderScope::Peer(peer),
-            ConversationKey::ChannelGroup { .. } => SenderScope::ClaimedMember(NodeHint(
+            ConversationKey::GroupChat { .. } => SenderScope::ClaimedMember(NodeHint(
                 <[u8; 3]>::try_from(partial.sender_hint.as_deref()?).ok()?,
             )),
         };
@@ -588,7 +675,7 @@ impl MobileChatState {
             present: partial.present_fragments,
             age_ms: partial.age_ms,
             newest_id: partial.newest_wire_id,
-            shown: &partial.body,
+            lead: &partial.lead,
         };
         let handle = self
             .facade
@@ -606,8 +693,8 @@ impl MobileChatState {
         self.pending.is_some()
     }
 
-    pub fn channels(&self) -> &ChannelRegistry {
-        self.facade.channels()
+    pub fn groups(&self) -> &GroupRegistry {
+        self.facade.groups()
     }
 
     pub fn restore(&mut self, checkpoints: &[MobileChatCheckpointRecord], now_ms: u64) {
@@ -936,12 +1023,12 @@ impl MobileChatState {
         drain_records(self.facade.drain())
     }
 
-    /// Resolve a stored address back to a conversation. A channel address
+    /// Resolve a stored address back to a conversation. A group address
     /// only resolves while its key is registered—the platform registers
-    /// channels before restoring chat, so an unresolvable one means the
-    /// channel was left.
+    /// groups before restoring chat, so an unresolvable one means the
+    /// group was left.
     pub fn parse_conversation_address(&self, value: &str) -> Option<ConversationKey> {
-        parse_conversation_address(value, self.facade.channels())
+        parse_conversation_address(value, self.facade.groups())
     }
 
     /// The checkpoints that still resolve; one that does not is logged and
@@ -1038,7 +1125,7 @@ impl MobileChatState {
                 ChatComposeError::BatchPending => ComposeFailure::Pending,
                 ChatComposeError::Engine(_)
                 | ChatComposeError::Incomplete
-                | ChatComposeError::WellKnownChannelDirect => ComposeFailure::Refused,
+                | ChatComposeError::WellKnownGroupDirect => ComposeFailure::Refused,
             })?;
         let session_id = batch.session_id();
         let fragment_count = u8::try_from(batch.archives.len()).unwrap_or(u8::MAX);
@@ -1048,7 +1135,7 @@ impl MobileChatState {
         // frames are held to that.
         let forward_secret = match conversation {
             ConversationKey::Direct { peer } => {
-                let secret = secrecy.unwrap_or_else(|| self.held.contains(&peer.0));
+                let secret = secrecy.unwrap_or_else(|| self.sends_secret(&peer.0));
                 for mutation in &batch.mutations {
                     self.forward_secret
                         .insert((session_id, mutation.handle.0), secret);
@@ -1137,6 +1224,7 @@ fn drain_records(drain: Drain) -> ChatDrain {
         repeats: Vec::new(),
         lookups: Vec::new(),
         resolutions: Vec::new(),
+        parts_requests: Vec::new(),
     };
     for output in drain.outputs {
         match output {
@@ -1163,6 +1251,16 @@ fn drain_records(drain: Drain) -> ChatDrain {
             }
             // Only a compose stores archives, and its batch carries them.
             ChatOutput::StoreArchive(_) | ChatOutput::DeleteArchive(_) => {}
+            ChatOutput::Event(Event::MissingRequestFinished { handle, outcome }) => {
+                records.parts_requests.push(MobileChatPartsRequestRecord {
+                    session_id,
+                    handle: handle.0,
+                    state: match outcome {
+                        MissingOutcome::Unavailable => MobileChatPartsRequestState::Unavailable,
+                        _ => MobileChatPartsRequestState::Ended,
+                    },
+                });
+            }
             ChatOutput::Event(event) => log_event(&event),
             ChatOutput::Diagnostic(diagnostic) => log_diagnostic(&diagnostic),
         }
@@ -1224,7 +1322,7 @@ fn lookup_record(lookup: &ArchiveLookup) -> Option<MobileChatArchiveLookupRecord
 
 fn resolution_record(resolution: &SenderResolution) -> MobileChatSenderResolutionRecord {
     MobileChatSenderResolutionRecord {
-        conversation_address: channel_address(resolution.channel),
+        conversation_address: group_address(resolution.group),
         sender_hint: resolution.hint.0.to_vec(),
         sender_address: address(resolution.key),
     }
@@ -1262,6 +1360,7 @@ fn mutation_record(session_id: u64, mutation: &Mutation) -> MobileChatMutationRe
         present_fragments: None,
         fragment_count: None,
         finalized: None,
+        gaps: Gaps::default(),
         presence: MobileChatPresence::Present,
         received_late: false,
         notify: false,
@@ -1322,6 +1421,10 @@ fn mutation_record(session_id: u64, mutation: &Mutation) -> MobileChatMutationRe
             record.conversation_address = conversation_address(*conversation);
             apply_original(&mut record, *original);
         }
+        Change::Placeholder { presence } => {
+            record.kind = MobileChatMutationKind::Placeholder;
+            record.presence = mobile_presence(*presence);
+        }
     }
     record
 }
@@ -1349,11 +1452,13 @@ fn apply_completion(record: &mut MobileChatMutationRecord, status: CompletionSta
             present,
             count,
             finalized,
+            gaps,
         } => {
             record.complete = Some(false);
             record.present_fragments = Some(present);
             record.fragment_count = Some(count);
             record.finalized = Some(finalized);
+            record.gaps = gaps;
         }
     }
 }
@@ -1397,7 +1502,7 @@ fn apply_regarding(record: &mut MobileChatMutationRecord, reference: ResolvedRef
 fn wire_ref_direction(sender: SenderScope) -> MobileChatDirection {
     match sender {
         SenderScope::Local => MobileChatDirection::Outbound,
-        // A channel member's message is inbound like any other peer's; the
+        // A group member's message is inbound like any other peer's; the
         // hint is what tells the platform whose stream it was.
         SenderScope::Peer(_) | SenderScope::ClaimedMember(_) => MobileChatDirection::Inbound,
     }
@@ -1411,62 +1516,62 @@ fn claimed_hint(sender: SenderScope) -> Option<Vec<u8>> {
 }
 
 /// The platform-facing address of a conversation: a peer's base58 address
-/// for a direct one, a prefixed tag for a channel. Rooms have no address in
-/// this facade.
+/// for a direct one, a prefixed short group ID for one in a group. Rooms
+/// have no address in this facade.
 pub(crate) fn conversation_address(conversation: ConversationKey) -> Option<String> {
     match conversation {
         ConversationKey::Direct { peer } => Some(address(peer)),
-        ConversationKey::ChannelGroup { channel } => Some(channel_address(channel)),
-        ConversationKey::ChannelDirect { channel, peer } => Some(format!(
-            "{CHANNEL_DIRECT_ADDRESS_PREFIX}{}:{}",
-            hex(&channel.0),
+        ConversationKey::GroupChat { group } => Some(group_address(group)),
+        ConversationKey::GroupDirect { group, peer } => Some(format!(
+            "{GROUP_UNICAST_ADDRESS_PREFIX}{}:{}",
+            hex(&group.0),
             address(peer)
         )),
         ConversationKey::Room { .. } => None,
     }
 }
 
-/// Resolve an address back to a conversation. A channel address only
-/// resolves while `channels` holds its key.
+/// Resolve an address back to a conversation. A group address only
+/// resolves while `groups` holds its key.
 pub(crate) fn parse_conversation_address(
     value: &str,
-    channels: &ChannelRegistry,
+    groups: &GroupRegistry,
 ) -> Option<ConversationKey> {
-    if let Some(rest) = value.strip_prefix(CHANNEL_DIRECT_ADDRESS_PREFIX) {
-        let (tag, peer) = rest.split_once(':')?;
-        let channel = parse_channel_tag(tag)?;
-        if !channels.contains(&channel) {
+    if let Some(rest) = value.strip_prefix(GROUP_UNICAST_ADDRESS_PREFIX) {
+        let (short_id, peer) = rest.split_once(':')?;
+        let group = parse_short_group_id(short_id)?;
+        if !groups.contains(&group) {
             return None;
         }
-        return Some(ConversationKey::ChannelDirect {
-            channel,
+        return Some(ConversationKey::GroupDirect {
+            group,
             peer: decode_address(peer)?,
         });
     }
-    if let Some(tag) = value.strip_prefix(CHANNEL_ADDRESS_PREFIX) {
-        let channel = parse_channel_tag(tag)?;
-        if !channels.contains(&channel) {
+    if let Some(short_id) = value.strip_prefix(GROUP_ADDRESS_PREFIX) {
+        let group = parse_short_group_id(short_id)?;
+        if !groups.contains(&group) {
             return None;
         }
-        return Some(ConversationKey::ChannelGroup { channel });
+        return Some(ConversationKey::GroupChat { group });
     }
     Some(ConversationKey::Direct {
         peer: decode_address(value)?,
     })
 }
 
-/// The conversation address of a channel's group conversation.
-pub(crate) fn channel_address(channel: ChannelTag) -> String {
-    format!("{CHANNEL_ADDRESS_PREFIX}{}", hex(&channel.0))
+/// The address of a group's chat.
+pub(crate) fn group_address(group: ShortGroupId) -> String {
+    format!("{GROUP_ADDRESS_PREFIX}{}", hex(&group.0))
 }
 
-/// The tag a channel's group conversation address names, whether or not
-/// the channel is held; `None` for any other address.
-pub(crate) fn parse_channel_address(value: &str) -> Option<ChannelTag> {
-    parse_channel_tag(value.strip_prefix(CHANNEL_ADDRESS_PREFIX)?)
+/// The short group ID a Group Chat address names, whether or not the group
+/// is held; `None` for any other address.
+pub(crate) fn parse_group_address(value: &str) -> Option<ShortGroupId> {
+    parse_short_group_id(value.strip_prefix(GROUP_ADDRESS_PREFIX)?)
 }
 
-fn parse_channel_tag(value: &str) -> Option<ChannelTag> {
+fn parse_short_group_id(value: &str) -> Option<ShortGroupId> {
     if value.len() != 32 {
         return None;
     }
@@ -1474,7 +1579,7 @@ fn parse_channel_tag(value: &str) -> Option<ChannelTag> {
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok()?;
     }
-    Some(ChannelTag(bytes))
+    Some(ShortGroupId(bytes))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -1497,14 +1602,14 @@ fn decode_address(value: &str) -> Option<PublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use umsh_core::ChannelKey;
+    use umsh_core::GroupKey;
     use umsh_text::chat::Insert;
     use umsh_text::engine::MAX_FRAME;
     use umsh_text::model::MessageType;
 
     const LOCAL: PublicKey = PublicKey([0xAA; 32]);
     const PEER: PublicKey = PublicKey([0x11; 32]);
-    const CHANNEL_KEY: ChannelKey = ChannelKey([0x42; 32]);
+    const GROUP_KEY: GroupKey = GroupKey([0x42; 32]);
 
     fn direct() -> ConversationKey {
         ConversationKey::Direct { peer: PEER }
@@ -1522,32 +1627,35 @@ mod tests {
         }
     }
 
-    /// A state whose registry already holds the test channel.
-    fn state_with_channel() -> (MobileChatState, ChannelTag) {
-        let tag = crate::channel_tag(&CHANNEL_KEY);
+    /// A state whose registry already holds the test group.
+    fn state_with_group() -> (MobileChatState, ShortGroupId) {
+        let short_id = crate::derive_short_group_id(&GROUP_KEY);
         let mut state = empty_state();
-        state.facade.channels_mut().register(tag, CHANNEL_KEY, None);
-        (state, tag)
+        state
+            .facade
+            .groups_mut()
+            .register(short_id, GROUP_KEY, None, None);
+        (state, short_id)
     }
 
     fn empty_state() -> MobileChatState {
         MobileChatState::new(LOCAL, fresh_seeds())
     }
 
-    /// A channel conversation survives a facade restart: its checkpoint is
-    /// addressed by tag, and restoring it resumes the same outbound stream
+    /// A Group Chat survives a facade restart: its checkpoint is addressed
+    /// by short group ID, and restoring it resumes the same outbound stream
     /// rather than starting a fresh one that would replay wire IDs.
     #[test]
-    fn a_channel_checkpoint_round_trips_through_restore() {
-        let (mut first, tag) = state_with_channel();
-        let conversation = ConversationKey::ChannelGroup { channel: tag };
+    fn a_group_checkpoint_round_trips_through_restore() {
+        let (mut first, short_id) = state_with_group();
+        let conversation = ConversationKey::GroupChat { group: short_id };
         let composed = first
             .compose_text(conversation, 5, "on my way", MAX_FRAME, 0)
-            .expect("composing into a held channel succeeds");
+            .expect("composing into a held group succeeds");
         let checkpoint = composed.record.checkpoint;
-        assert_eq!(checkpoint.conversation_address, channel_address(tag));
+        assert_eq!(checkpoint.conversation_address, group_address(short_id));
 
-        let (mut restarted, _) = state_with_channel();
+        let (mut restarted, _) = state_with_group();
         restarted.restore(std::slice::from_ref(&checkpoint), 0);
         // Continuity proves the restore landed on the same stream: a cold
         // engine would hand out the ID the first message already used.
@@ -1560,21 +1668,21 @@ mod tests {
         );
     }
 
-    /// A checkpoint whose channel this session no longer holds is reported
-    /// rather than dropped in silence—the channel was left, and the stream
+    /// A checkpoint whose group this session no longer holds is reported
+    /// rather than dropped in silence—the group was left, and the stream
     /// it belonged to cannot be resumed without the key.
     #[test]
-    fn a_checkpoint_for_an_unheld_channel_is_diagnosed() {
-        let (mut held, tag) = state_with_channel();
+    fn a_checkpoint_for_an_unheld_group_is_diagnosed() {
+        let (mut held, short_id) = state_with_group();
         let checkpoint = held
             .compose_text(
-                ConversationKey::ChannelGroup { channel: tag },
+                ConversationKey::GroupChat { group: short_id },
                 1,
                 "hi",
                 MAX_FRAME,
                 0,
             )
-            .expect("composing into a held channel succeeds")
+            .expect("composing into a held group succeeds")
             .record
             .checkpoint;
 
@@ -1687,7 +1795,7 @@ mod tests {
     /// is keyed by a handle the engine does not know it by.
     #[test]
     fn compose_reaction_falls_back_on_wire_coordinates() {
-        let (mut state, tag) = state_with_channel();
+        let (mut state, short_id) = state_with_group();
         let target = MobileChatRegardingRef {
             session_id: state.session_id(),
             handle: 0xBEEF,
@@ -1698,7 +1806,7 @@ mod tests {
         };
         let composed = state
             .compose_reaction(
-                ConversationKey::ChannelGroup { channel: tag },
+                ConversationKey::GroupChat { group: short_id },
                 1,
                 &target,
                 "+1",
@@ -1750,8 +1858,8 @@ mod tests {
     /// for the platform to match against its own rows.
     #[test]
     fn compose_reaction_exports_wire_regarding() {
-        let (mut state, tag) = state_with_channel();
-        let conversation = ConversationKey::ChannelGroup { channel: tag };
+        let (mut state, short_id) = state_with_group();
+        let conversation = ConversationKey::GroupChat { group: short_id };
         let hint = vec![0x33, 0x44, 0x55];
         let target = MobileChatRegardingRef {
             // A session that is not ours: the handle cannot be trusted.
@@ -1908,8 +2016,8 @@ mod tests {
 
     #[test]
     fn compose_reply_exports_basic_regarding() {
-        let (mut state, tag) = state_with_channel();
-        let conversation = ConversationKey::ChannelGroup { channel: tag };
+        let (mut state, short_id) = state_with_group();
+        let conversation = ConversationKey::GroupChat { group: short_id };
         let hint = vec![0x33, 0x44, 0x55];
         let target = MobileChatRegardingRef {
             session_id: state.session_id().wrapping_add(1),
@@ -2010,8 +2118,8 @@ mod tests {
     /// still holds, as a new session that still names us on group messages.
     #[test]
     fn rejecting_a_batch_restores_and_keeps_the_display_name() {
-        let (mut state, tag) = state_with_channel();
-        let conversation = ConversationKey::ChannelGroup { channel: tag };
+        let (mut state, short_id) = state_with_group();
+        let conversation = ConversationKey::GroupChat { group: short_id };
         state.facade.set_local_handle("Ada");
         let stored = state
             .compose_text(conversation, 1, "kept", MAX_FRAME, 0)

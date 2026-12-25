@@ -112,7 +112,8 @@ struct AddHopScreen: View {
         let names = hops.map { hop in
             hop.named(among: actions.knownPeers)?.displayName ?? hop.hint.text
         }
-        return (["This phone"] + names + ["?"]).joined(separator: " › ")
+        let start = String(localized: "This phone", comment: "The first node on a drawn path: the phone the user holds.")
+        return ([start] + names + ["?"]).joined(separator: " › ")
     }
 
     /// The node asked for this hop's neighbors: the companion radio for the
@@ -255,10 +256,7 @@ struct AddHopScreen: View {
                         hint: peer.identity.hint,
                         shape: peer.avatarShape,
                         title: peer.displayName,
-                        subtitle: peer.lastHeard.map {
-                            let age = AgePresentation.text(since: $0)
-                            return String(localized: "heard \(age)", comment: "When a node was last heard. The placeholder is an age, such as 5 min. ago or just now.")
-                        },
+                        subtitle: peer.lastHeardLabel,
                         size: .compact,
                         showsFavoriteStar: peer.isFavorite,
                         trailing: {
@@ -327,9 +325,9 @@ struct AddHopScreen: View {
                 listing = page
                 isFresh = true
             case .noAnswer:
-                problem = "No answer. Pick from Known Repeaters instead."
+                problem = String(localized: "No answer. Pick from Known Repeaters instead.", comment: "Add Hop: the previous hop did not answer the ask for its repeaters.")
             case .failed:
-                problem = "This phone could not send the request."
+                problem = String(localized: "This phone could not send the request.", comment: "Asking a node for its repeaters: the request never left this phone.")
             case let .unavailable(reason):
                 problem = reason
             }

@@ -18,7 +18,7 @@ local base58   = require("base58")
 local crypto; do local ok, m = pcall(require, "crypto"); if ok then crypto = m end end
 local app;    do local ok, m = pcall(require, "app");    if ok then app    = m end end
 
--- Wire crypto into keystore (needed for channel ID precomputation)
+-- Wire crypto into keystore (needed for group hint precomputation)
 if crypto then keystore.set_crypto(crypto) end
 
 -- ──────────────────────────────────────────────────────────────────────────
@@ -33,9 +33,9 @@ local VS_TYPE = {
   [0] = "BCST (Broadcast)",        [1] = "UACK (MAC Ack)",
   [2] = "UNIC (Unicast)",          [3] = "UNAR (Unicast Ack-Req)",
   [4] = "MCST (Multicast)",        [5] = "RSVD (Reserved)",
-  [6] = "BUNI (Blind Unicast)",    [7] = "BUAR (Blind Unicast Ack-Req)",
+  [6] = "GUNI (Group Unicast)",    [7] = "GUAR (Group Unicast Ack-Req)",
 }
-local TYPE_SHORT = {"BCST","UACK","UNIC","UNAR","MCST","RSVD","BUNI","BUAR"}
+local TYPE_SHORT = {"BCST","UACK","UNIC","UNAR","MCST","RSVD","GUNI","GUAR"}
 local VS_MIC = {[0]="4 bytes",[1]="8 bytes",[2]="12 bytes",[3]="16 bytes"}
 local VS_VER = {[3]="Valid (0b11)"}
 
@@ -63,7 +63,8 @@ f.fhops_acc    = ProtoField.uint8 ("umsh.fhops.acc",   "Accumulated",         ba
 
 -- Options (variable)
 f.options          = ProtoField.bytes  ("umsh.options",           "Options")
-f.opt_region_code  = ProtoField.string ("umsh.opt.region_code",   "Region Code")
+f.opt_region       = ProtoField.string ("umsh.opt.region",        "Region")
+f.opt_region_code  = ProtoField.string ("umsh.opt.region.code",   "Region Code")
 -- Route options carry their rendered path, not their bytes: the byte range
 -- an option item covers starts at the delta-length header, so the hex form
 -- is off by a byte from the hints a reader is looking for.
@@ -74,7 +75,7 @@ f.opt_op_callsign  = ProtoField.string ("umsh.opt.op_callsign",   "Operator Call
 f.opt_sta_callsign = ProtoField.string ("umsh.opt.sta_callsign",  "Station Callsign")
 f.opt_min_rssi     = ProtoField.int8   ("umsh.opt.min_rssi",      "Min RSSI",         base.DEC)
 f.opt_min_snr      = ProtoField.int8   ("umsh.opt.min_snr",       "Min SNR",          base.DEC)
-f.opt_route_retry  = ProtoField.none   ("umsh.opt.route_retry",   "Route Retry")
+f.opt_route_retry  = ProtoField.uint8  ("umsh.opt.route_retry",   "Route Retry Count", base.DEC)
 f.opt_fence        = ProtoField.none   ("umsh.opt.fence",         "Fence")
 f.opt_ack_mic      = ProtoField.bytes  ("umsh.opt.ack_mic",       "Ack MIC")
 f.opt_frame_sig    = ProtoField.bytes  ("umsh.opt.frame_signature", "Frame Signature")
@@ -91,14 +92,14 @@ f.dst_hint     = ProtoField.bytes  ("umsh.dst",          "Destination Hint")
 f.src_hint     = ProtoField.bytes  ("umsh.src_hint",     "Source Hint")
 f.src_key      = ProtoField.bytes  ("umsh.src_key",      "Source Public Key")
 f.transmitted_by = ProtoField.string("umsh.transmitted_by", "Transmitted By")
-f.channel_id   = ProtoField.bytes  ("umsh.channel_id",   "Channel ID")
+f.group_hint   = ProtoField.bytes  ("umsh.group_hint",   "Group Hint")
 f.ack_mic      = ProtoField.bytes  ("umsh.ack_mic",      "ACK MIC")
 f.ack_tag      = ProtoField.bytes  ("umsh.ack_tag",      "ACK Tag")
 
 -- Keystore annotations (virtual string fields)
 f.src_name     = ProtoField.string ("umsh.src_name",     "Source Name")
 f.dst_name     = ProtoField.string ("umsh.dst_name",     "Destination Name")
-f.channel_name = ProtoField.string ("umsh.channel_name", "Channel Name")
+f.group_name   = ProtoField.string ("umsh.group_name",   "Group Name")
 
 -- Canonical addresses, in the base58 forms from the addressing chapter.
 --
@@ -153,13 +154,13 @@ f.ack_verified  = ProtoField.bool    ("umsh.ack.verified",      "Keyed ACK Tag V
 umsh.fields = {
   f.fcf, f.fcf_version, f.fcf_type, f.fcf_full_src, f.fcf_reserved, f.fcf_fhops,
   f.fhops, f.fhops_rem, f.fhops_acc,
-  f.options, f.opt_region_code, f.opt_trace, f.opt_srcroute, f.opt_repeater_hint,
+  f.options, f.opt_region, f.opt_region_code, f.opt_trace, f.opt_srcroute, f.opt_repeater_hint,
   f.opt_op_callsign, f.opt_sta_callsign, f.opt_min_rssi, f.opt_min_snr,
   f.opt_route_retry, f.opt_fence, f.opt_ack_mic, f.opt_ack_frame,
   f.opt_frame_sig, f.opt_frame_sig_ctr,
   f.opt_signal_entry, f.opt_unknown,
-  f.dst_hint, f.src_hint, f.src_key, f.transmitted_by, f.channel_id, f.ack_mic, f.ack_tag,
-  f.src_name, f.dst_name, f.channel_name, f.src_addr, f.dst_addr, f.violation,
+  f.dst_hint, f.src_hint, f.src_key, f.transmitted_by, f.group_hint, f.ack_mic, f.ack_tag,
+  f.src_name, f.dst_name, f.group_name, f.src_addr, f.dst_addr, f.violation,
   f.secinfo, f.scf, f.scf_enc, f.scf_mic_size, f.scf_salt_bit, f.scf_signed,
   f.frame_ctr, f.salt, f.mic, f.signature,
   f.payload_raw, f.payload_dec, f.enc_body, f.enc_addr, f.dec_dst, f.dec_src,
@@ -197,7 +198,7 @@ umsh.experts = {
 -- Preferences
 -- ──────────────────────────────────────────────────────────────────────────
 
--- Keys are three string preferences, not a Pref.uat table. Merely calling
+-- Keys are string preferences, not a Pref.uat table. Merely calling
 -- Pref.uat makes tshark and Wireshark crash on exit: libwireshark frees its
 -- UAT list without clearing the pointer, then the Lua finalizer for the pref
 -- walks the freed list. The crash lands before stdout is flushed, so piped
@@ -207,6 +208,7 @@ umsh.experts = {
 -- The dialog gives a string preference a single line, so each of these holds
 -- one key there; Key File is what takes several. The stored name of the first
 -- is still node_names, which keeps the value already in a preferences file.
+-- channel_keys is read alongside group_keys for the same reason.
 umsh.prefs.node_names   = Pref.string("Public keys",  "",
   "<key>:<display-name>\n"
   .. "<key> is 64 hex chars, 44 base58 chars, or umsh:n:<base58>\n"
@@ -215,14 +217,16 @@ umsh.prefs.privkeys     = Pref.string("Private keys", "",
   "<ed25519-seed>:<display-name>\n"
   .. "The seed is 64 hex chars or 44 base58 chars\n"
   .. "For more than one, use Key File")
-umsh.prefs.channel_keys = Pref.string("Channel keys", "",
+umsh.prefs.group_keys   = Pref.string("Group keys", "",
   "One of:\n  <key>:<display-name>\n  umsh:gk:<base58>:<display-name>"
   .. "\n  umsh:gs:<name>:<display-name>\n"
   .. "For more than one, use Key File")
+umsh.prefs.channel_keys = Pref.string("Group keys (legacy)", "",
+  "Saved as umsh.channel_keys; read after Group keys")
 
 umsh.prefs.udp_port     = Pref.uint  ("UDP Port", 15056, "UDP port to dissect as UMSH (0 = disabled)")
 umsh.prefs.keyfile      = Pref.string("Key File",  "",
-  "Optional key file path (INI format with [nodes]/[privkeys]/[channels] sections)")
+  "Optional key file path (INI format with [nodes]/[privkeys]/[groups] sections)")
 
 -- ──────────────────────────────────────────────────────────────────────────
 -- Internal state
@@ -377,11 +381,8 @@ end
 -- bearing a digit is deliberately not read back—it is not vacated, so the
 -- code may equally have come from a hashed name.
 local function region_label(val)
-  if #val == 0 then return "(no value)" end
-  if #val == 2 then
-    local short = options.decode_arnce(val)
-    if short:match("^%u%u?%u?$") then return short end
-  end
+  local short = options.decode_arnce(val)
+  if short:match("^%u%u?%u?$") then return short end
   return "0x" .. bytes_to_hex(val)
 end
 
@@ -407,7 +408,7 @@ local _info_notes = {}
 
 -- What the application layer needs to know about the packet carrying it:
 -- enough to apply the rules that span both layers (which payload types a
--- packet type may carry, what the well-known channels require). Rebuilt at
+-- packet type may carry, what the well-known groups require). Rebuilt at
 -- the top of each dissection and handed to app.dissect.
 local _ctx = {}
 
@@ -418,25 +419,25 @@ local function flag_violation(tree, tvbr, text, expert_kind)
   _violations[#_violations + 1] = text
 end
 
--- A channel ID is a 2-byte hint of a key, and the spec allows collisions:
--- a frame belongs to whichever key authenticates it. A rule keyed on the
--- channel is therefore only proven once the MIC verifies under that
--- channel's key, and is qualified until then.
-local function channel_caveat(mic_verified)
+-- A group hint is 2 bytes derived from a key, and the spec allows
+-- collisions: a frame belongs to whichever key authenticates it. A rule keyed
+-- on the group is therefore only proven once the MIC verifies under that
+-- group's key, and is qualified until then.
+local function group_caveat(mic_verified)
   if mic_verified then return "" end
-  return " (channel identified by ID only)"
+  return " (group identified by hint only)"
 end
 
--- Rules the two well-known channels attach to their names. Only the ones a
+-- Rules the two well-known groups attach to their names. Only the ones a
 -- MAC-layer view can decide are here; the ones that depend on the payload
 -- type live in app.lua, which is the layer that can see it.
-local function check_channel_rules(tree, tvbr, ch_entry, opts)
-  if not ch_entry or not ch_entry.builtin then return end
-  local caveat = channel_caveat(opts.mic_verified)
+local function check_group_rules(tree, tvbr, group_entry, opts)
+  if not group_entry or not group_entry.builtin then return end
+  local caveat = group_caveat(opts.mic_verified)
 
-  if ch_entry.builtin == "emergency" and opts.is_enc then
+  if group_entry.builtin == "emergency" and opts.is_enc then
     flag_violation(tree, tvbr,
-      "Emergency channel traffic must not be encrypted—it must be " ..
+      "Traffic in the emergency group must not be encrypted—it must be " ..
       "readable by every node in range" .. caveat)
   end
 end
@@ -714,10 +715,42 @@ local function parse_options(buf, start_off, bound, tree, static_opts_out, pinfo
             options.FRAME_SIGNATURE_LEN, val_len))
         end
 
-      elseif num == options.OPT_REGION_CODE then
-        local cs   = region_label(val)
+      elseif num == options.OPT_REGION then
+        -- A region list of 2-byte codes, which confines the flood to them,
+        -- or a 1-byte intent, which leaves it unconfined. A receiver reads
+        -- the first Region option and ignores the rest.
         local tvbr = (val_len > 0) and buf(val_off, val_len) or buf(opt_off, consumed)
-        opts_tree:add(f.opt_region_code, tvbr, cs):set_text("Region Code: " .. cs)
+        if seen[num] > 1 then
+          opts_tree:add(f.opt_region, tvbr, "ignored")
+                   :set_text("Region: ignored (not the first)")
+        elseif val_len == 1 then
+          local text = string.format("intent 0x%02X", val:byte(1))
+          local item = opts_tree:add(f.opt_region, tvbr, text)
+          item:set_text("Region: " .. text .. " (unconfined)")
+          flag_violation(item, tvbr,
+            "Region intent: no intent values are assigned, and a sender MUST NOT send one")
+        elseif val_len == 0 or val_len % 2 == 1 then
+          local item = opts_tree:add(f.opt_region, tvbr, "malformed")
+          item:set_text(string.format("Region: malformed (%d byte%s), not forwarded",
+                                      val_len, val_len == 1 and "" or "s"))
+          item:add_proto_expert_info(ef.bad_opt_value,
+            "Region value must be an intent byte or one or more 2-byte region codes")
+        else
+          local labels = {}
+          for i = 1, val_len, 2 do labels[#labels + 1] = region_label(val:sub(i, i + 1)) end
+          local text = table.concat(labels, ", ")
+          local item = opts_tree:add(f.opt_region, tvbr, text)
+          item:set_text("Region: " .. text)
+          for i, label in ipairs(labels) do
+            item:add(f.opt_region_code, buf(val_off + (i - 1) * 2, 2), label)
+                :set_text(string.format("Region %d: %s", i, label))
+          end
+          if #labels > options.MAX_REGIONS then
+            flag_violation(item, tvbr, string.format(
+              "Region option lists %d regions; a sender MUST NOT list more than %d",
+              #labels, options.MAX_REGIONS))
+          end
+        end
 
       elseif num == options.OPT_SOURCE_ROUTE then
         -- The value is a run of 2-byte repeater hints, one per repeater. The
@@ -824,11 +857,18 @@ local function parse_options(buf, start_off, bound, tree, static_opts_out, pinfo
         end
 
       elseif num == options.OPT_ROUTE_RETRY then
-        -- A zero-length flag: the sender is re-attempting a route it had
-        -- assumed and now considers failed.
-        local item = opts_tree:add(f.opt_route_retry, buf(opt_off, consumed))
-        if val_len ~= 0 then
-          item:set_text(string.format("Route Retry (%d unexpected bytes)", val_len))
+        -- The sender is attempting the packet again after its acknowledgment
+        -- timed out. The value counts the attempts, 1 to 3: empty for the
+        -- first, one byte for the others.
+        local count, canonical = options.route_retry_count(val)
+        local item = opts_tree:add(f.opt_route_retry, buf(opt_off, consumed), count)
+        if canonical then
+          item:set_text(string.format("Route Retry: count %d", count))
+        else
+          item:set_text(string.format("Route Retry: count %d (value 0x%s read as %d)",
+                                      count, bytes_to_hex(val), count))
+          item:add_proto_expert_info(ef.bad_opt_value,
+            "Route Retry value must be empty (count 1) or one byte of 2 or 3")
         end
 
       elseif num == options.OPT_FENCE then
@@ -882,8 +922,7 @@ local function parse_options(buf, start_off, bound, tree, static_opts_out, pinfo
   end)
 
   -- Several options are defined as appearing at most once: a sender MUST
-  -- NOT include a second. Region Code is not among them: several may
-  -- legitimately be present.
+  -- NOT include a second.
   for num, count in pairs(seen) do
     if count > 1 and options.SINGLETON_OPTIONS[num] then
       flag_violation(opts_tree, buf(start_off, total_len), string.format(
@@ -1039,7 +1078,7 @@ local function dissect_uack(buf, pinfo, tree, off, fcf_byte, static_opts)
       if origin.src_name and origin.src_name ~= "" then
         tree:add(f.dst_name, mic_range, origin.src_name):set_generated()
       end
-      -- Store back-reference so the UNAR/BUAR frame can show "Acknowledged in frame N"
+      -- Store back-reference so the UNAR/GUAR frame can show "Acknowledged in frame N"
       if not pinfo.visited then
         _ack_by_frame[origin.frame] = {
           ack_frame = pinfo.number,
@@ -1185,17 +1224,17 @@ end
 local function dissect_multicast(buf, pinfo, tree, off, full_src, fcf_byte, static_opts)
   local buf_len = buf:len()
 
-  -- CHANNEL (2 bytes)
+  -- GROUP (2 bytes)
   if off + 2 > buf_len then tree:add_proto_expert_info(ef.truncated); return end
-  local chan_off   = off
-  local chan_bytes = tvb_bytes(buf, off, 2)
-  tree:add(f.channel_id, buf(off, 2))
-  local ch_entry = keystore.get_channel_by_id(chan_bytes)
-  if ch_entry and ch_entry.name ~= "" then
-    tree:add(f.channel_name, buf(off, 2), ch_entry.name)
+  local hint_off   = off
+  local hint_bytes = tvb_bytes(buf, off, 2)
+  tree:add(f.group_hint, buf(off, 2))
+  local group_entry = keystore.get_group_by_hint(hint_bytes)
+  if group_entry and group_entry.name ~= "" then
+    tree:add(f.group_name, buf(off, 2), group_entry.name)
   end
-  _ctx.channel   = ch_entry
-  _ctx.chan_tvbr = buf(chan_off, 2)
+  _ctx.group     = group_entry
+  _ctx.hint_tvbr = buf(hint_off, 2)
   off = off + 2
 
   -- SECINFO
@@ -1231,16 +1270,16 @@ local function dissect_multicast(buf, pinfo, tree, off, full_src, fcf_byte, stat
   tree:add(f.mic, buf(off, mic_len))
 
   -- Info column
-  local chan_hex = bytes_to_hex(chan_bytes)
-  local ch_label = (ch_entry and ch_entry.name ~= "" and ch_entry.name) or chan_hex
-  -- The channel is who the packet is addressed to.
-  set_endpoints(pinfo, src_name, ch_label)
+  local hint_hex = bytes_to_hex(hint_bytes)
+  local group_label = (group_entry and group_entry.name ~= "" and group_entry.name) or hint_hex
+  -- The group is who the packet is addressed to.
+  set_endpoints(pinfo, src_name, group_label)
   pinfo.cols.info = "UMSH MCST"
 
-  -- Crypto. Whether the MIC verifies decides how firmly the channel rules
-  -- can be put: the 2-byte channel ID is a hint that may collide, but a MIC
-  -- that verifies under the channel key proves which channel it is.
-  if not crypto or not ch_entry or not ch_entry.derived_keys then
+  -- Crypto. Whether the MIC verifies decides how firmly the group rules
+  -- can be put: the 2-byte group hint may collide, but a MIC that verifies
+  -- under the group key proves which group it is.
+  if not crypto or not group_entry or not group_entry.derived_keys then
     if crypto then tree:add_proto_expert_info(ef.no_key) end
 
   elseif is_enc then
@@ -1248,15 +1287,15 @@ local function dissect_multicast(buf, pinfo, tree, off, full_src, fcf_byte, stat
     local pkt_info = {
       fcf_byte         = fcf_byte,
       static_opts      = static_opts,
-      channel_id       = chan_bytes,
-      aad_fields       = {channel = chan_bytes},
+      group_hint       = hint_bytes,
+      aad_fields       = {group = hint_bytes},
       secinfo_raw      = secinfo_raw,
       body_bytes       = body_bytes,
       mic_bytes        = mic_bytes,
       is_encrypted     = true,
     }
     local ok2, payload, dec_src, _, status =
-      pcall(crypto.try_decrypt_multicast, pkt_info, keystore.get_all_channels(), full_src)
+      pcall(crypto.try_decrypt_multicast, pkt_info, keystore.get_all_groups(), full_src)
     if ok2 and payload then
       tree:add_proto_expert_info(ef.mic_ok)
       _ctx.mic_verified = true
@@ -1299,14 +1338,14 @@ local function dissect_multicast(buf, pinfo, tree, off, full_src, fcf_byte, stat
     local pkt_info = {
       fcf_byte         = fcf_byte,
       static_opts      = static_opts,
-      aad_fields       = {channel = chan_bytes},
+      aad_fields       = {group = hint_bytes},
       secinfo_raw      = secinfo_raw,
       body_bytes       = src_bytes .. body_bytes,
       mic_bytes        = mic_bytes,
       is_encrypted     = false,
     }
     local ok2, plain, status =
-      pcall(crypto.verify_and_decrypt, ch_entry.derived_keys, pkt_info)
+      pcall(crypto.verify_and_decrypt, group_entry.derived_keys, pkt_info)
     if ok2 and plain then
       tree:add_proto_expert_info(ef.mic_ok)
       _ctx.mic_verified = true
@@ -1321,21 +1360,21 @@ local function dissect_multicast(buf, pinfo, tree, off, full_src, fcf_byte, stat
 end
 
 -- ──────────────────────────────────────────────────────────────────────────
--- Blind Unicast (BUNI and BUAR)
+-- Group Unicast (GUNI and GUAR)
 -- ──────────────────────────────────────────────────────────────────────────
-local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, static_opts, ack_req)
+local function dissect_group_unicast(buf, pinfo, tree, off, full_src, fcf_byte, static_opts, ack_req)
   local buf_len = buf:len()
 
-  -- CHANNEL (2 bytes)
+  -- GROUP (2 bytes)
   if off + 2 > buf_len then tree:add_proto_expert_info(ef.truncated); return end
-  local chan_off   = off
-  local chan_bytes = tvb_bytes(buf, off, 2)
-  tree:add(f.channel_id, buf(off, 2))
-  local ch_entry = keystore.get_channel_by_id(chan_bytes)
-  if ch_entry and ch_entry.name ~= "" then
-    tree:add(f.channel_name, buf(off, 2), ch_entry.name)
+  local hint_off   = off
+  local hint_bytes = tvb_bytes(buf, off, 2)
+  tree:add(f.group_hint, buf(off, 2))
+  local group_entry = keystore.get_group_by_hint(hint_bytes)
+  if group_entry and group_entry.name ~= "" then
+    tree:add(f.group_name, buf(off, 2), group_entry.name)
   end
-  _ctx.channel = ch_entry
+  _ctx.group = group_entry
   off = off + 2
 
   -- SECINFO
@@ -1348,14 +1387,14 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
   off = parse_options(buf, off, buf_len - mic_len - sig_len, tree, static_opts, pinfo)
 
   -- Info column base
-  local chan_hex = bytes_to_hex(chan_bytes)
-  local ch_label = (ch_entry and ch_entry.name ~= "" and ch_entry.name) or chan_hex
-  local type_label = ack_req and "UMSH BUAR" or "UMSH BUNI"
-  pinfo.cols.info = type_label .. " [" .. ch_label .. "]"
+  local hint_hex = bytes_to_hex(hint_bytes)
+  local group_label = (group_entry and group_entry.name ~= "" and group_entry.name) or hint_hex
+  local type_label = ack_req and "UMSH GUAR" or "UMSH GUNI"
+  pinfo.cols.info = type_label .. " [" .. group_label .. "]"
 
-  -- The channel rules run once, from the main dissector, so that a packet
+  -- The group rules run once, from the main dissector, so that a packet
   -- truncated part way through still gets them.
-  _ctx.chan_tvbr = buf(chan_off, 2)
+  _ctx.hint_tvbr = buf(hint_off, 2)
 
   if is_enc then
     -- E=1: ENC_DST_SRC (6 or 35 bytes) | ENC_PAYLOAD | MIC, where
@@ -1401,7 +1440,7 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
     local pkt_info = {
       fcf_byte       = fcf_byte,
       static_opts    = static_opts,
-      channel_id     = chan_bytes,
+      group_hint     = hint_bytes,
       enc_addr_bytes = enc_addr_bytes,
       secinfo_raw    = secinfo_raw,
       body_bytes     = body_bytes,
@@ -1410,11 +1449,11 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
     }
     local privkeys = keystore.get_all_privkeys()
     local ok2, payload, dst_hint, dec_src, status, dec_keys, full_cmac =
-      pcall(crypto.try_decrypt_blind_unicast, pkt_info, privkeys,
-            keystore.get_all_channels(), full_src, keystore.peer_keys)
-    -- The address block decrypts with the channel key alone, so both
+      pcall(crypto.try_decrypt_group_unicast, pkt_info, privkeys,
+            keystore.get_all_groups(), full_src, keystore.peer_keys)
+    -- The address block decrypts with the group key alone, so both
     -- addresses are readable even when no seed here can open the payload.
-    -- Until the payload's MIC verifies they are unauthenticated: a channel
+    -- Until the payload's MIC verifies they are unauthenticated: a group
     -- ID can collide, and the wrong key yields addresses that look as real.
     local opened = ok2 and payload
     local unverified = opened and "" or " (unverified)"
@@ -1455,7 +1494,7 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
       if #payload > 0 and app then
         pcall(app.dissect, payload, tree, pinfo, keystore, crypto, _ctx)
       end
-      -- ACK tracking for BUAR
+      -- ACK tracking for GUAR
       if ack_req and dec_keys and full_cmac then
         if not pinfo.visited and mic_len >= 4 then
           local mic_hex = bytes_to_hex(mic_bytes:sub(1, 4))
@@ -1510,10 +1549,10 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
 
     local sl = src_name or addr_short(src_bytes)
     local dl = dst_name or hint_short(dst_bytes)
-    -- The channel stays in Info: for a blind unicast it is the envelope
+    -- The group stays in Info: for a group unicast it is the envelope
     -- the packet was addressed under, not the endpoint it is bound for.
     set_endpoints(pinfo, sl, dl)
-    pinfo.cols.info = type_label .. " [" .. ch_label .. "]"
+    pinfo.cols.info = type_label .. " [" .. group_label .. "]"
 
     -- ACK correlation (keyless): endpoints are already in cleartext here.
     if ack_req and mic_len >= 4 and not pinfo.visited then
@@ -1533,8 +1572,8 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
       }
     end
 
-    -- Crypto (E=0): need channel key + privkey pair → derive blind keys
-    if not crypto or not ch_entry or not ch_entry.derived_keys then
+    -- Crypto (E=0): need group key + privkey pair → derive group unicast keys
+    if not crypto or not group_entry or not group_entry.derived_keys then
       if crypto then tree:add_proto_expert_info(ef.no_key) end
       return
     end
@@ -1545,22 +1584,22 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
     local pkt_info = {
       fcf_byte         = fcf_byte,
       static_opts      = static_opts,
-      aad_fields       = {channel = chan_bytes, dst = dst_bytes, src = src_bytes},
+      aad_fields       = {group = hint_bytes, dst = dst_bytes, src = src_bytes},
       secinfo_raw      = secinfo_raw,
       body_bytes       = body_bytes,
       mic_bytes        = mic_bytes,
       is_encrypted     = false,
     }
-    local ok2, plain, status, blind_keys, full_cmac =
+    local ok2, plain, status, group_unicast_keys, full_cmac =
       pcall(crypto.try_pairwise, privkeys, dst_bytes, src_bytes, keystore.peer_keys,
-            crypto.blind_attempt(ch_entry.derived_keys, pkt_info))
+            crypto.group_unicast_attempt(group_entry.derived_keys, pkt_info))
     if ok2 and plain then
       tree:add_proto_expert_info(ef.mic_ok)
       _ctx.mic_verified = true
       local payload = split_signature(plain, sig_len)
       if app then pcall(app.dissect, payload, tree, pinfo, keystore, crypto, _ctx) end
-      -- ACK tracking for E=0 BUAR
-      if ack_req and blind_keys and full_cmac then
+      -- ACK tracking for E=0 GUAR
+      if ack_req and group_unicast_keys and full_cmac then
         if not pinfo.visited and mic_len >= 4 then
           local mic_hex = bytes_to_hex(mic_bytes:sub(1, 4))
           local entry = _ack_by_mic[mic_hex] or {
@@ -1574,7 +1613,7 @@ local function dissect_blind_unicast(buf, pinfo, tree, off, full_src, fcf_byte, 
             dst_name  = dst_name,
           }
           entry.ack_v    = full_cmac
-          entry.ack_keys = blind_keys
+          entry.ack_keys = group_unicast_keys
           _ack_by_mic[mic_hex] = entry
         end
         local back = _ack_by_frame[pinfo.number]
@@ -1624,7 +1663,7 @@ function umsh.dissector(buf, pinfo, tree)
     pkt_type     = pkt_type,
     full_src     = full_src,
     fhops        = nil,
-    channel      = nil,
+    group        = nil,
     is_enc       = false,
     signed       = false,
     mic_verified = false,
@@ -1686,14 +1725,14 @@ function umsh.dissector(buf, pinfo, tree)
   elseif pkt_type == 5 then
     flag_violation(root, buf(0, 1), "Packet type 5 is reserved", ef.rsvd_type)
   elseif pkt_type == 6 or pkt_type == 7 then
-    dissect_blind_unicast(buf, pinfo, root, off, full_src, fcf_byte, static_opts, pkt_type == 7)
+    dissect_group_unicast(buf, pinfo, root, off, full_src, fcf_byte, static_opts, pkt_type == 7)
   end
 
-  -- Rules attached to the well-known channel names. Run here rather than
+  -- Rules attached to the well-known group names. Run here rather than
   -- inside the per-type dissectors so that a packet truncated part way
   -- through still gets them, and so the MIC verdict is already known.
-  if _ctx.channel then
-    check_channel_rules(root, _ctx.chan_tvbr or buf(0, 1), _ctx.channel, {
+  if _ctx.group then
+    check_group_rules(root, _ctx.hint_tvbr or buf(0, 1), _ctx.group, {
       is_enc       = _ctx.is_enc,
       mic_verified = _ctx.mic_verified,
     })
@@ -1734,10 +1773,10 @@ local MIN_LEN = {
   [1] = 1 + 8,    -- UACK:  FCF + ACK trailer (ack_mic||ack_tag); no DST hint
   [2] = 1 + 3 + 3 + 5 + 4,  -- UNIC:  FCF+DST+SRC_hint+SECINFO+MIC4
   [3] = 1 + 3 + 3 + 5 + 4,  -- UNAR:  same
-  [4] = 1 + 2 + 5 + 4,       -- MCST:  FCF+CHANNEL+SECINFO+MIC4
+  [4] = 1 + 2 + 5 + 4,       -- MCST:  FCF+GROUP+SECINFO+MIC4
   [5] = 1,                    -- RSVD (will be rejected)
-  [6] = 1 + 2 + 5 + 4,       -- BUNI:  FCF+CHANNEL+SECINFO+MIC4
-  [7] = 1 + 2 + 5 + 4,       -- BUAR:  same
+  [6] = 1 + 2 + 5 + 4,       -- GUNI:  FCF+GROUP+SECINFO+MIC4
+  [7] = 1 + 2 + 5 + 4,       -- GUAR:  same
 }
 
 local function validate_min_length(fcf, buf_len)
@@ -1768,18 +1807,20 @@ end
 -- ──────────────────────────────────────────────────────────────────────────
 local function apply_prefs()
   -- Rebuild keystore from preferences
-  keystore.rebuild(umsh.prefs.node_names, umsh.prefs.privkeys, umsh.prefs.channel_keys)
+  -- A key in both group preferences takes its label from group_keys.
+  keystore.rebuild(umsh.prefs.node_names, umsh.prefs.privkeys,
+                   umsh.prefs.group_keys .. "\n" .. umsh.prefs.channel_keys)
 
   -- Merge optional key file (silently ignored if path is empty or file missing)
   keystore.load_keyfile(umsh.prefs.keyfile)
 
-  -- The two well-known channels derive from names the spec fixes, so their
+  -- The two well-known groups derive from names the spec fixes, so their
   -- keys are public knowledge and cost nothing to carry: emergency traffic
   -- verifies and public traffic decrypts with no configuration at all.
-  keystore.add_builtin_channels()
+  keystore.add_builtin_groups()
 
-  -- Recompute channel crypto after rebuild
-  if crypto then keystore.refresh_channel_crypto() end
+  -- Recompute group crypto after rebuild
+  if crypto then keystore.refresh_group_crypto() end
 
   -- Update UDP port registration
   local new_port = umsh.prefs.udp_port

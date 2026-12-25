@@ -1,8 +1,10 @@
 use core::num::NonZeroU32;
 
 use heapless::{LinearMap, Vec};
-use umsh_core::{ChannelId, ChannelKey, NodeHint, PublicKey, RepeaterHint, options::HopSignal};
-use umsh_crypto::{DerivedChannelKeys, PairwiseKeys};
+use umsh_core::{
+    GroupHint, GroupKey, NodeHint, PublicKey, RegionList, RepeaterHint, options::HopSignal,
+};
+use umsh_crypto::{DerivedGroupKeys, PairwiseKeys};
 
 use crate::CapacityError;
 
@@ -18,6 +20,19 @@ pub const PROVISIONAL_ROUTE_LIFETIME_MS: u64 = 60 * 60 * 1000;
 
 /// How long a peer takes no provisional route once a send along one failed.
 pub const PROVISIONAL_ROUTE_SUPPRESSION_MS: u64 = 10 * 60 * 1000;
+
+/// How many peers may have a [candidate route](PeerRegistry::offer_candidate_route),
+/// or a suppression of them, at once.
+#[cfg(feature = "route-report-candidates")]
+pub const CANDIDATE_ROUTES: usize = 4;
+
+/// How long a candidate route lasts, measured from the report that offered
+/// it.
+pub const CANDIDATE_ROUTE_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
+/// How long a peer takes no candidate route once a send along one failed,
+/// and how long after one carried a Route Retry the next may.
+pub const CANDIDATE_ROUTE_SUPPRESSION_MS: u64 = 10 * 60 * 1000;
 
 /// Opaque identifier for one remote peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,7 +59,9 @@ pub enum CachedRoute {
     /// that relation holds for it; see [`CachedRoute::hop_count`].
     Flood {
         flood_hops: u8,
-        regions: Vec<[u8; 2], 8>,
+        /// The regions of the Region option the packet carried: none when
+        /// it carried an intent or no option.
+        regions: RegionList,
     },
 }
 
@@ -52,8 +69,9 @@ impl CachedRoute {
     /// Maximum repeater hints a source route can name, matching
     /// `MAX_SOURCE_ROUTE_HINTS`.
     pub const MAX_HINTS: usize = 15;
-    /// Maximum region codes a learned flood route carries.
-    pub const MAX_REGIONS: usize = 8;
+    /// Maximum region codes a learned flood route carries: the first
+    /// [`umsh_core::MAX_REGIONS`] of the Region option it was learned from.
+    pub const MAX_REGIONS: usize = umsh_core::MAX_REGIONS;
 
     /// Build a source route from `hints`, or `None` if there are more
     /// than a packet could carry.
@@ -68,7 +86,7 @@ impl CachedRoute {
     /// Build a flood route from `flood_hops` and `regions`, or `None` if
     /// there are more region codes than one carries.
     pub fn flood(flood_hops: u8, regions: &[[u8; 2]]) -> Option<Self> {
-        Vec::from_slice(regions).ok().map(|regions| Self::Flood {
+        RegionList::from_slice(regions).map(|regions| Self::Flood {
             flood_hops,
             regions,
         })
@@ -509,6 +527,43 @@ impl ProvisionalRoute {
     }
 }
 
+/// What this node keeps about the candidate routes Route Reports offered
+/// toward one peer: the best one in its lifetime, and the suppressions a
+/// failed or spent one left (UEP-0016 § Trust). See
+/// [`PeerRegistry::offer_candidate_route`].
+#[cfg(feature = "route-report-candidates")]
+#[derive(Clone, Debug)]
+struct CandidateRoute {
+    peer: PeerId,
+    /// The path, nearest repeater first, and empty for a peer heard
+    /// directly. `None` once dropped, while a suppression may still be in
+    /// force.
+    route: Option<Vec<RepeaterHint, { CachedRoute::MAX_HINTS }>>,
+    /// How the path scored on what the report measured.
+    score: i16,
+    /// When the report that offered it arrived.
+    offered_ms: u64,
+    /// Until when the peer takes no candidate: a send along one failed.
+    suppressed_until_ms: u64,
+    /// Until when no further Route Retry follows a candidate.
+    retry_spent_until_ms: u64,
+}
+
+#[cfg(feature = "route-report-candidates")]
+impl CandidateRoute {
+    fn live_route(&self, now_ms: u64) -> Option<&[RepeaterHint]> {
+        self.route
+            .as_deref()
+            .filter(|_| now_ms.saturating_sub(self.offered_ms) < CANDIDATE_ROUTE_LIFETIME_MS)
+    }
+
+    /// Whether a suppression is in force, which keeps the entry from being
+    /// given up to another peer's.
+    fn restrained(&self, now_ms: u64) -> bool {
+        now_ms < self.suppressed_until_ms || now_ms < self.retry_spent_until_ms
+    }
+}
+
 /// Outcome of inserting or updating an auto-learned peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoPeerUpdate {
@@ -563,6 +618,9 @@ pub struct PeerRegistry<const N: usize, const H: usize = 0> {
     /// Kept beside the peer table, as holds are, so that no entry pays for
     /// a route only a few peers ever have.
     provisional: Vec<ProvisionalRoute, PROVISIONAL_ROUTES>,
+    /// Kept beside the peer table for the same reason.
+    #[cfg(feature = "route-report-candidates")]
+    candidates: Vec<CandidateRoute, CANDIDATE_ROUTES>,
     next_route_revision: u64,
 }
 
@@ -581,6 +639,8 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
             peers: Vec::new(),
             holds: Vec::new(),
             provisional: Vec::new(),
+            #[cfg(feature = "route-report-candidates")]
+            candidates: Vec::new(),
             next_route_revision: 0,
         }
     }
@@ -799,8 +859,7 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
         };
 
         let evicted_key = self.peers[index].public_key;
-        self.drop_hold(PeerId(index as u8));
-        self.forget_provisional(PeerId(index as u8));
+        self.forget_side_state(PeerId(index as u8));
         self.peers[index] = entry;
         Ok(AutoPeerUpdate {
             peer_id: PeerId(index as u8),
@@ -837,8 +896,7 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
         let last = self.peers.len() - 1;
         let removed = self.peers.swap_remove(index);
         let moved = (index != last).then_some((PeerId(last as u8), id));
-        self.drop_hold(id);
-        self.forget_provisional(id);
+        self.forget_side_state(id);
         if let Some((old, new)) = moved {
             for (held, _) in self.holds.iter_mut().filter(|(held, _)| *held == old) {
                 *held = new;
@@ -850,11 +908,28 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
             {
                 entry.peer = new;
             }
+            #[cfg(feature = "route-report-candidates")]
+            for entry in self.candidates.iter_mut().filter(|entry| entry.peer == old) {
+                entry.peer = new;
+            }
         }
         Some(PeerRemoval {
             removed_key: removed.public_key,
             moved,
         })
+    }
+
+    /// Forget the hold, provisional route, and candidate route kept beside
+    /// `id`, whose slot is leaving the registry.
+    #[inline(never)]
+    fn forget_side_state(&mut self, id: PeerId) {
+        self.drop_hold(id);
+        self.forget_provisional(id);
+        // A peer has at most one candidate (`offer_candidate_route`).
+        #[cfg(feature = "route-report-candidates")]
+        if let Some(index) = self.candidates.iter().position(|entry| entry.peer == id) {
+            self.candidates.remove(index);
+        }
     }
 
     fn next_revision(&mut self) -> u64 {
@@ -1249,6 +1324,171 @@ impl<const N: usize, const H: usize> PeerRegistry<N, H> {
         }
     }
 
+    /// A candidate route to `key` that may carry a Route Retry at `now_ms`
+    /// (UEP-0016 § Further Retries): within its lifetime, with candidates
+    /// not suppressed for the peer, different from `followed`, the route
+    /// the send's latest attempt followed, and from the peer's route and
+    /// the one that last failed, and not beginning with
+    /// `unheard_first_hop`, the first hop of a failed attempt that was
+    /// never heard carrying it. A peer gets at most one candidate-route
+    /// retry per [`CANDIDATE_ROUTE_SUPPRESSION_MS`]
+    /// ([`Self::spend_candidate_retry`]).
+    pub(crate) fn route_retry_candidate(
+        &self,
+        key: &PublicKey,
+        followed: Option<&[RepeaterHint]>,
+        unheard_first_hop: Option<RepeaterHint>,
+        now_ms: u64,
+    ) -> Option<&[RepeaterHint]> {
+        #[cfg(feature = "route-report-candidates")]
+        {
+            let (id, peer) = self.lookup_by_key(key)?;
+            let entry = self.candidates.iter().find(|entry| entry.peer == id)?;
+            if entry.restrained(now_ms) {
+                return None;
+            }
+            let route = entry.live_route(now_ms)?;
+            let names = |cached: &CachedRoute| match cached {
+                CachedRoute::Source(hints) => hints.as_slice() == route,
+                CachedRoute::Direct => route.is_empty(),
+                CachedRoute::Flood { .. } => false,
+            };
+            let followed_before = followed == Some(route)
+                || peer.route.as_ref().is_some_and(names)
+                || peer
+                    .failed_route
+                    .as_ref()
+                    .is_some_and(|(failed, _)| names(failed));
+            if followed_before
+                || (unheard_first_hop.is_some() && route.first() == unheard_first_hop.as_ref())
+            {
+                return None;
+            }
+            Some(route)
+        }
+        #[cfg(not(feature = "route-report-candidates"))]
+        {
+            let _ = (key, followed, unheard_first_hop, now_ms);
+            None
+        }
+    }
+
+    /// Keep `route`, which a Route Report that teaches nothing offered
+    /// toward `id`, as a candidate route, scored `score` on what the report
+    /// measured (UEP-0016 § Trust).
+    ///
+    /// A candidate is never `id`'s route, puts no route in doubt, and
+    /// touches nothing held about one; only a Route Retry follows it
+    /// ([`Self::route_retry_candidate`]). Each peer keeps its best candidate
+    /// within [`CANDIDATE_ROUTE_LIFETIME_MS`], and none while a failure
+    /// suppresses them. With every entry in use, a new peer's candidate
+    /// takes the place of an entry with no live route, or else of the
+    /// oldest; an entry under a suppression is never given up, which is
+    /// what bounds a forger to one failed send per peer per
+    /// [`CANDIDATE_ROUTE_SUPPRESSION_MS`].
+    #[cfg(feature = "route-report-requester")]
+    pub(crate) fn offer_candidate_route(
+        &mut self,
+        id: PeerId,
+        route: Vec<RepeaterHint, { CachedRoute::MAX_HINTS }>,
+        score: i16,
+        now_ms: u64,
+    ) {
+        #[cfg(feature = "route-report-candidates")]
+        {
+            let index = match self.candidates.iter().position(|entry| entry.peer == id) {
+                Some(index) => {
+                    let entry = &self.candidates[index];
+                    if now_ms < entry.suppressed_until_ms
+                        || entry
+                            .live_route(now_ms)
+                            .is_some_and(|kept| kept != route.as_slice() && entry.score >= score)
+                    {
+                        return;
+                    }
+                    index
+                }
+                None => {
+                    let entry = CandidateRoute {
+                        peer: id,
+                        route: None,
+                        score,
+                        offered_ms: now_ms,
+                        suppressed_until_ms: 0,
+                        retry_spent_until_ms: 0,
+                    };
+                    match self.candidates.push(entry) {
+                        Ok(()) => self.candidates.len() - 1,
+                        Err(entry) => {
+                            let Some((index, _)) = self
+                                .candidates
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, entry)| !entry.restrained(now_ms))
+                                .min_by_key(|(_, entry)| {
+                                    (entry.live_route(now_ms).is_some(), entry.offered_ms)
+                                })
+                            else {
+                                return;
+                            };
+                            self.candidates[index] = entry;
+                            index
+                        }
+                    }
+                }
+            };
+            let entry = &mut self.candidates[index];
+            entry.route = Some(route);
+            entry.score = score;
+            entry.offered_ms = now_ms;
+        }
+        #[cfg(not(feature = "route-report-candidates"))]
+        let _ = (id, route, score, now_ms);
+    }
+
+    /// A Route Retry to `key` just followed its candidate route: no further
+    /// one follows a candidate for [`CANDIDATE_ROUTE_SUPPRESSION_MS`].
+    pub(crate) fn spend_candidate_retry(&mut self, key: &PublicKey, now_ms: u64) {
+        #[cfg(feature = "route-report-candidates")]
+        if let Some(entry) = self.candidate_entry(key) {
+            entry.retry_spent_until_ms = now_ms.saturating_add(CANDIDATE_ROUTE_SUPPRESSION_MS);
+        }
+        #[cfg(not(feature = "route-report-candidates"))]
+        let _ = (key, now_ms);
+    }
+
+    /// A send along `key`'s candidate route went unacknowledged: drop every
+    /// candidate for the peer, and take none for
+    /// [`CANDIDATE_ROUTE_SUPPRESSION_MS`]. The entry was restrained when the
+    /// retry spent it, so it is still here.
+    pub(crate) fn fail_candidate_route(&mut self, key: &PublicKey, now_ms: u64) {
+        #[cfg(feature = "route-report-candidates")]
+        if let Some(entry) = self.candidate_entry(key) {
+            entry.route = None;
+            entry.suppressed_until_ms = now_ms.saturating_add(CANDIDATE_ROUTE_SUPPRESSION_MS);
+        }
+        #[cfg(not(feature = "route-report-candidates"))]
+        let _ = (key, now_ms);
+    }
+
+    #[cfg(feature = "route-report-candidates")]
+    fn candidate_entry(&mut self, key: &PublicKey) -> Option<&mut CandidateRoute> {
+        let (id, _) = self.lookup_by_key(key)?;
+        self.candidates.iter_mut().find(|entry| entry.peer == id)
+    }
+
+    /// Refresh how the last hop of `id`'s route was measured, when the
+    /// route's far end is `far`: a report heard the peer take this node's
+    /// packet from there.
+    #[cfg(feature = "route-report-requester")]
+    pub(crate) fn refresh_last_hop(&mut self, id: PeerId, far: FarHop, signal: HopSignal) {
+        if let Some(peer) = self.get_mut(id)
+            && peer.route.as_ref().and_then(CachedRoute::far_hop) == Some(far)
+        {
+            peer.route_last_hop = Some(signal);
+        }
+    }
+
     /// `id`'s entry, or room made for one by the policy
     /// [`hear_beacon`](Self::hear_beacon) describes, giving up a live route
     /// only when `evict_live`. `None` when there is no room.
@@ -1446,115 +1686,109 @@ impl<const N: usize> PeerCryptoMap<N> {
     }
 }
 
-/// Shared state for one multicast channel.
+/// Shared state for one group.
 #[derive(Clone)]
-pub struct ChannelState {
-    /// Raw channel key.
-    pub channel_key: ChannelKey,
-    /// Derived transport keys and identifier.
-    pub derived: DerivedChannelKeys,
+pub struct GroupState {
+    /// Raw group key.
+    pub group_key: GroupKey,
+    /// Derived transport keys, group hint, and group ID.
+    pub derived: DerivedGroupKeys,
 }
 
-/// Fixed-capacity channel table shared by the MAC coordinator.
+/// Fixed-capacity group table shared by the MAC coordinator.
 ///
 /// It keeps no replay state. An unsigned multicast proves only that its
-/// sender holds the channel's key, so nothing kept for the source it claims
+/// sender holds the group's key, so nothing kept for the source it claims
 /// may be judged against or moved by it: any other member could push that
 /// state forward and silence the claimed sender. Such a frame is judged by
 /// duplicate suppression alone, and a signed one by its signer's receive
 /// window.
 #[derive(Clone)]
-pub struct ChannelTable<const N: usize> {
-    channels: Vec<ChannelState, N>,
+pub struct GroupTable<const N: usize> {
+    groups: Vec<GroupState, N>,
 }
 
-impl<const N: usize> Default for ChannelTable<N> {
+impl<const N: usize> Default for GroupTable<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> ChannelTable<N> {
-    /// Create an empty channel table.
+impl<const N: usize> GroupTable<N> {
+    /// Create an empty group table.
     #[inline(always)]
     pub const fn new() -> Self {
-        Self {
-            channels: Vec::new(),
-        }
+        Self { groups: Vec::new() }
     }
 
-    /// Return the number of configured channels.
+    /// Return the number of configured groups.
     pub fn len(&self) -> usize {
-        self.channels.len()
+        self.groups.len()
     }
 
-    /// Return whether no channels are configured.
+    /// Return whether no groups are configured.
     pub fn is_empty(&self) -> bool {
-        self.channels.is_empty()
+        self.groups.is_empty()
     }
 
-    /// Iterate over channels whose derived identifier matches `id`, in the
-    /// order they were added. Distinct keys can share an identifier, so a
-    /// frame naming `id` is tried against each until one authenticates it.
-    pub fn lookup_by_id(&self, id: &ChannelId) -> impl Iterator<Item = &ChannelState> {
-        self.channels
+    /// Iterate over groups whose group hint matches `hint`, in the order
+    /// they were added. Distinct keys can share a hint, so a frame carrying
+    /// `hint` is tried against each until one authenticates it.
+    pub fn lookup_by_hint(&self, hint: &GroupHint) -> impl Iterator<Item = &GroupState> {
+        self.groups
             .iter()
-            .filter(move |channel| channel.derived.channel_id == *id)
+            .filter(move |group| group.derived.group_hint == *hint)
     }
 
-    /// The channel holding exactly this key.
-    pub fn lookup_by_key(&self, key: &ChannelKey) -> Option<&ChannelState> {
-        self.channels
-            .iter()
-            .find(|channel| channel.channel_key == *key)
+    /// The group holding exactly this key.
+    pub fn lookup_by_key(&self, key: &GroupKey) -> Option<&GroupState> {
+        self.groups.iter().find(|group| group.group_key == *key)
     }
 
-    /// Mutably borrow the channel holding exactly this key.
-    pub fn lookup_by_key_mut(&mut self, key: &ChannelKey) -> Option<&mut ChannelState> {
-        self.channels
-            .iter_mut()
-            .find(|channel| channel.channel_key == *key)
+    /// Mutably borrow the group holding exactly this key.
+    pub fn lookup_by_key_mut(&mut self, key: &GroupKey) -> Option<&mut GroupState> {
+        self.groups.iter_mut().find(|group| group.group_key == *key)
     }
 
-    /// Iterate over all channel states.
-    pub fn iter(&self) -> impl Iterator<Item = &ChannelState> {
-        self.channels.iter()
+    pub(crate) fn group_at(&self, index: usize) -> Option<&GroupState> {
+        self.groups.get(index)
     }
 
-    /// Mutably iterate over all channel states.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut ChannelState> {
-        self.channels.iter_mut()
+    /// Iterate over all group states.
+    pub fn iter(&self) -> impl Iterator<Item = &GroupState> {
+        self.groups.iter()
     }
 
-    /// Remove the channel holding this exact key. Returns whether a channel
+    /// Mutably iterate over all group states.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut GroupState> {
+        self.groups.iter_mut()
+    }
+
+    /// Remove the group holding this exact key. Returns whether a group
     /// was removed.
-    pub fn remove_by_key(&mut self, key: &ChannelKey) -> bool {
-        let Some(index) = self
-            .channels
-            .iter()
-            .position(|channel| channel.channel_key == *key)
-        else {
+    pub fn remove_by_key(&mut self, key: &GroupKey) -> bool {
+        let Some(index) = self.groups.iter().position(|group| group.group_key == *key) else {
             return false;
         };
-        self.channels.swap_remove(index);
+        self.groups.swap_remove(index);
         true
     }
 
-    /// Add a channel, or refresh the entry already holding this key. A
-    /// different key that derives the same identifier gets an entry of its
-    /// own: identifiers are two bytes and collide.
+    /// Add a group, or refresh the entry already holding this key. A
+    /// different key that derives the same group hint gets an entry of its
+    /// own: hints are two bytes and collide.
     pub fn try_add(
         &mut self,
-        key: ChannelKey,
-        derived: DerivedChannelKeys,
+        key: GroupKey,
+        derived: DerivedGroupKeys,
     ) -> Result<(), CapacityError> {
-        if let Some(channel) = self.lookup_by_key_mut(&key) {
-            channel.derived = derived;
+        if let Some(group) = self.lookup_by_key_mut(&key) {
+            group.derived = derived;
             return Ok(());
         }
-        self.channels
-            .push(ChannelState {
-                channel_key: key,
+        self.groups
+            .push(GroupState {
+                group_key: key,
                 derived,
             })
             .map_err(|_| CapacityError)

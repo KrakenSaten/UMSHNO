@@ -114,15 +114,15 @@ final class StagingRadioConnection: RadioDriverAdapter, RadioConnection, @unchec
     // Staging controls
     // ------------------------------------------------------------------
 
-    /// A staged peer says `body` to the phone, or with `onChannel` to the
-    /// staged named channel.
-    func stagedPeerSendsMessage(body: String, onChannel: Bool) async {
-        await control { try await $0.peerSays(body: body, onChannel: onChannel) }
+    /// A staged peer says `body` to the phone, or with `onGroup` to the
+    /// staged public group.
+    func stagedPeerSendsMessage(body: String, onGroup: Bool) async {
+        await control { try await $0.peerSays(body: body, onGroup: onGroup) }
     }
 
-    /// A staged peer says three things on the staged channel, the second
+    /// A staged peer says three things on the staged group, the second
     /// lost on the air.
-    func stagedPeerLosesChannelMessage(bodies: (String, String, String)) async {
+    func stagedPeerLosesGroupMessage(bodies: (String, String, String)) async {
         await control {
             try await $0.peerSaysLosingOne(first: bodies.0, lost: bodies.1, last: bodies.2)
         }
@@ -142,6 +142,15 @@ final class StagingRadioConnection: RadioDriverAdapter, RadioConnection, @unchec
     /// exchange once it lists it.
     func stagedPeerMeets(asking: Bool) async {
         await control { try await $0.peerOpensAddPeer(asking: asking) }
+    }
+
+    /// Both staged peers that can meet open Add Peer and ask the phone to
+    /// exchange, so two asks wait at once.
+    func stagedPeersBothAsk() async {
+        await control { air in
+            try await air.peerOpensAddPeer(asking: true)
+            try await air.secondPeerOpensAddPeer(asking: true)
+        }
     }
 
     /// Fail every transmission the staged radio makes, as a dead link would.

@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -30,7 +29,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voria.umsh.R
 import com.voria.umsh.app.Tags
 import com.voria.umsh.app.runtimeViewModel
-import com.voria.umsh.features.channels.ChannelKeyText
+import com.voria.umsh.features.groups.GroupKeyText
+import com.voria.umsh.designsystem.UmshBottomSheet
 
 /**
  * The import preview for an opened link that names no node
@@ -41,40 +41,40 @@ import com.voria.umsh.features.channels.ChannelKeyText
  * [link] is the link's text, and null when no sheet shows, and [opening]
  * which opening of it this is: the same link opened again starts over,
  * from the link and what is wrong with it; [onExit] takes a page, a
- * conversation or Your identity, and [onChannel] a link corrected into a
- * channel's; dismissing ([onDismiss]) returns to what was showing, nothing
+ * conversation or Your identity, and [onGroup] a link corrected into a
+ * group's; dismissing ([onDismiss]) returns to what was showing, nothing
  * stored.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LinkImportSheet(link: String?, opening: Long, onDismiss: () -> Unit, onExit: (AddPeerExit) -> Unit, onChannel: (String) -> Unit) {
+fun LinkImportSheet(link: String?, opening: Long, onDismiss: () -> Unit, onExit: (AddPeerExit) -> Unit, onGroup: (String) -> Unit) {
     // The shell's store: the sheet and its preview survive a rotation.
     val viewModel = runtimeViewModel(key = "link_import") { AddPeerViewModel(RuntimeImportHost(it)) }
     val problem by viewModel.problem.collectAsStateWithLifecycle()
     val preview by viewModel.preview.collectAsStateWithLifecycle()
     val exit by rememberUpdatedState(onExit)
     val dismiss by rememberUpdatedState(onDismiss)
-    val channel by rememberUpdatedState(onChannel)
+    val group by rememberUpdatedState(onGroup)
     LaunchedEffect(viewModel) {
         viewModel.exits.collect {
             exit(it)
             dismiss()
         }
     }
-    // Corrected into a channel link: a channel link's own way, Join channel in Settings.
+    // Corrected into a group link: a group link's own way, Join group in Settings.
     LaunchedEffect(viewModel) {
-        viewModel.channel.collect { opening ->
+        viewModel.group.collect { opening ->
             if (opening != null) {
-                viewModel.closeChannel()
+                viewModel.closeGroup()
                 dismiss()
-                channel(opening.input)
+                group(opening.input)
             }
         }
     }
     if (link == null) return
 
-    // A correction may be a channel invitation: its key stays out of saved state (§3.8).
-    var input by rememberSaveable(opening, stateSaver = ChannelKeyText.FieldSaver) { mutableStateOf(link) }
+    // A correction may be a group invitation: its key stays out of saved state (§3.8).
+    var input by rememberSaveable(opening, stateSaver = GroupKeyText.FieldSaver) { mutableStateOf(link) }
     // Read once per opening, not again after a rotation: the line describes
     // what the field held when it was last previewed.
     var read by rememberSaveable(opening) { mutableStateOf(false) }
@@ -96,7 +96,7 @@ fun LinkImportSheet(link: String?, opening: Long, onDismiss: () -> Unit, onExit:
         ImportPreviewSheet(shown, viewModel)
         return
     }
-    ModalBottomSheet(
+    UmshBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.testTag(Tags.LINK_IMPORT_SHEET),

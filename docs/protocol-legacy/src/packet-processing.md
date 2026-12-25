@@ -17,20 +17,20 @@ A packet enters this procedure however it reached the node. Most arrive off the 
 3. **Address matching**
    - If the packet is a broadcast, continue.
    - If the packet carries a destination hint that matches this node, continue.
-   - If the packet carries a channel hint matching a configured channel, continue.
+   - If the packet carries a group hint matching a configured group, continue.
    - Otherwise, stop.
 
    A node always attempts to handle a packet that matches its destination hint, even if the packet has remaining source-route hops. This differs from systems like MeshCore and allows two nodes that are suddenly in direct range of each other to recover quickly without waiting for the packet to traverse the full source route. A node acting as a repeater does not also forward such a packet: it is the destination, and the packet has arrived (see [Routing Invariants](repeater-operation.md#routing-invariants)).
 
-4. **Channel processing** (multicast and blind unicast)
+4. **Group processing** (multicast and group unicast)
 
-   4.1. If the packet is a blind unicast:
-      - Decrypt the source address using the channel's derived encryption key `K_enc`.
+   4.1. If the packet is a group unicast:
+      - Decrypt the source address using the group's derived encryption key `K_enc`.
       - If the source address is a hint (`S=0`), look up candidate public keys matching the hint. If no candidates exist, stop.
 
-   4.2. Attempt decryption and MIC verification for each candidate channel key.
-      - For blind unicast, this may require re-decrypting the source address for each candidate channel from step 4.1.
-      - If no candidate channel succeeds, stop.
+   4.2. Attempt decryption and MIC verification for each candidate group key.
+      - For group unicast, this may require re-decrypting the source address for each candidate group from step 4.1.
+      - If no candidate group succeeds, stop.
 
 5. **Unicast processing**
 
@@ -44,7 +44,7 @@ A packet enters this procedure however it reached the node. Most arrive off the 
 6. **Payload type and option validation**
    - If the payload type is not allowed for this packet type (see [Payload and Packet Type Compatibility](payload-format.md#payload-and-packet-type-compatibility)), drop.
    - If the packet carries a [delivery-critical](packet-options.md#forwarding-and-delivery-criticality) option this node does not recognize, or whose value it cannot interpret, drop it and count the drop. The packet is not accepted, delivered, or acknowledged.
-   - If the packet requests an ACK and the node has no room to hold its payload for whatever will consume it, it MAY decline the packet: drop it without acknowledging it and without touching replay state, so that a retransmission is judged as new once there is room. A duplicate of a packet already accepted is still handled as step 7 describes. An acknowledgment therefore never stands for a payload the node had to discard.
+   - If the packet requests an ACK and the node has no room to hold its payload for whatever will consume it, it MAY decline the packet: drop it without acknowledging it and without touching replay state, so that a retransmission is judged as new once there is room. It MAY likewise decline a packet that requests an ACK from a sender it does not accept. A duplicate of a packet already accepted is still handled as step 7 describes. An acknowledgment therefore never stands for a payload the node had to discard.
 
 7. **Replay and Ack Processing**
    - If the packet carries a [frame signature](security.md#frame-signatures), verify it. A packet whose signature verifies is judged by the [signed-frame counter rules](security.md#signed-frame-counters); one whose signature does not verify continues as an unsigned packet.

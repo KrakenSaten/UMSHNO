@@ -23,6 +23,8 @@ node = [
     "umsh-ulcp-admin/display",
     "umsh-ulcp-admin/keyboard",
     "dep:umsh-node",
+    # A ping asks how it went out, and the answer's Route Report says.
+    "umsh-node/route-report-requester",
     "dep:umsh-mac",
     "dep:umsh-uri",
     "dep:embassy-sync",
@@ -40,9 +42,15 @@ sound = ["node", "umsh-ulcp-admin/sound"]
 # `PROP_KEYBOARD_REPEAT_INTERVAL`). The device's session serves them with
 # `umsh-ulcp-runtime/key-repeat`.
 key-repeat = ["node", "umsh-ulcp-admin/key-repeat"]
+# PIN-protected limits on the device's own interface (`CAP_LIMITS`): the
+# level, the PIN and the administrators read and written as settings, the
+# PIN entered in process, and only saved peers reached while the limits
+# cover them. The device's session serves them with
+# `umsh-ulcp-runtime/limits`.
+limits = ["node", "umsh-ulcp-admin/limits", "umsh-ux-communicator/limits"]
 # `FlashMapStore`: the store kept in a `sequential-storage` map on flash.
 flash = ["dep:sequential-storage", "dep:embedded-storage-async"]
-# `ChannelCrypto::software`: the node's channel derivations on the software
+# `GroupCrypto::software`: the node's group derivations on the software
 # crypto back end.
 software-crypto = [
     "node",
@@ -69,15 +77,17 @@ sequential-storage = { version = "7.2", default-features = false, features = ["a
 embedded-storage-async = { version = "0.4.1", optional = true }
 
 [dev-dependencies]
-umsh-communicator = { path = ".", features = ["software-crypto", "flash"] }
-# The node's settings are tried against the soft device's real session.
-umsh-ulcp-device = { path = "../umsh-ulcp-device" }
+umsh-communicator = { path = ".", features = ["software-crypto", "flash", "limits"] }
+# The node's settings are tried against the soft device's real session,
+# with what a communicator's device has.
+umsh-ulcp-device = { path = "../umsh-ulcp-device", features = ["communicator", "limits"] }
 umsh-ulcp-simdev = { path = "../umsh-ulcp-simdev" }
-# A channel's frames are built as the MAC hands them over, from what a
+# A group's frames are built as the MAC hands them over, from what a
 # peer's own chat session composes.
 umsh-text = { path = "../umsh-text" }
 umsh-crypto = { path = "../umsh-crypto" }
-umsh-mac = { path = "../umsh-mac" }
+# Sender admission, as the device node installs it.
+umsh-mac = { path = "../umsh-mac", features = ["sender-admission"] }
 # Two communicators over a real MAC on a simulated link.
 umsh = { path = "../../umsh", default-features = false, features = ["std", "software-crypto", "tokio-support"] }
 umsh-sync = { path = "../umsh-sync" }

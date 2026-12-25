@@ -120,17 +120,6 @@ impl<M: MacBackend> Host<M> {
             .map(|(_, node)| node.clone())
     }
 
-    #[cfg(feature = "software-crypto")]
-    fn route_node(&self, identity_id: LocalIdentityId) -> Option<LocalNode<M>> {
-        if let Some(node) = self.node(identity_id) {
-            return Some(node);
-        }
-        self.nodes
-            .iter()
-            .find(|(_, node)| node.owns_ephemeral_identity(identity_id))
-            .map(|(_, node)| node.clone())
-    }
-
     /// Drive the shared MAC until one wake cycle completes.
     ///
     /// This is a single wake-driven step, not a non-blocking poll. It waits until the MAC has
@@ -144,38 +133,29 @@ impl<M: MacBackend> Host<M> {
         // what it delivers by: each frame carries the time the MAC received
         // it, and this stands in only for a backend that stamps none.
         let wait_began_ms = self.mac.now_ms().await;
-        let pending_pfs = Rc::new(RefCell::new(Vec::<PfsCommand>::new()));
-        let pending_pfs_ref = pending_pfs.clone();
-        let pending_identity = Rc::new(RefCell::new(
-            Vec::<(LocalNode<M>, IdentityResponsePlan)>::new(),
-        ));
-        let pending_identity_ref = pending_identity.clone();
-        let pending_peer_repeaters = Rc::new(RefCell::new(Vec::<PeerRepeaterRequest<M>>::new()));
-        let pending_peer_repeaters_ref = pending_peer_repeaters.clone();
-        let pending_mobility = Rc::new(RefCell::new(Vec::<(umsh_core::PublicKey, bool)>::new()));
-        let pending_mobility_ref = pending_mobility.clone();
+        // The queues and the fields the event closure reads are borrowed,
+        // not shared: they are disjoint from `self.mac`, which drives it.
+        let mut pending_pfs: Deferred<PfsCommand> = Vec::new();
+        let mut pending_identity: Deferred<(&LocalNode<M>, IdentityResponsePlan)> = Vec::new();
+        let mut pending_peer_repeaters: Deferred<PeerRepeaterRequest<'_, M>> = Vec::new();
+        let mut pending_mobility: Deferred<(umsh_core::PublicKey, bool)> = Vec::new();
         #[cfg(feature = "software-crypto")]
-        let undelivered_pfs = Rc::new(RefCell::new(Vec::<(LocalNode<M>, PublicKey)>::new()));
-        #[cfg(feature = "software-crypto")]
-        let undelivered_pfs_ref = undelivered_pfs.clone();
+        let mut undelivered_pfs: Deferred<(&LocalNode<M>, PublicKey)> = Vec::new();
         // Traffic for a retired session, answered once the event is done.
-        let retired_heard = Rc::new(RefCell::new(
-            Vec::<(LocalNode<M>, umsh_core::PublicKey)>::new(),
-        ));
-        let retired_heard_ref = retired_heard.clone();
-        let dispatcher = self.dispatcher.clone();
-        let nodes = self.nodes.clone();
+        let mut retired_heard: Deferred<(&LocalNode<M>, umsh_core::PublicKey)> = Vec::new();
+        let dispatcher = &self.dispatcher;
+        let nodes = &self.nodes;
         self.mac
-            .next_event(move |identity_id, event| {
+            .next_event(|identity_id, event| {
                 dispatcher
                     .borrow_mut()
                     .dispatch_ticket_state(identity_id, &event);
-                let Some(node) = route_node(&nodes, identity_id) else {
+                let Some(node) = route_node(nodes, identity_id) else {
                     return;
                 };
                 match event {
                     umsh_mac::MacEventRef::Received(packet) => {
-                        if !meet_admits(&node, identity_id, &packet) {
+                        if !meet_admits(node, identity_id, &packet) {
                             return;
                         }
                         // A frame under a session this node answered is the
@@ -211,13 +191,13 @@ impl<M: MacBackend> Host<M> {
                             }
                         } else if let Some(from) = packet.from_key() {
                             dispatch_payload_callbacks(
-                                &node,
+                                node,
                                 &packet,
                                 from,
-                                &pending_pfs_ref,
-                                &pending_identity_ref,
-                                &pending_peer_repeaters_ref,
-                                &pending_mobility_ref,
+                                &mut pending_pfs,
+                                &mut pending_identity,
+                                &mut pending_peer_repeaters,
+                                &mut pending_mobility,
                                 packet.received_at_ms().unwrap_or(wait_began_ms),
                             );
                         }
@@ -225,10 +205,14 @@ impl<M: MacBackend> Host<M> {
                     umsh_mac::MacEventRef::AckReceived {
                         peer,
                         receipt,
-                        via_route_retry,
+                        route_retry,
+                        flooded,
+                        #[cfg(feature = "route-report-requester")]
+                        report,
                         rx,
                         hop_count,
                         trace,
+                        ..
                     } => {
                         let token = crate::SendToken::new(identity_id, receipt);
                         #[cfg(feature = "software-crypto")]
@@ -247,9 +231,14 @@ impl<M: MacBackend> Host<M> {
                             token,
                             rx.received_at_ms().unwrap_or(wait_began_ms),
                             &rx,
-                            hop_count,
-                            trace,
-                            via_route_retry,
+                            crate::node::PingAnswer {
+                                hop_count,
+                                trace,
+                                route_retry,
+                                flooded,
+                                #[cfg(feature = "route-report-requester")]
+                                report,
+                            },
                         );
                         if !pong {
                             node.dispatch_ack_received(peer, token);
@@ -261,9 +250,7 @@ impl<M: MacBackend> Host<M> {
                         {
                             node.settle_pfs_close(token, false);
                             if let Some(session) = node.note_pfs_delivery(identity_id, false) {
-                                undelivered_pfs_ref
-                                    .borrow_mut()
-                                    .push((node.clone(), session));
+                                undelivered_pfs.push((node, session));
                             }
                         }
                         // Likewise a ping the MAC gave up on is a ping
@@ -287,6 +274,9 @@ impl<M: MacBackend> Host<M> {
                         node.dispatch_transmitted(wire_bytes);
                     }
                     umsh_mac::MacEventRef::Forwarded { .. } => {}
+                    // The MAC has already taken what it says about the way
+                    // to the peer; it completes nothing here.
+                    umsh_mac::MacEventRef::RouteReportReceived { .. } => {}
                     // Ticket resolution (failed + finished) is handled by
                     // dispatch_ticket_state above; there is no peer to
                     // notify since the frame never aired.
@@ -302,7 +292,7 @@ impl<M: MacBackend> Host<M> {
                     }
                     umsh_mac::MacEventRef::TxAbandoned { receipt: None, .. } => {}
                     umsh_mac::MacEventRef::RetiredAddressHeard { address } => {
-                        retired_heard_ref.borrow_mut().push((node, address));
+                        retired_heard.push((node, address));
                     }
                 }
             })
@@ -328,59 +318,48 @@ impl<M: MacBackend> Host<M> {
             })
             .await;
 
-        let queued: Vec<PfsCommand> = pending_pfs.borrow_mut().drain(..).collect();
         // Forward secrecy needs the software crypto back end; without it, a
         // peer's request goes unanswered.
         #[cfg(feature = "software-crypto")]
-        for (identity_id, from, carriage, command) in queued {
+        for (identity_id, from, carriage, command) in pending_pfs {
             self.handle_pfs_command(identity_id, from, carriage, command)
                 .await;
         }
         #[cfg(not(feature = "software-crypto"))]
-        drop(queued);
+        drop(pending_pfs);
 
         // Sessions whose sends kept going undelivered: the peer most
         // likely no longer holds its half.
         #[cfg(feature = "software-crypto")]
         {
-            let undelivered: Vec<(LocalNode<M>, PublicKey)> =
-                undelivered_pfs.borrow_mut().drain(..).collect();
-            for (node, session) in undelivered {
+            for (node, session) in undelivered_pfs {
                 if let Some(peer) = node
                     .end_undelivered_pfs(&session, &self.pfs_control_options)
                     .await
                 {
-                    node.dispatch_pfs_ended(peer);
+                    node.dispatch_pfs_ended(peer, crate::node::PfsEndReason::Undelivered);
                 }
             }
         }
 
-        let heard: Vec<(LocalNode<M>, umsh_core::PublicKey)> =
-            retired_heard.borrow_mut().drain(..).collect();
         #[cfg(feature = "software-crypto")]
-        for (node, address) in heard {
+        for (node, address) in retired_heard {
             node.close_retired_pfs(&address, &self.pfs_control_options)
                 .await;
         }
         #[cfg(not(feature = "software-crypto"))]
-        drop(heard);
+        drop(retired_heard);
 
-        let identity_replies: Vec<(LocalNode<M>, IdentityResponsePlan)> =
-            pending_identity.borrow_mut().drain(..).collect();
-        for (node, plan) in identity_replies {
+        for (node, plan) in pending_identity {
             node.send_identity_response(plan).await;
         }
 
-        let peer_repeater_requests: Vec<PeerRepeaterRequest<M>> =
-            pending_peer_repeaters.borrow_mut().drain(..).collect();
-        for (node, from, channel, request, hops) in peer_repeater_requests {
-            node.answer_peer_repeaters_request(from, channel, &request, hops)
+        for (node, from, group, request, hops) in pending_peer_repeaters {
+            node.answer_peer_repeaters_request(from, group, &request, hops)
                 .await;
         }
 
-        let mobility: Vec<(umsh_core::PublicKey, bool)> =
-            pending_mobility.borrow_mut().drain(..).collect();
-        for (peer, mobile) in mobility {
+        for (peer, mobile) in pending_mobility {
             self.mac.set_peer_mobile(&peer, mobile).await;
         }
 
@@ -446,13 +425,13 @@ impl<M: MacBackend> Host<M> {
 
     #[cfg(feature = "software-crypto")]
     async fn handle_pfs_command(
-        &mut self,
+        &self,
         identity_id: LocalIdentityId,
         from: PublicKey,
         carriage: PfsCarriage,
         command: OwnedMacCommand,
     ) {
-        let Some(node) = self.route_node(identity_id) else {
+        let Some(node) = route_node(&self.nodes, identity_id) else {
             return;
         };
 
@@ -461,7 +440,7 @@ impl<M: MacBackend> Host<M> {
             .await
         {
             Ok(Some(PfsLifecycle::Established(peer))) => node.dispatch_pfs_established(peer),
-            Ok(Some(PfsLifecycle::Ended(peer))) => node.dispatch_pfs_ended(peer),
+            Ok(Some(PfsLifecycle::Ended(peer, reason))) => node.dispatch_pfs_ended(peer, reason),
             Ok(Some(PfsLifecycle::Answered(_)) | None) => {}
             // Previously the error was dropped here, so a failed negotiation
             // (e.g. no ephemeral identity slot) left both sides silently stuck.
@@ -480,13 +459,13 @@ async fn service_node_timeouts<M: MacBackend>(
     for (_, node) in nodes {
         if let Ok(expired) = node.expire_pfs_sessions().await {
             for peer in expired {
-                node.dispatch_pfs_ended(peer);
+                node.dispatch_pfs_ended(peer, crate::node::PfsEndReason::Expired);
             }
         }
         // A retired session whose peer acknowledged its close has ended at
         // both ends; one past its lifetime just goes.
         for peer in node.settle_retired_pfs().await {
-            node.dispatch_pfs_ended(peer);
+            node.dispatch_pfs_ended(peer, crate::node::PfsEndReason::Retired);
         }
         // Abandon sent PFS requests that were never answered, so the
         // requester reports a timeout instead of sitting in `Requested`.
@@ -500,18 +479,18 @@ async fn service_node_timeouts<M: MacBackend>(
 fn route_node<M: MacBackend>(
     nodes: &[(LocalIdentityId, LocalNode<M>)],
     identity_id: LocalIdentityId,
-) -> Option<LocalNode<M>> {
+) -> Option<&LocalNode<M>> {
     let node = nodes
         .iter()
         .find(|(id, _)| *id == identity_id)
-        .map(|(_, node)| node.clone());
+        .map(|(_, node)| node);
     // An ephemeral identity answers for the node that made it.
     #[cfg(feature = "software-crypto")]
     let node = node.or_else(|| {
         nodes
             .iter()
             .find(|(_, node)| node.owns_ephemeral_identity(identity_id))
-            .map(|(_, node)| node.clone())
+            .map(|(_, node)| node)
     });
     node
 }
@@ -557,8 +536,8 @@ fn meet_admits<M: MacBackend>(
 }
 
 /// Whether an identity payload's claims are its sender's own: a signature
-/// that verifies, or none on a frame whose sender authenticated. A channel
-/// MIC alone never vouches for them: any member of the channel could have
+/// that verifies, or none on a frame whose sender authenticated. A group
+/// MIC alone never vouches for them: any member of the group could have
 /// written the payload.
 #[cfg(feature = "software-crypto")]
 pub fn identity_is_trustworthy(
@@ -650,23 +629,23 @@ impl IdentityUpdate {
 /// module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PfsCarriage {
-    /// The channel a blind unicast arrived on: an answer follows it back.
-    pub(crate) channel: Option<umsh_core::ChannelKey>,
+    /// The group a group unicast arrived on: an answer follows it back.
+    pub(crate) group: Option<umsh_core::GroupKey>,
     /// The frame counter it was sent under.
     pub(crate) counter: Option<u32>,
 }
 
 /// Work a pump cycle's synchronous dispatch leaves for after it returns.
-type Deferred<T> = Rc<RefCell<Vec<T>>>;
+type Deferred<T> = Vec<T>;
 /// A MAC command answered by the PFS machinery: identity, sender, how it
 /// arrived, and the command.
 type PfsCommand = (LocalIdentityId, PublicKey, PfsCarriage, OwnedMacCommand);
-/// A Peer Repeaters Request to answer: the node asked, who asked, the channel
+/// A Peer Repeaters Request to answer: the node asked, who asked, the group
 /// it arrived on, the request's body, and how many radio links it crossed.
-type PeerRepeaterRequest<M> = (
-    LocalNode<M>,
+type PeerRepeaterRequest<'a, M> = (
+    &'a LocalNode<M>,
     umsh_core::PublicKey,
-    Option<umsh_core::ChannelKey>,
+    Option<umsh_core::GroupKey>,
     Vec<u8>,
     Option<u8>,
 );
@@ -675,14 +654,14 @@ type PeerRepeaterRequest<M> = (
     clippy::too_many_arguments,
     reason = "the deferred-work queues of one pump cycle"
 )]
-fn dispatch_payload_callbacks<M: MacBackend>(
-    node: &LocalNode<M>,
+fn dispatch_payload_callbacks<'a, M: MacBackend>(
+    node: &'a LocalNode<M>,
     packet: &ReceivedPacketRef<'_>,
     from: umsh_core::PublicKey,
-    pending_pfs: &Deferred<PfsCommand>,
-    pending_identity: &Deferred<(LocalNode<M>, IdentityResponsePlan)>,
-    pending_peer_repeaters: &Deferred<PeerRepeaterRequest<M>>,
-    pending_mobility: &Deferred<(umsh_core::PublicKey, bool)>,
+    pending_pfs: &mut Deferred<PfsCommand>,
+    pending_identity: &mut Deferred<(&'a LocalNode<M>, IdentityResponsePlan)>,
+    pending_peer_repeaters: &mut Deferred<PeerRepeaterRequest<'a, M>>,
+    pending_mobility: &mut Deferred<(umsh_core::PublicKey, bool)>,
     received_at_ms: u64,
 ) {
     if packet.payload_type() == PayloadType::NodeIdentity {
@@ -698,7 +677,7 @@ fn dispatch_payload_callbacks<M: MacBackend>(
                 .capabilities
                 .contains(crate::NodeCapabilities::MOBILE);
             if trusted && (mobile || update == IdentityUpdate::Replace) {
-                pending_mobility.borrow_mut().push((from, mobile));
+                pending_mobility.push((from, mobile));
             }
             // Recorded before the callback so an observer that asks for the
             // peer-repeater listing from inside it sees this identity in it.
@@ -726,7 +705,7 @@ fn dispatch_payload_callbacks<M: MacBackend>(
         // before observers see it.
         let addressed_to_one_node = matches!(
             packet.packet_family(),
-            umsh_mac::PacketFamily::Unicast | umsh_mac::PacketFamily::BlindUnicast
+            umsh_mac::PacketFamily::Unicast | umsh_mac::PacketFamily::GroupUnicast
         );
         if !addressed_to_one_node
             && !matches!(command, mac_command::MacCommand::IdentityRequest { .. })
@@ -734,11 +713,11 @@ fn dispatch_payload_callbacks<M: MacBackend>(
             return;
         }
         // The carriage this request arrived on, which is the carriage its
-        // response owes it back. `Some` only for a blind unicast: a plain
+        // response owes it back. `Some` only for a group unicast: a plain
         // unicast is answered in kind, and the identity responder decides
         // for itself how to answer a multicast or broadcast solicitation.
-        let reply_channel = matches!(packet.packet_family(), umsh_mac::PacketFamily::BlindUnicast)
-            .then(|| packet.channel().map(|c| *c.key))
+        let reply_group = matches!(packet.packet_family(), umsh_mac::PacketFamily::GroupUnicast)
+            .then(|| packet.group().map(|info| *info.key))
             .flatten();
         // Match borrowed variants before converting to owned.
         // Identity Request: let the built-in responder (if enabled) build a
@@ -748,7 +727,7 @@ fn dispatch_payload_callbacks<M: MacBackend>(
             && let Some(plan) =
                 node.evaluate_identity_request(packet, from, options, received_at_ms)
         {
-            pending_identity.borrow_mut().push((node.clone(), plan));
+            pending_identity.push((node, plan));
         }
         // Peer Repeaters Request: the answer needs the MAC's transmitter
         // observations, which only an async borrow reaches, so it is
@@ -756,10 +735,10 @@ fn dispatch_payload_callbacks<M: MacBackend>(
         if let mac_command::MacCommand::PeerRepeatersRequest { options } = command
             && node.answers_peer_repeaters_request(&from)
         {
-            pending_peer_repeaters.borrow_mut().push((
-                node.clone(),
+            pending_peer_repeaters.push((
+                node,
                 from,
-                reply_channel,
+                reply_group,
                 Vec::from(options),
                 packet.hop_count(),
             ));
@@ -773,12 +752,10 @@ fn dispatch_payload_callbacks<M: MacBackend>(
                 | OwnedMacCommand::EndPfsSession
         ) {
             let carriage = PfsCarriage {
-                channel: reply_channel,
+                group: reply_group,
                 counter: packet.header().sec_info.map(|info| info.frame_counter),
             };
-            pending_pfs
-                .borrow_mut()
-                .push((node.identity_id(), from, carriage, owned));
+            pending_pfs.push((node.identity_id(), from, carriage, owned));
         }
     }
 }
@@ -789,16 +766,16 @@ mod tests {
     use alloc::vec::Vec;
 
     use umsh_core::{
-        ChannelId, ChannelKey, Fcf, PacketHeader, PacketType, ParsedOptions, PayloadType, PublicKey,
+        Fcf, GroupHint, GroupKey, PacketHeader, PacketType, ParsedOptions, PayloadType, PublicKey,
     };
 
     use super::{IdentityUpdate, identity_heard_directly, identity_is_trustworthy};
     use crate::identity::tests::signed_payload;
     use crate::location::NodeLocation;
-    use crate::receive::{ChannelInfoRef, ReceivedPacketRef, RxAcceptance, SignatureStatus};
+    use crate::receive::{GroupInfoRef, ReceivedPacketRef, RxAcceptance, SignatureStatus};
     use crate::{NodeCapabilities, NodeIdentityPayload, NodeRole, PeerRepeaterTable};
 
-    const CHANNEL: ChannelKey = ChannelKey([0x5A; 32]);
+    const GROUP: GroupKey = GroupKey([0x5A; 32]);
 
     /// A frame of `packet_type` from `from` carrying the identity
     /// `payload`, as the MAC would deliver it: a unicast or multicast MIC
@@ -814,13 +791,13 @@ mod tests {
         bytes.extend_from_slice(payload);
         let wire: &'static [u8] = alloc::boxed::Box::leak(bytes.into_boxed_slice());
         let multicast = packet_type == PacketType::Multicast;
-        let channel_id = ChannelId([0x12, 0x34]);
+        let group_hint = GroupHint([0x12, 0x34]);
         let header = PacketHeader {
             fcf: Fcf::new(packet_type, true, false),
             options_range: 0..0,
             flood_hops: None,
             dst: None,
-            channel: multicast.then_some(channel_id),
+            group: multicast.then_some(group_hint),
             source: umsh_core::SourceAddrRef::Hint(from.hint()),
             sec_info: None,
             signature: None,
@@ -836,9 +813,9 @@ mod tests {
             Some(from),
             Some(from.hint()),
             packet_type != PacketType::Broadcast,
-            multicast.then_some(ChannelInfoRef {
-                id: channel_id,
-                key: &CHANNEL,
+            multicast.then_some(GroupInfoRef {
+                hint: group_hint,
+                key: &GROUP,
             }),
             umsh_mac::RxMetadata::default(),
         )
@@ -937,21 +914,21 @@ mod tests {
         let payload = repeater(Some("Ridge"), None);
         let advert = signed_advert(PEER, &payload, RxAcceptance::Advanced);
         assert!(trusted(&advert, &PEER));
-        let on_channel = identity_frame(
+        let on_group = identity_frame(
             PacketType::Multicast,
             PEER,
             &payload,
             SignatureStatus::Verified,
             Some(RxAcceptance::FirstContact),
         );
-        assert!(trusted(&on_channel, &PEER));
+        assert!(trusted(&on_group, &PEER));
     }
 
-    /// A channel MIC proves only that the sender holds the channel key, so
-    /// a channel-borne identity whose frame signature is missing or failed
+    /// A group MIC proves only that the sender holds the group key, so
+    /// a group-borne identity whose frame signature is missing or failed
     /// could have been written by any member.
     #[test]
-    fn a_channel_borne_identity_needs_its_frame_signature() {
+    fn a_group_borne_identity_needs_its_frame_signature() {
         let payload = repeater(Some("Ridge"), None);
         for signature in [SignatureStatus::Unsigned, SignatureStatus::NotVerified] {
             let frame = identity_frame(PacketType::Multicast, PEER, &payload, signature, None);
@@ -973,7 +950,7 @@ mod tests {
     #[test]
     fn an_identity_response_is_trusted_on_its_pairwise_mic() {
         let payload = repeater(Some("Ridge"), None);
-        for packet_type in [PacketType::Unicast, PacketType::BlindUnicast] {
+        for packet_type in [PacketType::Unicast, PacketType::GroupUnicast] {
             let frame = identity_frame(
                 packet_type,
                 PEER,
@@ -1158,7 +1135,7 @@ mod tests {
                 SignatureStatus::Unsigned,
                 None,
             ),
-            // A channel MIC says only that the sender holds the channel key.
+            // A group MIC says only that the sender holds the group key.
             identity_frame(
                 PacketType::Multicast,
                 key,

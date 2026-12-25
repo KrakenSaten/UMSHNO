@@ -469,7 +469,7 @@ function captureTableRow(event) {
     [formatTime(event.timestamp_ms), "capture-nowrap"],
     [event.packet?.packet_type || "Unparsed", event.packet ? "capture-type" : "decode-warning"],
     [event.packet?.source || "—", "capture-address"],
-    [event.packet?.destination || event.packet?.channel_hex || "—", "capture-address"],
+    [event.packet?.destination || event.packet?.group_hint_hex || "—", "capture-address"],
     [meta?.rssi_dbm != null ? `${meta.rssi_dbm} dBm` : "—", "capture-nowrap"],
     [`${event.data_hex.length / 2} B`, "capture-nowrap"],
   ]) {
@@ -538,6 +538,7 @@ function captureMetricLabels(event) {
     meta?.lqi != null && `LQI ${meta.lqi}`,
     meta?.snr_cb != null && `${(meta.snr_cb / 10).toFixed(1)} dB SNR`,
     meta?.buffered && `Buffered · ${meta.age_s}s`,
+    meta?.rx_end_ms != null && `RX end ${meta.rx_end_ms} ms`,
     meta?.acknowledged && "Device acknowledged",
   ].filter(Boolean);
 }
@@ -549,7 +550,7 @@ function captureFields(event) {
   return [
     ["Source", packet.source],
     ["Destination", packet.destination],
-    ["Channel", packet.channel_hex],
+    ["Group hint", packet.group_hint_hex],
     ["Frame counter", packet.frame_counter],
     ["Signature", packet.signature_counter != null ? `Counter ${packet.signature_counter}${packet.signature_hex ? ` · ${packet.signature_hex}` : " · encrypted"}` : null],
     ["Security", packet.encrypted ? "Encrypted" : "Plaintext"],
@@ -557,12 +558,12 @@ function captureFields(event) {
     ["ACK requested", packet.ack_requested ? "Yes" : "No"],
     ["Frame layout", `${packet.header_len} B header · ${packet.body_len} B body · ${packet.mic_len} B MIC/tag`],
     ["Flood hops", packet.flood_remaining != null ? `${packet.flood_remaining} remaining · ${packet.flood_accumulated} accumulated` : null],
-    ["Region", options?.region_code],
+    ["Region", options?.region],
     ["Source route", options?.source_route_len != null ? `${options.source_route_len} bytes` : null],
     ["Trace route", options?.trace_route_len != null ? `${options.trace_route_len} bytes` : null],
     ["Minimum RSSI", options?.min_rssi_dbm != null ? `${options.min_rssi_dbm} dBm` : null],
     ["Minimum SNR", options?.min_snr_db != null ? `${options.min_snr_db} dB` : null],
-    ["Route retry", options?.route_retry ? "Requested" : null],
+    ["Route retry", options?.route_retry ? `Retry ${options.route_retry}` : null],
     ["Unknown forwarding-critical option", options?.unknown_forwarding_critical ? "Present" : null],
     ["Unknown delivery-critical option", options?.unknown_delivery_critical ? "Present" : null],
   ];

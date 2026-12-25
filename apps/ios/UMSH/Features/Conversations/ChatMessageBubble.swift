@@ -67,9 +67,18 @@ struct BubbleShape: Shape {
     /// wedge: without the scoop the corner just looks pulled out of shape.
     private static let scoopDepth: CGFloat = 4.5
     private static let scoopLength: CGFloat = 12
+    /// How wide a tooth of a torn edge is, before rounding to a whole number
+    /// of them.
+    static let toothWidth: CGFloat = 15
+    static let toothDepth: CGFloat = 7
 
     var isOutbound: Bool
+    /// Ignored where the bottom is torn: the tail would hang from the part
+    /// that is missing.
     var showsTail: Bool
+    /// A missing part comes before what this bubble holds, or after it.
+    var isTopTorn = false
+    var isBottomTorn = false
 
     func path(in rect: CGRect) -> Path {
         let path = outboundPath(in: rect)
@@ -80,6 +89,19 @@ struct BubbleShape: Shape {
         return path.applying(
             CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 2 * rect.midX, ty: 0)
         )
+    }
+
+    /// The points of a tear across a bubble, its teeth pointing down from `y`.
+    /// Both edges of one tear are this same line, which is why they match.
+    static func tear(from left: CGFloat, to right: CGFloat, at y: CGFloat) -> [CGPoint] {
+        let teeth = max(2, Int(((right - left) / toothWidth).rounded()))
+        let half = (right - left) / CGFloat(teeth * 2)
+        return (0...teeth * 2).map { index in
+            CGPoint(
+                x: left + CGFloat(index) * half,
+                y: index.isMultiple(of: 2) ? y : y + toothDepth
+            )
+        }
     }
 
     /// The bubble as a single continuous outline, tail at the bottom right.
@@ -98,7 +120,7 @@ struct BubbleShape: Shape {
         )
         let radius = min(Self.cornerRadius, min(body.width, body.height) / 2)
         guard radius > 0 else { return Path(body) }
-        guard showsTail else {
+        guard showsTail || isTopTorn || isBottomTorn else {
             return Path(roundedRect: body, cornerRadius: radius, style: .continuous)
         }
 
@@ -108,36 +130,57 @@ struct BubbleShape: Shape {
         let scoop = min(Self.scoopLength, body.width - radius)
 
         var path = Path()
-        path.move(to: CGPoint(x: left + radius, y: top))
-        path.addLine(to: CGPoint(x: right - radius, y: top))
-        path.addQuadCurve(
-            to: CGPoint(x: right, y: top + radius),
-            control: CGPoint(x: right, y: top)
-        )
-        // Down the side to where the tail begins.
-        path.addLine(to: CGPoint(x: right, y: bottom - rise))
-        // Out and down to the point, bulging as it goes.
-        path.addCurve(
-            to: CGPoint(x: right + Self.tailWidth, y: bottom),
-            control1: CGPoint(x: right + Self.tailWidth * 0.7, y: bottom - rise * 0.55),
-            control2: CGPoint(x: right + Self.tailWidth, y: bottom - rise * 0.2)
-        )
-        // Back under it: up into the bubble, then down to the bottom edge.
-        path.addCurve(
-            to: CGPoint(x: right - scoop, y: bottom),
-            control1: CGPoint(x: right - 1, y: bottom - Self.scoopDepth),
-            control2: CGPoint(x: right - scoop * 0.55, y: bottom - Self.scoopDepth)
-        )
-        path.addLine(to: CGPoint(x: left + radius, y: bottom))
-        path.addQuadCurve(
-            to: CGPoint(x: left, y: bottom - radius),
-            control: CGPoint(x: left, y: bottom)
-        )
-        path.addLine(to: CGPoint(x: left, y: top + radius))
-        path.addQuadCurve(
-            to: CGPoint(x: left + radius, y: top),
-            control: CGPoint(x: left, y: top)
-        )
+        if isTopTorn {
+            path.addLines(Self.tear(from: left, to: right, at: top))
+        } else {
+            path.move(to: CGPoint(x: left + radius, y: top))
+            path.addLine(to: CGPoint(x: right - radius, y: top))
+            path.addQuadCurve(
+                to: CGPoint(x: right, y: top + radius),
+                control: CGPoint(x: right, y: top)
+            )
+        }
+        if isBottomTorn {
+            for point in Self.tear(from: left, to: right, at: bottom - Self.toothDepth).reversed() {
+                path.addLine(to: point)
+            }
+        } else {
+            if showsTail {
+                // Down the side to where the tail begins.
+                path.addLine(to: CGPoint(x: right, y: bottom - rise))
+                // Out and down to the point, bulging as it goes.
+                path.addCurve(
+                    to: CGPoint(x: right + Self.tailWidth, y: bottom),
+                    control1: CGPoint(x: right + Self.tailWidth * 0.7, y: bottom - rise * 0.55),
+                    control2: CGPoint(x: right + Self.tailWidth, y: bottom - rise * 0.2)
+                )
+                // Back under it: up into the bubble, then down to the bottom
+                // edge.
+                path.addCurve(
+                    to: CGPoint(x: right - scoop, y: bottom),
+                    control1: CGPoint(x: right - 1, y: bottom - Self.scoopDepth),
+                    control2: CGPoint(x: right - scoop * 0.55, y: bottom - Self.scoopDepth)
+                )
+            } else {
+                path.addLine(to: CGPoint(x: right, y: bottom - radius))
+                path.addQuadCurve(
+                    to: CGPoint(x: right - radius, y: bottom),
+                    control: CGPoint(x: right, y: bottom)
+                )
+            }
+            path.addLine(to: CGPoint(x: left + radius, y: bottom))
+            path.addQuadCurve(
+                to: CGPoint(x: left, y: bottom - radius),
+                control: CGPoint(x: left, y: bottom)
+            )
+        }
+        if !isTopTorn {
+            path.addLine(to: CGPoint(x: left, y: top + radius))
+            path.addQuadCurve(
+                to: CGPoint(x: left + radius, y: top),
+                control: CGPoint(x: left, y: top)
+            )
+        }
         path.closeSubpath()
         return path
     }
@@ -149,7 +192,7 @@ struct BubbleShape: Shape {
 /// bubble stands for a whole run of adjacent gaps in the same state.
 struct GapPlaceholderBubble: View {
     let count: Int
-    /// Reserve the avatar column a channel's inbound bubbles keep, so the
+    /// Reserve the avatar column a group's inbound bubbles keep, so the
     /// spinner lines up with the messages around it instead of sitting a
     /// gutter's width to their left.
     var reservesAvatarGutter = false
@@ -222,7 +265,7 @@ struct ChatMessageBubble: View, @MainActor Equatable {
     /// the same information on every row.
     var isMostRecentOutbound = false
     /// Whether the far end answers this message with an acknowledgment. A
-    /// direct message is not done when it leaves the radio; a channel
+    /// direct message is not done when it leaves the radio; a group
     /// message is, since nobody acks a multicast.
     var expectsAcknowledgment = false
     /// Who sent this, in a group conversation. Absent for a direct chat,
@@ -248,9 +291,13 @@ struct ChatMessageBubble: View, @MainActor Equatable {
     var onShowDetails: (() -> Void)?
     var onShowSender: (() -> Void)?
     /// Toggle a palette glyph: the core adds it, or withdraws it when it is
-    /// already ours. The picker marks the current choice, so the same tap
+    /// already ours. The menu marks the current choice, so the same tap
     /// that selects also unselects.
     var onReact: ((String) -> Void)?
+    /// Open the emoji picker. Present with `onReact`.
+    var onPickReaction: (() -> Void)?
+    /// Emoji lately picked, newest first, offered beside the emoji picker.
+    var recentReactions: [String] = []
     /// Start a reply to this message. Absent where there is nothing a reply
     /// could name.
     var onReply: (() -> Void)?
@@ -285,6 +332,7 @@ struct ChatMessageBubble: View, @MainActor Equatable {
             && (lhs.onResend == nil) == (rhs.onResend == nil)
             && (lhs.onRequestParts == nil) == (rhs.onRequestParts == nil)
             && (lhs.onReact == nil) == (rhs.onReact == nil)
+            && lhs.recentReactions == rhs.recentReactions
             && (lhs.onReply == nil) == (rhs.onReply == nil)
             && lhs.quoteName == rhs.quoteName
             && (lhs.onOpenQuote == nil) == (rhs.onOpenQuote == nil)
@@ -362,20 +410,31 @@ struct ChatMessageBubble: View, @MainActor Equatable {
                             // identity on exactly that toggle rebuilds the view
                             // and its interaction at the new size. So does a
                             // chip joining or leaving a bubble widened to clear
-                            // its sender label, which can change its width. A
-                            // reaction merely replacing another keeps the
-                            // size, the identity, and the open menu.
+                            // its sender label, which can change its width, and
+                            // a missing part that arrives or can no longer be
+                            // asked for, whose label is narrower. A reaction
+                            // merely replacing another keeps the size, the
+                            // identity, and the open menu, and so does asking
+                            // for a part.
                             .id(
                                 LiftGeometry(
                                     isReacted: !message.reactions.isEmpty,
-                                    labelClearance: labelClearance
+                                    labelClearance: labelClearance,
+                                    pieceTexts: message.pieces.compactMap(\.text),
+                                    lostGaps: message.pieces.count {
+                                        $0 == .gap(.unavailable)
+                                            || ($0 == .gap(.missing) && onRequestParts == nil)
+                                    }
                                 )
                             )
                             .layoutValue(
-                                key: ReactionClusterReach.self,
+                                key: ReactionStrip.self,
                                 value: message.reactions.isEmpty
                                     ? nil
-                                    : ReactionBadgeView.reach(for: message.reactions)
+                                    : ReactionStrip(
+                                        reach: ReactionBadgeView.reach(for: message.reactions),
+                                        height: reactionRoom
+                                    )
                             )
                     }
                     // Redrawn once more when a direct message's repeats have
@@ -451,11 +510,14 @@ struct ChatMessageBubble: View, @MainActor Equatable {
     }
 
     /// The strip kept clear above the message for its chips. They lap over a
-    /// bubble's corner, but status text has no corner to spare: they stand
-    /// clear of its first line instead.
+    /// bubble's corner, but status text has no corner to spare, nor has a
+    /// message whose beginning is missing: they stand clear of its first line
+    /// instead.
     private var reactionRoom: CGFloat {
         guard !message.reactions.isEmpty else { return 0 }
-        return ReactionBadgeView.overhang + (statusName == nil ? 0 : 12)
+        var hasCorner = statusName == nil
+        if case .gap = message.pieces.first { hasCorner = false }
+        return ReactionBadgeView.overhang + (hasCorner ? 0 : 12)
     }
 
     /// The bubble with its reaction chips laid out over the top corner—the
@@ -570,55 +632,83 @@ struct ChatMessageBubble: View, @MainActor Equatable {
         }
     }
 
-    /// The reaction picker, in whichever form the platform's menus draw well.
+    /// The reactions, in whichever form the platform's menus draw well: the
+    /// six on one row, and under them ⊕ and the emoji lately picked.
     ///
-    /// Either way it is a picker rather than a row of buttons: picking closes
-    /// the menu, which is what makes reacting feel like one gesture rather
-    /// than two, and the current choice is marked without anything here
-    /// tracking it. Only the style and the labels differ.
+    /// Toggles rather than a picker, which ignores a tap on what is already
+    /// chosen: that tap is how a reaction is taken back.
     ///
     /// On a Mac the app's UIKit menus are bridged to real AppKit menus, whose
-    /// items carry a title, an image and a state—not a label view. A
-    /// palette option's `Text` has no image to cross with it, so every slot
-    /// arrives empty and only the selection state survives: blank rows
-    /// wearing checkmarks. An inline picker is built from exactly what the
-    /// bridge does carry, and a vertical list of named commands is what a Mac
-    /// menu looks like anyway.
+    /// items carry a title, an image and a state, and have no rows of glyphs.
+    /// A vertical list of named commands is what a Mac menu looks like anyway.
     @ViewBuilder
     private func reactionPicker(_ onReact: @escaping (String) -> Void) -> some View {
-        // Picking either way is the same request: choose this glyph, or drop
-        // it if it was already ours.
-        let selection = Binding(
-            get: { message.myReaction?.glyph ?? "" },
-            set: { onReact($0) }
-        )
-        if ProcessInfo.processInfo.isiOSAppOnMac {
-            Picker(selection: selection) {
+        let mine = message.myReaction?.glyph
+        let isOnMac = ProcessInfo.processInfo.isiOSAppOnMac
+        // A palette centers a short row, so the second is kept as long as the
+        // first and lines up under it. A Mac's list has no row to fill.
+        let recent = ReactionEmoji.recentChoices(recentReactions, mine: mine, filled: !isOnMac)
+        if isOnMac {
+            Section {
                 ForEach(ReactionEmoji.palette, id: \.glyph) { entry in
                     // The glyph rides in the title, which crosses the bridge
                     // whole, and the name beside it is what makes a menu row
                     // readable at a glance.
-                    Text("\(entry.glyph)  \(ReactionEmoji.name(for: entry.glyph).capitalized)")
-                        .tag(entry.glyph)
+                    reactionToggle(entry.glyph, mine: mine, onReact) {
+                        Text("\(entry.glyph)  \(ReactionEmoji.name(for: entry.glyph).capitalized)")
+                    }
                 }
-            } label: {
-                EmptyView()
+                ForEach(recent, id: \.self) { glyph in
+                    reactionToggle(glyph, mine: mine, onReact) { Text(glyph) }
+                }
+                moreReactions
             }
-            .pickerStyle(.inline)
         } else {
-            Picker(selection: selection) {
+            ControlGroup {
                 ForEach(ReactionEmoji.palette, id: \.glyph) { entry in
-                    Text(entry.glyph)
-                        .accessibilityLabel(ReactionEmoji.name(for: entry.glyph))
-                        .tag(entry.glyph)
+                    reactionToggle(entry.glyph, mine: mine, onReact) {
+                        Text(entry.glyph)
+                            .accessibilityLabel(ReactionEmoji.name(for: entry.glyph))
+                    }
                 }
-            } label: {
-                // A menu renders a picker's label as a section heading, and
-                // the glyphs need no caption; only an empty label leaves them
-                // to speak for themselves.
-                EmptyView()
             }
-            .pickerStyle(.palette)
+            .controlGroupStyle(.palette)
+            ControlGroup {
+                moreReactions
+                ForEach(recent, id: \.self) { glyph in
+                    reactionToggle(glyph, mine: mine, onReact) { Text(glyph) }
+                }
+            }
+            .controlGroupStyle(.palette)
+        }
+    }
+
+    /// Choosing a reaction either way is the same request: add it, or drop
+    /// it if it was already ours.
+    private func reactionToggle(
+        _ glyph: String,
+        mine: String?,
+        _ onReact: @escaping (String) -> Void,
+        @ViewBuilder label: () -> some View
+    ) -> some View {
+        Toggle(isOn: Binding(get: { mine == glyph }, set: { _ in onReact(glyph) }), label: label)
+            // A palette's toggles otherwise leave the menu open.
+            .menuActionDismissBehavior(.enabled)
+    }
+
+    @ViewBuilder
+    private var moreReactions: some View {
+        if let onPickReaction {
+            Button(action: onPickReaction) {
+                Label {
+                    Text(
+                        "More Reactions",
+                        comment: "Menu item: pick any emoji to react to a message with."
+                    )
+                } icon: {
+                    Image(systemName: "plus.circle")
+                }
+            }
         }
     }
 
@@ -628,9 +718,9 @@ struct ChatMessageBubble: View, @MainActor Equatable {
         message.isOutbound ? .trailing : .leading
     }
 
-    private var messageText: some View {
+    private func messageText(_ text: String) -> some View {
         SelectableMessageText(
-            text: message.body,
+            text: text,
             textColor: message.isOutbound ? .white : .label
         )
             .padding(.horizontal, 12)
@@ -643,60 +733,148 @@ struct ChatMessageBubble: View, @MainActor Equatable {
     @ViewBuilder
     private var bubble: some View {
         if let statusName {
-            SelectableMessageText(
-                text: message.body,
-                textColor: .secondaryLabel,
-                statusName: statusName,
-                textAlignment: message.isOutbound ? .right : .left
-            )
-            .padding(.vertical, 2)
-            .padding(tailEdge, BubbleShape.tailWidth)
-        } else {
+            if message.pieces.isEmpty {
+                statusText(message.body, name: statusName)
+            } else {
+                tornStatusText(name: statusName)
+            }
+        } else if message.pieces.isEmpty {
             filledBubble
+        } else {
+            tornBubble
         }
+    }
+
+    private func statusText(_ text: String, name: String?) -> some View {
+        SelectableMessageText(
+            text: text,
+            textColor: .secondaryLabel,
+            statusName: name,
+            textAlignment: message.isOutbound ? .right : .left
+        )
+        .padding(.vertical, 2)
+        .padding(tailEdge, BubbleShape.tailWidth)
     }
 
     private var filledBubble: some View {
         ZStack(alignment: .leading) {
             if let reply = message.reply {
                 ReplyStack {
-                    ReplyQuoteView(
-                        quote: reply,
-                        name: quoteName,
-                        isOutbound: message.isOutbound,
-                        security: security,
-                        onOpen: onOpenQuote
-                    )
-                    .padding([.horizontal, .top], 4)
-                    .padding(tailEdge, BubbleShape.tailWidth)
-                    messageText
+                    quote(reply)
+                    messageText(message.body)
                 }
             } else {
-                messageText
+                messageText(message.body)
             }
-            if let senderLabel, let labelClearance {
-                // A short bubble under a long name is widened until its
-                // reaction chips clear the name, so the two can share a row.
-                // An invisible copy of the label sets the floor: it is the
-                // label's own width however the text is sized, and as a
-                // ZStack layer it is offered the same width as the body, so
-                // it takes nothing away from the body's width negotiation.
-                // It gives way by wrapping where the row is too narrow, and
-                // the label stack then keeps the chips' row apart.
-                senderLabelText(senderLabel)
-                    .padding(.trailing, labelClearance)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(height: 0)
-                    .hidden()
-                    .accessibilityHidden(true)
+            labelClearanceFloor
+        }
+            .background(fill, in: shape)
+    }
+
+    private var fill: Color {
+        message.isOutbound
+            ? (message.isForwardSecret ? ConversationSecurity.forwardSecret : security).tint
+            : Color(uiColor: .systemGray5)
+    }
+
+    private func quote(_ reply: MessageQuote) -> some View {
+        ReplyQuoteView(
+            quote: reply,
+            name: quoteName,
+            isOutbound: message.isOutbound,
+            security: security,
+            onOpen: onOpenQuote
+        )
+        .padding([.horizontal, .top], 4)
+        .padding(tailEdge, BubbleShape.tailWidth)
+    }
+
+    /// A short bubble under a long name is widened until its reaction chips
+    /// clear the name, so the two can share a row. An invisible copy of the
+    /// label sets the floor: it is the label's own width however the text is
+    /// sized, and as a layer over the body it is offered the same width, so it
+    /// takes nothing away from the body's width negotiation. It gives way by
+    /// wrapping where the row is too narrow, and the label stack then keeps
+    /// the chips' row apart.
+    @ViewBuilder
+    private var labelClearanceFloor: some View {
+        if let senderLabel, let labelClearance {
+            senderLabelText(senderLabel)
+                .padding(.trailing, labelClearance)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(height: 0)
+                .hidden()
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// The bubble of a message that came in part, torn at each gap.
+    private var tornBubble: some View {
+        TornStack {
+            labelClearanceFloor
+            ForEach(Array(message.pieces.enumerated()), id: \.offset) { index, piece in
+                switch piece {
+                case let .text(text):
+                    let isTopTorn = index > 0
+                    let isBottomTorn = index < message.pieces.count - 1
+                    // What this piece opens with keeps clear of the teeth.
+                    let clearance = isTopTorn ? BubbleShape.toothDepth : 0
+                    // Text and gaps alternate, so this is the first text.
+                    let reply = index <= 1 ? message.reply : nil
+                    BubbleShape(
+                        isOutbound: message.isOutbound,
+                        showsTail: presentation.isLastInRun,
+                        isTopTorn: isTopTorn,
+                        isBottomTorn: isBottomTorn
+                    )
+                    .fill(fill)
+                    .layoutValue(key: TornStackRow.self, value: .fill)
+                    if let reply {
+                        quote(reply)
+                            .padding(.top, clearance)
+                            .layoutValue(key: TornStackRow.self, value: .stretched)
+                    }
+                    messageText(text)
+                        .padding(.top, reply == nil ? clearance : 0)
+                        .padding(.bottom, isBottomTorn ? BubbleShape.toothDepth : 0)
+                case let .gap(gap):
+                    gapLabel(gap)
+                }
             }
         }
-            .background(
-                message.isOutbound
-                    ? (message.isForwardSecret ? ConversationSecurity.forwardSecret : security).tint
-                    : Color(uiColor: .systemGray5),
-                in: shape
-            )
+        // The menu is the whole message's, the gaps between its pieces too.
+        .contentShape(Rectangle())
+    }
+
+    /// Status text that came in part, with a line for the tear.
+    private func tornStatusText(name: String) -> some View {
+        TornStack {
+            if case .gap = message.pieces.first {
+                statusText("", name: name)
+            }
+            ForEach(Array(message.pieces.enumerated()), id: \.offset) { index, piece in
+                switch piece {
+                case let .text(text):
+                    statusText(text, name: index == 0 ? name : nil)
+                case let .gap(gap):
+                    TearLine()
+                        .fill(Color(uiColor: .systemGray))
+                        .frame(height: TearLine.height)
+                        .padding(tailEdge, BubbleShape.tailWidth)
+                        .accessibilityHidden(true)
+                        .layoutValue(key: TornStackRow.self, value: .stretched)
+                    gapLabel(gap)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func gapLabel(_ gap: MessageGap) -> some View {
+        GapLabel(gap: gap, onRequest: onRequestParts)
+            .padding(.horizontal, 12)
+            .padding(tailEdge, BubbleShape.tailWidth)
+            .layoutValue(key: TornStackRow.self, value: .gap)
     }
 
     private func caption(at now: Date) -> String? {
@@ -794,12 +972,19 @@ enum RepeatCaption {
 private struct LiftGeometry: Hashable {
     var isReacted: Bool
     var labelClearance: CGFloat?
+    var pieceTexts: [String]
+    /// How many missing parts can no longer be had.
+    var lostGaps: Int
 }
 
-/// How far a bubble's reaction cluster reaches in from the outer edge of its
-/// group; absent when the message has no reactions.
-private struct ReactionClusterReach: LayoutValueKey {
-    static let defaultValue: CGFloat? = nil
+/// The strip a bubble's group reserves for its reactions; absent when the
+/// message has none.
+private struct ReactionStrip: LayoutValueKey {
+    static let defaultValue: ReactionStrip? = nil
+
+    /// How far the cluster reaches in from the outer edge of the group.
+    var reach: CGFloat
+    var height: CGFloat
 }
 
 /// A sender label stacked over its bubble, sharing its row with the bubble's
@@ -851,15 +1036,15 @@ private struct SenderLabelStack: Layout {
         // boundary, so the comparison allows for the rounding of two
         // separately measured copies of the same text.
         if sizes.count == 2,
-           let reach = subviews[1][ReactionClusterReach.self],
-           sizes[0].width <= sizes[1].width - reach + 1 {
+           let strip = subviews[1][ReactionStrip.self],
+           sizes[0].width <= sizes[1].width - strip.reach + 1 {
             let label = sizes[0], group = sizes[1]
             // The label keeps the same distance from the bubble it has on an
             // unreacted message, at the foot of the chip strip. The strip
             // reaches above it; a label taller than the strip pushes the
             // group down instead.
-            let groupY = max(0, label.height + spacing - ReactionBadgeView.overhang)
-            let labelY = groupY + ReactionBadgeView.overhang - spacing - label.height
+            let groupY = max(0, label.height + spacing - strip.height)
+            let labelY = groupY + strip.height - spacing - label.height
             return (
                 CGSize(width: max(label.width, group.width), height: groupY + group.height),
                 [CGPoint(x: 0, y: labelY), CGPoint(x: 0, y: groupY)]
@@ -968,7 +1153,7 @@ private struct SelectableMessageText: UIViewRepresentable {
     }
 
     /// The three forms `umsh-uri` emits, with a payload that may be
-    /// percent-encoded and—for a channel key—carry a query.
+    /// percent-encoded and—for a group key—carry a query.
     ///
     /// The last character is matched apart from the rest so a URI ending a
     /// sentence does not swallow the full stop, or the comma in a list, or the

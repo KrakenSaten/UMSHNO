@@ -15,20 +15,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
+use umsh_ulcp::ble::BleLinkState;
 use umsh_ulcp::ids::prop;
 
 use super::carrier::Carrier;
 use super::draft;
-use super::keys::{apply_key_table, key_table_diff};
+use super::keys::{KeyTableDiff, apply_key_table, key_table_diff};
 use super::operation::Operation;
 use super::reading::{Failure, Reading, persistent};
 use super::records::MobileManagementDraft;
 use super::records::{
-    MobileAnnouncementReach, MobileApplyOutcome, MobileApplyResult, MobileHeardNetworkRecord,
-    MobileKeyEntryRecord, MobileKeyTable, MobileKeyTableRecord, MobileManagedDeviceRecord,
-    MobileManagementLink, MobileManagementOutcome, MobileManagementProblem as Problem,
-    MobileOfferedCategoryRecord, MobileRefusal, MobileWifiOutcome, MobileWifiRefusal,
-    MobileWifiStep,
+    MobileAnnouncementReach, MobileApplyOutcome, MobileApplyResult, MobileCompanionHostRecord,
+    MobileHeardNetworkRecord, MobileKeyEntryRecord, MobileKeyTable, MobileKeyTableRecord,
+    MobileManagedDeviceRecord, MobileManagementLink, MobileManagementOutcome,
+    MobileManagementProblem as Problem, MobileOfferedCategoryRecord, MobileRefusal,
+    MobileWifiOutcome, MobileWifiRefusal, MobileWifiStep,
 };
 use super::refusal::{Stop, classify};
 use super::wifi::{classify_join, classify_update};
@@ -65,7 +66,7 @@ const NEARBY_HOPS: u8 = 0;
 const MESH_HOPS: u8 = 5;
 
 /// The order the categories are suggested in.
-const CATEGORY_ORDER: [UlcpManageCategory; 13] = [
+const CATEGORY_ORDER: [UlcpManageCategory; 14] = [
     UlcpManageCategory::Power,
     UlcpManageCategory::Sensors,
     UlcpManageCategory::Radio,
@@ -79,6 +80,7 @@ const CATEGORY_ORDER: [UlcpManageCategory; 13] = [
     UlcpManageCategory::Bridge,
     UlcpManageCategory::Repeater,
     UlcpManageCategory::PeerNodes,
+    UlcpManageCategory::Limits,
 ];
 
 /// What a read asks for, so an automatic one is not asked twice.
@@ -249,6 +251,30 @@ impl Registry {
     }
 }
 
+/// What the device says of the host it serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HostReport {
+    /// `PROP_HOST_KEY` verbatim.
+    key: Option<Vec<u8>>,
+    /// `PROP_BLE_LINK`.
+    ble_link: Option<u8>,
+}
+
+impl HostReport {
+    /// Take in what `values` holds of the two, leaving the rest.
+    fn absorb(&mut self, values: &BTreeMap<u32, Vec<u8>>) {
+        if let Some(key) = values.get(&prop::HOST_KEY) {
+            self.key = Some(key.clone());
+        }
+        if let Some(link) = values.get(&prop::BLE_LINK) {
+            self.ble_link = match link[..] {
+                [code] => Some(code),
+                _ => None,
+            };
+        }
+    }
+}
+
 /// The engine's own state. Never borrowed across an await.
 struct State {
     /// What the cache is keyed by, once known.
@@ -256,6 +282,8 @@ struct State {
     card: Option<UlcpDeviceCardRecord>,
     card_as_of_ms: Option<i64>,
     card_is_fresh: bool,
+    /// Asked for with the card, and kept with it.
+    host: HostReport,
     readings: Vec<Reading>,
     /// The values each category's last write was refused.
     refusals: Vec<(UlcpManageCategory, BTreeMap<u32, MobileRefusal>)>,
@@ -328,6 +356,7 @@ impl State {
     /// Fold reported values into every reading that covers them, fresh,
     /// at `instant`. Answers whether any reading did.
     fn fold(&mut self, values: &BTreeMap<u32, Vec<u8>>, instant: i64) -> bool {
+        self.host.absorb(values);
         let mut affected = false;
         for index in 0..self.readings.len() {
             let covered: BTreeMap<u32, Vec<u8>> = values
@@ -474,6 +503,7 @@ impl Engine {
             card: None,
             card_as_of_ms: None,
             card_is_fresh: false,
+            host: HostReport::default(),
             readings: Vec::new(),
             refusals: Vec::new(),
             alert: UlcpAlertState::None,
@@ -516,6 +546,7 @@ impl Engine {
                     phone_stands_for_device: false,
                     supports_wifi_station: false,
                     supports_bluetooth_pairing: false,
+                    companion_host: None,
                     peers: None,
                     administrators: None,
                 }),
@@ -663,7 +694,9 @@ impl Engine {
                         MobileKeyEntryRecord {
                             key: key.clone(),
                             is_this_phone,
-                            removable: !administrators || (!is_this_phone && keys.len() > 1),
+                            removable: !administrators
+                                || self.link != MobileManagementLink::Mesh
+                                || (!is_this_phone && keys.len() > 1),
                         }
                     })
                     .collect(),
@@ -700,6 +733,7 @@ impl Engine {
                 UlcpManageCategory::Bluetooth,
                 prop::BLE_BOND_COUNT,
             ),
+            companion_host: self.companion_host(&state),
             peers: table(
                 prop::DEV_PEERS,
                 properties.and_then(|properties| properties.dev_peer_keys.as_ref()),
@@ -711,6 +745,31 @@ impl Engine {
                 true,
             ),
         }
+    }
+
+    /// The node this device is a companion radio for. A radio managed over
+    /// its own link is this phone's while that link is up, which the rest
+    /// of the app already shows.
+    fn companion_host(&self, state: &State) -> Option<MobileCompanionHostRecord> {
+        if self.link == MobileManagementLink::Companion {
+            return None;
+        }
+        let key = state
+            .host
+            .key
+            .as_ref()
+            .filter(|key| key.len() == umsh_ulcp::items::PUBLIC_KEY_LEN)?;
+        let link = state.host.ble_link.and_then(BleLinkState::from_code);
+        Some(MobileCompanionHostRecord {
+            key: key.clone(),
+            is_this_phone: state.phone_node_key.as_ref() == Some(key),
+            // A device serves one host over Bluetooth at a time. Where this
+            // administrative link is the one attached, the host is not.
+            connected: link.map(|link| {
+                link.is_attached()
+                    && !(self.link == MobileManagementLink::Administrative && self.uses_bluetooth)
+            }),
+        })
     }
 
     /// Publish the record when it changed, then say so in the changes.
@@ -954,6 +1013,10 @@ impl Engine {
             device_name: stored.device_name,
             ..decoded
         });
+        state.host = HostReport {
+            key: stored.host_key,
+            ble_link: stored.ble_link,
+        };
         state.card_as_of_ms = Some(stored.fetched_at_ms);
     }
 
@@ -970,11 +1033,19 @@ impl Engine {
                     .carrier
                     .fetch(&worker_, &operation, ulcp_card_properties(), true)
                     .await?;
+                let mut host = HostReport::default();
+                host.absorb(&values(&answers));
                 let fetched = inspect_ulcp_device_card(
                     crate::mobile_mesh::ulcp_records_from_answers(answers),
                 )
                 .map_err(|_| Stop::Problem(Problem::Unreadable))?;
                 let now = worker_.clock.now_ms();
+                // Read over this phone's own link, the pair describes that
+                // link, which is gone by the time a kept card is shown.
+                let kept = match engine.link {
+                    MobileManagementLink::Companion => HostReport::default(),
+                    _ => host.clone(),
+                };
                 engine.save_card(
                     &worker_,
                     MobileStoredManagementCardRecord {
@@ -982,6 +1053,8 @@ impl Engine {
                         device_version: fetched.device_version.clone(),
                         device_model: fetched.device_model.clone(),
                         device_name: fetched.device_name.clone(),
+                        host_key: kept.key,
+                        ble_link: kept.ble_link,
                         fetched_at_ms: now,
                     },
                 );
@@ -995,6 +1068,7 @@ impl Engine {
                     state.refusals.clear();
                 }
                 state.card = Some(fetched);
+                state.host = host;
                 state.card_as_of_ms = Some(now);
                 state.card_is_fresh = true;
                 Ok(())
@@ -1118,6 +1192,7 @@ impl Engine {
                     }
                     reading.absorb(&reported, now, true, &BTreeMap::new(), revision);
                     state.set_reading(reading);
+                    state.host.absorb(&reported);
                     Ok(())
                 },
             )
@@ -1454,7 +1529,7 @@ impl Engine {
                 MobileAnnouncementReach::Mesh => MESH_HOPS,
             },
             full_source: None,
-            channel_identifier: None,
+            short_group_id: None,
         };
         let engine = self.clone();
         let worker_ = worker.clone();
@@ -1514,6 +1589,7 @@ impl Engine {
             let mut state = self.state.borrow_mut();
             state.card = None;
             state.card_as_of_ms = None;
+            state.host = HostReport::default();
             state.readings.clear();
             state.refusals.clear();
         }
@@ -1611,9 +1687,12 @@ impl Engine {
     /// Bring one of the device's key tables to `desired`. The edits are
     /// what `desired` changes in the table as it reads now; they are made
     /// to the table as it reads when this command's turn comes, so edits
-    /// queued one behind another all take. This phone's own administrator
-    /// entry, and the last administrator, are never taken out. The table
-    /// is then the one the edits leave, without reading it back.
+    /// queued one behind another all take. Across the mesh, this phone's
+    /// own administrator entry and the last administrator are never taken
+    /// out: the device would stop answering before the save. A local link
+    /// is not authorized by the table, so there both can go. The table is
+    /// then the one the edits leave, without reading it back. Where the
+    /// device refuses one (a full table), those before it are kept.
     pub(super) async fn set_keys(
         self: &Rc<Self>,
         worker: &Rc<Worker>,
@@ -1639,7 +1718,9 @@ impl Engine {
                 if edits.is_empty() {
                     return Ok(());
                 }
-                if table == MobileKeyTable::Administrators {
+                if table == MobileKeyTable::Administrators
+                    && engine.link == MobileManagementLink::Mesh
+                {
                     let phone = engine.state.borrow().phone_node_key.clone();
                     let removes_this_phone = phone
                         .as_ref()
@@ -1649,7 +1730,25 @@ impl Engine {
                         return Err(Stop::Problem(Problem::InvalidRequest));
                     }
                 }
-                apply_key_table(&engine.carrier, &worker_, &operation, table, &edits).await?;
+                let mut made = KeyTableDiff::default();
+                let applied = apply_key_table(
+                    &engine.carrier,
+                    &worker_,
+                    &operation,
+                    table,
+                    &edits,
+                    &mut made,
+                )
+                .await;
+                let after = match &applied {
+                    Ok(()) => after,
+                    Err(Stop::Problem(Problem::Refused { .. } | Problem::TableFull))
+                        if !made.is_empty() =>
+                    {
+                        made.against(&current).1
+                    }
+                    Err(stop) => return Err(stop.clone()),
+                };
                 // A local link's session already saved behind each edit.
                 if !engine.carrier.saves_table_edits() {
                     engine.carrier.save(&worker_, &operation).await?;
@@ -1667,7 +1766,7 @@ impl Engine {
                     });
                 reading.absorb(&values, now, true, &BTreeMap::new(), revision);
                 state.set_reading(reading);
-                Ok(())
+                applied
             })
             .await,
         )
@@ -2028,7 +2127,7 @@ impl Engine {
                     .carrier
                     .write(&worker_, &operation, clear_bonds_writes())
                     .await?;
-                bonds_cleared(&answers).map_err(|failure| Stop::Problem(bonds_problem(failure)))
+                bonds_cleared(&answers).map_err(|failure| Stop::Problem(not_taken_problem(failure)))
             })
             .await;
         if result.is_ok() {
@@ -2045,6 +2144,33 @@ impl Engine {
                 ],
             );
         }
+        outcome(result)
+    }
+
+    // MARK: Limits
+
+    /// Set the PIN that lifts the device's limits at its own interface, or
+    /// remove it with an empty one. The device answers with a status
+    /// alone and keeps the PIN apart from its saved settings, so nothing
+    /// is read back, cached or saved, and the PIN is never logged.
+    pub(super) async fn set_limits_pin(
+        self: &Rc<Self>,
+        worker: &Rc<Worker>,
+        pin: String,
+    ) -> MobileManagementOutcome {
+        self.note("set a managed device's Limits PIN");
+        let engine = self.clone();
+        let worker_ = worker.clone();
+        let result = self
+            .run(worker, true, None, |operation| async move {
+                let answers = engine
+                    .carrier
+                    .write(&worker_, &operation, limits_pin_writes(pin))
+                    .await?;
+                limits_pin_set(&answers)
+                    .map_err(|failure| Stop::Problem(not_taken_problem(failure)))
+            })
+            .await;
         outcome(result)
     }
 
@@ -2144,32 +2270,54 @@ pub(super) fn clear_bonds_writes() -> Vec<MobileMeshPropertyWriteRecord> {
     }]
 }
 
-/// Why a bond clearing did not take.
+/// Why a one-shot write (a bond clearing, a Limits PIN) did not take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BondsNotCleared {
-    /// The device's answer said nothing of the bond count.
+pub(super) enum NotTaken {
+    /// The device's answer said nothing of the property.
     Unanswered,
-    /// A status, if any, where the count it now holds belonged.
+    /// A status, if any, where the value it now holds belonged.
     Refused(Option<u32>),
 }
 
 /// What the device answered to [`clear_bonds_writes`]: it echoes the count
 /// it now holds, or a status in its place.
-pub(super) fn bonds_cleared(
-    answers: &[MobileMeshManagementAnswerRecord],
-) -> Result<(), BondsNotCleared> {
-    let answer = answers.first().ok_or(BondsNotCleared::Unanswered)?;
+pub(super) fn bonds_cleared(answers: &[MobileMeshManagementAnswerRecord]) -> Result<(), NotTaken> {
+    let answer = answers.first().ok_or(NotTaken::Unanswered)?;
     if answer.value.is_none() {
-        return Err(BondsNotCleared::Refused(answer.status_code));
+        return Err(NotTaken::Refused(answer.status_code));
     }
     Ok(())
 }
 
-/// A bond clearing that did not take, as what a screen shows.
-pub(super) fn bonds_problem(failure: BondsNotCleared) -> Problem {
+/// Writing the Limits PIN: the digits as ASCII, or empty for none.
+pub(super) fn limits_pin_writes(pin: String) -> Vec<MobileMeshPropertyWriteRecord> {
+    vec![MobileMeshPropertyWriteRecord {
+        property_id: prop::LIMITS_PIN,
+        value: pin.into_bytes(),
+    }]
+}
+
+/// What the device answered to [`limits_pin_writes`]: a status alone, which
+/// is the PIN taken when it refuses nothing.
+pub(super) fn limits_pin_set(answers: &[MobileMeshManagementAnswerRecord]) -> Result<(), NotTaken> {
+    let answer = answers
+        .iter()
+        .find(|answer| answer.property_id == prop::LIMITS_PIN)
+        .ok_or(NotTaken::Unanswered)?;
+    if answer.refusal.is_some() {
+        return Err(NotTaken::Refused(answer.status_code));
+    }
+    if answer.status_code.is_none() && answer.value.is_none() {
+        return Err(NotTaken::Unanswered);
+    }
+    Ok(())
+}
+
+/// A one-shot write that did not take, as what a screen shows.
+pub(super) fn not_taken_problem(failure: NotTaken) -> Problem {
     match failure {
-        BondsNotCleared::Unanswered => Problem::Unreadable,
-        BondsNotCleared::Refused(status) => Problem::Refused {
+        NotTaken::Unanswered => Problem::Unreadable,
+        NotTaken::Refused(status) => Problem::Refused {
             refusal: classify(status),
         },
     }

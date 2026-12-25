@@ -64,6 +64,8 @@ pub fn full_config(
     SessionConfig {
         dev_version: "umsh-simdev-test/0.1",
         dev_model: None,
+        reset_detail: None,
+        panic_message: None,
         default_device_name: "Simulated test device",
         mtu: 255,
         tx_preamble_symbols: 32,
@@ -128,10 +130,12 @@ pub struct SimulatedDevice {
 /// What stands where a board's hardware and storage would.
 pub struct SimulatedPlatform {
     snapshot: Option<Vec<u8>>,
-    /// The channel keys the device lists hold after a reset, on a device
+    /// The group keys the device lists hold after a reset, on a device
     /// whose store keeps the lists outside the snapshot.
     held_lists: Option<&'static [[u8; 32]]>,
     lists: Option<Vec<u8>>,
+    /// The limits record, kept apart from the snapshot.
+    limits: Option<Vec<u8>>,
     identity: Option<[u8; 32]>,
     identity_seed: u8,
     /// Where identity secrets come from instead of `identity_seed`, for a
@@ -370,7 +374,7 @@ impl SimulatedDevice {
     }
 
     /// A device whose own store keeps the device lists outside the
-    /// snapshot, as a communicator's does, with `defaults` the channel
+    /// snapshot, as a communicator's does, with `defaults` the group
     /// keys they hold after a reset with none kept.
     pub fn holding_lists(config: SessionConfig, defaults: &'static [[u8; 32]]) -> Self {
         let mut platform = SimulatedPlatform::new();
@@ -411,6 +415,45 @@ impl SimulatedDevice {
     /// communicator's store has it.
     pub fn kept_lists(&self) -> Option<&[u8]> {
         self.device.platform().lists.as_deref()
+    }
+
+    /// The limits record kept apart from the snapshot.
+    pub fn kept_limits(&self) -> Option<&[u8]> {
+        self.device.platform().limits.as_deref()
+    }
+
+    /// Enter a PIN at the device's own interface. A wrong one is kept at
+    /// once.
+    pub fn limits_unlock(&mut self, pin: &[u8]) -> umsh_ulcp_device::Unlock {
+        self.device.limits_unlock(pin)
+    }
+
+    /// The device locked.
+    pub fn limits_relock(&mut self) {
+        self.device.limits_relock();
+    }
+
+    /// A contact exchange in person just completed with `peer`.
+    pub fn limits_admit_peer(&mut self, peer: [u8; 32]) {
+        self.device.limits_admit_peer(peer);
+    }
+
+    /// The contact exchange closed without saving the peer it admitted.
+    pub fn limits_clear_admission(&mut self) {
+        self.device.limits_clear_admission();
+    }
+
+    /// How the limits stand: the level, whether a PIN is set, whether it
+    /// was entered since the device last locked, and the seconds until a
+    /// PIN is checked again.
+    pub fn limits(&self) -> (u8, bool, bool, u32) {
+        let session = self.device.session();
+        (
+            session.limits_level(),
+            session.limits_pin_set(),
+            session.limits_unlocked(),
+            session.limits_wait_s(self.device.device_ms()),
+        )
     }
 
     /// Attach over the virtual equivalent of a physically secure serial link.
@@ -473,9 +516,11 @@ impl SimulatedDevice {
         self.device.take_announcements()
     }
 
-    /// Put a canned radio frame through the real device receive path.
+    /// Put a canned radio frame through the real device receive path, as
+    /// a measured reception that finished arriving at `now_ms`.
     pub fn inject_radio_rx(&mut self, bytes: &[u8], now_ms: u64) {
-        self.inject_radio_rx_with_info(bytes, &RadioRxInfo::measured(-82, 35, None), now_ms);
+        let info = RadioRxInfo::measured(-82, 35, None).ended_at(now_ms);
+        self.inject_radio_rx_with_info(bytes, &info, now_ms);
     }
 
     /// Put a radio frame through the real device receive path with the
@@ -522,6 +567,7 @@ impl SimulatedPlatform {
             snapshot: None,
             held_lists: None,
             lists: None,
+            limits: None,
             identity: None,
             identity_seed: 0,
             secret_generator: None,
@@ -831,6 +877,15 @@ impl SoftPlatform for SimulatedPlatform {
 
     fn store_lists(&mut self, record: Option<&[u8]>) -> Result<(), ()> {
         self.lists = record.map(<[u8]>::to_vec);
+        Ok(())
+    }
+
+    fn load_limits(&mut self) -> Option<Vec<u8>> {
+        self.limits.clone()
+    }
+
+    fn store_limits(&mut self, record: Option<&[u8]>) -> Result<(), ()> {
+        self.limits = record.map(<[u8]>::to_vec);
         Ok(())
     }
 
@@ -1342,19 +1397,19 @@ mod tests {
         let taken = sim.take_announcements();
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].kind, AnnouncementKind::Advertisement);
-        assert!(taken[0].channel_key.is_none());
+        assert!(taken[0].group_key.is_none());
         assert!(sim.take_announcements().is_empty(), "taking drains");
 
-        // A channel the device does not hold is refused by name, and
+        // A group the device does not hold is refused by name, and
         // nothing is recorded for it.
         let multicast = Announcement {
-            channel: Some([0xEE; items::CHANNEL_IDENTIFIER_LEN]),
+            group: Some([0xEE; items::SHORT_GROUP_ID_LEN]),
             ..Announcement::default()
         };
         let len = frame::announce(&mut request, 4, &multicast).unwrap();
         assert_eq!(
             status_of(exchange(&mut sim, &request[..len])),
-            Status::CHANNEL_NOT_FOUND.0
+            Status::GROUP_NOT_FOUND.0
         );
         assert!(sim.take_announcements().is_empty());
     }
@@ -1442,7 +1497,7 @@ mod tests {
             PropPayload::parse(response.payload).unwrap().value.to_vec()
         };
         // What the list reports of the keys, not the keys.
-        let defaults = read(&mut sim, prop::DEV_CHANNEL_KEYS);
+        let defaults = read(&mut sim, prop::DEV_GROUP_KEYS);
         assert!(!defaults.is_empty());
 
         let mut request = [0; 64];
@@ -1464,6 +1519,40 @@ mod tests {
         let len = frame::reset(&mut request, 5).unwrap();
         exchange(&mut sim, &request[..len]);
         assert!(read(&mut sim, prop::DEV_PEERS).is_empty());
-        assert_eq!(read(&mut sim, prop::DEV_CHANNEL_KEYS), defaults);
+        assert_eq!(read(&mut sim, prop::DEV_GROUP_KEYS), defaults);
+    }
+
+    /// The limits record is kept as it changes, outlives `CMD_CLEAR` and a
+    /// reboot, and goes only with a factory reset.
+    #[test]
+    fn the_limits_record_goes_only_with_a_factory_reset() {
+        let mut sim = SimulatedDevice::new(test_config());
+        attach(&mut sim);
+        let mut request = [0; 32];
+        let len = frame::prop_set(&mut request, 1, prop::LIMITS_PIN, b"2468").unwrap();
+        exchange(&mut sim, &request[..len]);
+        let len = frame::prop_set(&mut request, 2, prop::LIMITS, &[2]).unwrap();
+        exchange(&mut sim, &request[..len]);
+        let kept = sim.kept_limits().expect("kept").to_vec();
+        assert_eq!(kept[1], 2);
+
+        let len = frame::clear(&mut request, 3).unwrap();
+        exchange(&mut sim, &request[..len]);
+        let len = frame::reboot(&mut request, 4).unwrap();
+        exchange(&mut sim, &request[..len]);
+        assert_eq!(sim.kept_limits(), Some(&kept[..]));
+        assert_eq!(sim.device.session().limits_level(), 2);
+        assert!(sim.device.session().limits_pin_set());
+        assert_eq!(
+            sim.device.limits_unlock(b"0000"),
+            umsh_ulcp_device::Unlock::Wrong
+        );
+        assert_ne!(sim.kept_limits(), Some(&kept[..]), "a wrong PIN is kept");
+
+        attach(&mut sim);
+        let len = frame::factory_reset(&mut request, 5).unwrap();
+        exchange(&mut sim, &request[..len]);
+        assert_eq!(sim.kept_limits(), None);
+        assert_eq!(sim.device.session().limits_level(), 0);
     }
 }

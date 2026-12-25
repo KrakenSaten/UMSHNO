@@ -94,3 +94,4 @@ release tags were not pushed: they name upstream releases.
 | C3: held peers' receive baselines kept in a bounded counter store | Yes | `CounterStore::retain`; offer upstream |
 | P1: Route Retry holds a confirmed route in doubt | Yes (behavior) | Offer upstream |
 | P2: an administrator's receive baseline moves forward only | Yes (behavior) | Offer upstream with a note against UEP-0007 |
+| Upstream sync at `74ad379f6` (2026-12-25) | Yes | Merge commit; upstream's channel-to-group renames are followed in UMSHNO's own code (`HeldChannel` is `HeldGroup`), its `TransmitOutcome` replaces our rejected-frame result, and `trouble` is pinned to upstream's commit again |

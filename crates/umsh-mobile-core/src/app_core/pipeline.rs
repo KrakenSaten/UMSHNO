@@ -31,8 +31,8 @@ const TRANSIENT_PEERS_KEPT: u32 = 256;
 /// A hearing within this long of the last one written for the same peer
 /// is not written again, unless a watch is armed on the peer.
 const HEARING_SKIP_MS: i64 = 1_000;
-/// Prefix of a channel conversation's address.
-const CHANNEL_ADDRESS_PREFIX: &str = "ch:";
+/// Prefix of a group conversation's address.
+const GROUP_ADDRESS_PREFIX: &str = "ch:";
 
 #[derive(Default)]
 pub(super) struct PipelineState {
@@ -128,15 +128,8 @@ impl Worker {
         let update = session.take_update();
         // With no radio there is nowhere for a frame to go: fail it now,
         // or the session's pump would wait out its completion timeout.
-        #[cfg(test)]
-        let aired = self
-            .hooks
-            .air_without_driver
-            .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let aired = false;
         for frame in update.outbound_frames {
-            let _ = session.complete_outbound_frame(frame.id, aired);
+            let _ = session.complete_outbound_frame(frame.id, false);
         }
         if let Some(changes) = update.chat_changes {
             self.chat_changed(changes);
@@ -162,6 +155,15 @@ impl Worker {
                     .clone_from(&forward_secret);
                 MobileAppChangesRecord {
                     forward_secret_conversations: Some(forward_secret),
+                    ..MobileAppChangesRecord::default()
+                }
+            });
+        }
+        if let Some(sessions) = update.pfs_sessions {
+            self.shared.publish(|snapshot| {
+                snapshot.pfs_sessions.clone_from(&sessions);
+                MobileAppChangesRecord {
+                    pfs_sessions: Some(sessions),
                     ..MobileAppChangesRecord::default()
                 }
             });
@@ -321,12 +323,12 @@ impl Worker {
             heard_watches,
         } = changes;
         // A direct conversation the pass has not seen changes what it
-        // writes to the radio; a channel's never does.
+        // writes to the radio; a group's never does.
         let mut opened = false;
         {
             let mut pipeline = self.pipeline.borrow_mut();
             for address in &conversations {
-                if !address.starts_with(super::bootstrap::CHANNEL_ADDRESS_PREFIX) {
+                if !address.starts_with(super::bootstrap::GROUP_ADDRESS_PREFIX) {
                     opened |= pipeline.known_conversations.insert(address.clone());
                 }
             }
@@ -369,31 +371,26 @@ impl Worker {
         let Some(owner) = self.owner() else {
             return Mutes::default();
         };
-        let channels: HashMap<String, bool> = self
+        let groups: HashMap<String, bool> = self
             .store
-            .channels(owner.clone())
+            .groups(owner.clone())
             .unwrap_or_default()
             .into_iter()
-            .map(|channel| {
-                (
-                    channel.id,
-                    channel.joined_phone && channel.notifications_enabled,
-                )
-            })
+            .map(|group| (group.id, group.joined_phone && group.notifications_enabled))
             .collect();
-        let channel_conversations = self
+        let group_conversations = self
             .store
-            .list_channel_conversations(owner.clone())
+            .list_group_conversations(owner.clone())
             .unwrap_or_default()
             .into_iter()
             .map(|conversation| {
-                let enabled = channels
-                    .get(&conversation.channel_id)
+                let enabled = groups
+                    .get(&conversation.group_record_id)
                     .copied()
                     .unwrap_or(false);
                 (
                     conversation.conversation_address,
-                    (conversation.channel_id, enabled),
+                    (conversation.group_record_id, enabled),
                 )
             })
             .collect();
@@ -410,7 +407,7 @@ impl Worker {
             })
             .collect();
         Mutes {
-            channels: channel_conversations,
+            groups: group_conversations,
             direct,
         }
     }
@@ -490,11 +487,32 @@ impl Worker {
             }
             _ => MobilePeerUpsertRecord::default(),
         };
-        match self
+        // Meeting someone accepts them: saved, and a request of theirs
+        // becomes their conversation.
+        let stored = self
             .store
-            .upsert_peer(owner, contact.peer_address.clone(), upsert)
-        {
-            Ok(()) => Some(contact.peer_address.clone()),
+            .upsert_peer(
+                owner.clone(),
+                contact.peer_address.clone(),
+                MobilePeerUpsertRecord {
+                    is_saved: true,
+                    ..upsert
+                },
+            )
+            .map_err(MobileAppError::from)
+            .and_then(|()| self.accept_held_if_requested(&owner, &contact.peer_address));
+        match stored {
+            Ok(accepted) => {
+                self.push_senders();
+                if accepted {
+                    self.shared.publish(|_| MobileAppChangesRecord {
+                        conversations_changed: true,
+                        transcripts: vec![contact.peer_address.clone()],
+                        ..MobileAppChangesRecord::default()
+                    });
+                }
+                Some(contact.peer_address.clone())
+            }
             Err(error) => {
                 log::error!(error:? = error; "an exchanged contact was not kept");
                 None
@@ -588,18 +606,21 @@ fn node_hint(address: &str) -> Option<[u8; 3]> {
 /// Which conversations may notify, for one batch.
 #[derive(Default)]
 struct Mutes {
-    /// By conversation address: the channel, and whether it may notify.
-    channels: BTreeMap<String, (String, bool)>,
-    /// By peer address. A conversation with no row may notify.
+    /// By conversation address: the group record ID, and whether it may
+    /// notify.
+    groups: BTreeMap<String, (String, bool)>,
+    /// By peer address. An address with no conversation may notify: one
+    /// of a request is never told of here, the store having told of it
+    /// as a request.
     direct: BTreeMap<String, bool>,
 }
 
 impl Mutes {
-    /// Whether `conversation` may notify, and the channel it is.
+    /// Whether `conversation` may notify, and its group record ID.
     fn allows(&self, conversation: &str) -> Option<Option<String>> {
-        if conversation.starts_with(CHANNEL_ADDRESS_PREFIX) {
-            let (channel_id, enabled) = self.channels.get(conversation)?;
-            enabled.then(|| Some(channel_id.clone()))
+        if conversation.starts_with(GROUP_ADDRESS_PREFIX) {
+            let (group_record_id, enabled) = self.groups.get(conversation)?;
+            enabled.then(|| Some(group_record_id.clone()))
         } else {
             self.direct
                 .get(conversation)
@@ -613,10 +634,10 @@ impl Mutes {
         &self,
         failure: MobileStoredChatDeliveryFailureRecord,
     ) -> Option<MobileNotificationEventRecord> {
-        let channel_id = self.allows(&failure.conversation_address)?;
+        let group_record_id = self.allows(&failure.conversation_address)?;
         Some(MobileNotificationEventRecord::DeliveryFailure {
             conversation: failure.conversation_address,
-            channel_id,
+            group_record_id,
             body: failure.body,
             undelivered: failure.undelivered,
         })
@@ -629,9 +650,15 @@ impl Mutes {
         &self,
         notifications: Vec<MobileChatNotificationRecord>,
     ) -> Vec<MobileNotificationEventRecord> {
+        // Requests are told of once, however many the batches opened.
+        let mut requests = None;
         let subjects: Vec<_> = notifications
             .into_iter()
             .filter_map(|notification| match notification {
+                MobileChatNotificationRecord::Requests { count } => {
+                    requests = Some(count);
+                    None
+                }
                 MobileChatNotificationRecord::Message { target } => {
                     (!target.silent).then_some(Subject {
                         conversation: target.conversation_address,
@@ -667,14 +694,14 @@ impl Mutes {
         let mut events = Vec::new();
         for subject in subjects {
             let count = counts[&subject.conversation];
-            let Some(channel_id) = self.allows(&subject.conversation) else {
+            let Some(group_record_id) = self.allows(&subject.conversation) else {
                 continue;
             };
             if count > 1 {
                 if summarized.insert(subject.conversation.clone()) {
                     events.push(MobileNotificationEventRecord::Summary {
                         conversation: subject.conversation,
-                        channel_id,
+                        group_record_id,
                         count,
                     });
                 }
@@ -682,7 +709,7 @@ impl Mutes {
             }
             events.push(MobileNotificationEventRecord::Message {
                 conversation: subject.conversation,
-                channel_id,
+                group_record_id,
                 sender_address: subject.sender_address,
                 sender_handle: subject.sender_handle,
                 sender_hint: subject
@@ -693,6 +720,9 @@ impl Mutes {
                 is_status: subject.is_status,
                 reaction: subject.reaction,
             });
+        }
+        if let Some(count) = requests {
+            events.push(MobileNotificationEventRecord::Requests { count });
         }
         events
     }
@@ -768,5 +798,22 @@ pub(super) fn node_kind(role_code: u8) -> MobileStoredNodeKind {
         6 => MobileStoredNodeKind::ChatRoom,
         7 => MobileStoredNodeKind::TemporarySession,
         _ => MobileStoredNodeKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_told_of_once_a_batch_with_nothing_of_what_they_say() {
+        let events = Mutes::default().arrivals(vec![
+            MobileChatNotificationRecord::Requests { count: 2 },
+            MobileChatNotificationRecord::Requests { count: 3 },
+        ]);
+        assert_eq!(
+            events,
+            vec![MobileNotificationEventRecord::Requests { count: 3 }]
+        );
     }
 }

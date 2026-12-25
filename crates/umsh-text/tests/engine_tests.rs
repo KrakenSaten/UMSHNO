@@ -3,7 +3,7 @@
 
 #![cfg(feature = "std")]
 
-use umsh_core::{ChannelTag, NodeHint, PublicKey};
+use umsh_core::{NodeHint, PublicKey, ShortGroupId};
 use umsh_text::codec;
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{
@@ -13,22 +13,23 @@ use umsh_text::engine::{
     RepairRefused, ResolvedRef, StreamCheckpoint, destination_for,
 };
 use umsh_text::model::option;
-use umsh_text::validate::{DeliveryPath, DirectChannelProfile, Envelope, ValidateError};
+use umsh_text::requests::Standing;
+use umsh_text::validate::{DeliveryPath, DirectAndGroupProfile, Envelope, ValidateError};
 use umsh_text::{
     ConversationKey, Fragment, MessageSequence, MessageType, SenderScope, TextMessage, WireRef,
 };
 
 const LOCAL: PublicKey = PublicKey([0xAA; 32]);
 const PEER: PublicKey = PublicKey([0x11; 32]);
-const CHANNEL: ChannelTag = ChannelTag([
+const GROUP: ShortGroupId = ShortGroupId([
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
 ]);
 const MEMBER_HINT: NodeHint = NodeHint([0x33, 0x44, 0x55]);
 
-type TestEngine = Engine<DirectChannelProfile, 4, 24>;
+type TestEngine = Engine<DirectAndGroupProfile, 4, 24>;
 
 fn engine() -> TestEngine {
-    Engine::new(DirectChannelProfile, LOCAL, EngineConfig::default(), 42)
+    Engine::new(DirectAndGroupProfile, LOCAL, EngineConfig::default(), 42)
 }
 
 fn direct_conv() -> ConversationKey {
@@ -44,7 +45,7 @@ fn direct_envelope() -> Envelope {
 }
 
 fn group_conv() -> ConversationKey {
-    ConversationKey::ChannelGroup { channel: CHANNEL }
+    ConversationKey::GroupChat { group: GROUP }
 }
 
 fn group_envelope() -> Envelope {
@@ -110,6 +111,10 @@ enum Drained {
     },
     Delete {
         original: ResolvedRef,
+    },
+    Placeholder {
+        handle: MessageHandle,
+        presence: Presence,
     },
     Event(Event),
     Diagnostic(Diagnostic),
@@ -195,6 +200,10 @@ fn drain(engine: &mut TestEngine) -> Vec<Drained> {
                     body: engine.body(&body).to_string(),
                 },
                 MutationKind::Delete { original, .. } => Drained::Delete { original },
+                MutationKind::Placeholder { presence } => Drained::Placeholder {
+                    handle: mutation.handle,
+                    presence,
+                },
             },
             Output::Event(event) => Drained::Event(event),
             Output::Diagnostic(diagnostic) => Drained::Diagnostic(diagnostic),
@@ -265,12 +274,16 @@ fn compose_commits_checkpoint_before_transmit_and_announces_reset_once() {
         outputs[0],
         Drained::StoreCheckpoint { next_id: 1, .. }
     ));
+    assert!(matches!(
+        outputs[1],
+        Drained::DeleteArchive { message_id: 0 }
+    ));
     let Drained::Transmit {
         destination,
         payload,
-    } = &outputs[1]
+    } = &outputs[2]
     else {
-        panic!("expected transmit, got {:?}", outputs[1]);
+        panic!("expected transmit, got {:?}", outputs[2]);
     };
     assert_eq!(*destination, Destination::Peer(PEER));
     let message = parse_payload(payload);
@@ -282,7 +295,7 @@ fn compose_commits_checkpoint_before_transmit_and_announces_reset_once() {
         client_token,
         wire_id,
         ..
-    } = &outputs[2]
+    } = &outputs[3]
     else {
         panic!("expected insert mutation");
     };
@@ -302,7 +315,7 @@ fn compose_commits_checkpoint_before_transmit_and_announces_reset_once() {
         )
         .unwrap();
     let outputs = drain(&mut engine);
-    let Drained::Transmit { payload, .. } = &outputs[1] else {
+    let Drained::Transmit { payload, .. } = &outputs[2] else {
         panic!("expected transmit");
     };
     let message = parse_payload(payload);
@@ -333,7 +346,7 @@ fn restore_checkpoint_continues_without_reset() {
         )
         .unwrap();
     let outputs = drain(&mut engine);
-    let Drained::Transmit { payload, .. } = &outputs[1] else {
+    let Drained::Transmit { payload, .. } = &outputs[2] else {
         panic!("expected transmit");
     };
     let message = parse_payload(payload);
@@ -360,6 +373,17 @@ fn compose_fragments_large_body() {
         )
         .unwrap();
     let outputs = drain(&mut engine);
+    assert!(matches!(
+        outputs[1],
+        Drained::DeleteArchive { message_id: 0 }
+    ));
+    assert!(matches!(outputs[2], Drained::Transmit { .. }));
+    assert!(
+        !outputs[2..]
+            .iter()
+            .any(|output| matches!(output, Drained::DeleteArchive { .. })),
+        "retire the previous archive exactly once before fragment zero"
+    );
 
     let transmits: Vec<_> = outputs
         .iter()
@@ -416,7 +440,7 @@ fn a_me_prefix_makes_typed_text_status_text() {
         .compose(direct_conv(), 7, ComposeIntent::typed("/me waves"), 0)
         .unwrap();
     let outputs = drain(&mut engine);
-    let Drained::Transmit { payload, .. } = &outputs[1] else {
+    let Drained::Transmit { payload, .. } = &outputs[2] else {
         panic!("expected transmit");
     };
     let message = parse_payload(payload);
@@ -472,7 +496,7 @@ fn compose_edit_and_delete_reuse_original_reference() {
         )
         .unwrap();
     let outputs = drain(&mut engine);
-    let Drained::Transmit { payload, .. } = &outputs[1] else {
+    let Drained::Transmit { payload, .. } = &outputs[2] else {
         panic!("expected transmit");
     };
     let message = parse_payload(payload);
@@ -494,7 +518,7 @@ fn compose_edit_and_delete_reuse_original_reference() {
         )
         .unwrap();
     let outputs = drain(&mut engine);
-    let Drained::Transmit { payload, .. } = &outputs[1] else {
+    let Drained::Transmit { payload, .. } = &outputs[2] else {
         panic!("expected transmit");
     };
     let message = parse_payload(payload);
@@ -535,7 +559,10 @@ fn a_bodyless_message_is_held_to_the_budget() {
     let outputs = drain(&mut engine);
     assert!(!outputs.iter().any(|output| matches!(
         output,
-        Drained::Transmit { .. } | Drained::DeleteArchive { .. } | Drained::Delete { .. }
+        Drained::StoreCheckpoint { .. }
+            | Drained::Transmit { .. }
+            | Drained::DeleteArchive { .. }
+            | Drained::Delete { .. }
     )));
 
     // Within the budget, the same delete goes out.
@@ -554,6 +581,189 @@ fn a_bodyless_message_is_held_to_the_budget() {
         outputs
             .iter()
             .any(|output| matches!(output, Drained::DeleteArchive { .. }))
+    );
+}
+
+#[test]
+fn wire_references_distinguish_generations_across_rollover() {
+    let mut first = engine();
+    let conversation = direct_conv();
+    first.restore(
+        &[StreamCheckpoint {
+            conversation,
+            next_id: 255,
+            epoch: 3,
+        }],
+        0,
+    );
+    let mut checkpoint = None;
+    for (i, expected_epoch) in [3, 4].into_iter().enumerate() {
+        first
+            .compose(conversation, 1, ComposeIntent::typed("hi"), i as u64)
+            .unwrap();
+        let mut retired = false;
+        while let Some(output) = first.poll_output() {
+            match output {
+                Output::StoreCheckpoint { next_id, epoch, .. } => {
+                    checkpoint = Some(StreamCheckpoint {
+                        conversation,
+                        next_id,
+                        epoch,
+                    });
+                }
+                Output::DeleteArchive { message_id, .. } => {
+                    assert_eq!(message_id, 255u8.wrapping_add(i as u8));
+                    retired = true;
+                }
+                Output::Transmit(tx) => {
+                    assert!(retired);
+                    assert!(!parse_payload(&tx.payload).sequence_reset);
+                }
+                Output::StoreMessage(m) => {
+                    let MutationKind::Insert { epoch, .. } = m.kind else {
+                        panic!()
+                    };
+                    assert_eq!(epoch, expected_epoch);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checkpoint.unwrap().epoch, 4);
+    }
+    let mut restored = engine();
+    restored.restore(&[checkpoint.unwrap()], 0);
+    let delete = |message_id, epoch| ComposeIntent::Delete {
+        original: ComposeRef::Wire { message_id, epoch },
+    };
+    assert_eq!(
+        restored.compose(conversation, 2, delete(0, 3), 2),
+        Err(ComposeError::UnknownOriginal)
+    );
+    let reply = |message_id, epoch| ComposeIntent::Reply {
+        body: "reply",
+        status: false,
+        regarding: RegardingRef::Wire {
+            message_id,
+            direction: Direction::Outbound,
+            sender_hint: None,
+            epoch: Some(epoch),
+        },
+    };
+    assert_eq!(
+        restored.compose(conversation, 2, reply(0, 3), 2),
+        Err(ComposeError::UnknownRegarding)
+    );
+    assert!(restored.adopt(conversation, 0, 3, 2).is_none());
+    assert!(restored.adopt(conversation, 255, 3, 2).is_some());
+    restored.compose(conversation, 2, reply(255, 3), 2).unwrap();
+    restored
+        .compose(conversation, 3, delete(255, 3), 3)
+        .unwrap();
+    restored.compose(conversation, 4, delete(0, 4), 4).unwrap();
+}
+
+#[test]
+fn edits_advance_the_reference_window_even_when_handles_are_still_cached() {
+    let mut engine = engine();
+    let original = engine
+        .compose(direct_conv(), 1, ComposeIntent::typed("first"), 0)
+        .unwrap();
+    drain(&mut engine);
+    let edit = ComposeIntent::Edit {
+        original: ComposeRef::Handle(original),
+        body: "updated",
+    };
+    for now in 1..=128 {
+        engine.compose(direct_conv(), 2, edit, now).unwrap();
+        drain(&mut engine);
+    }
+    assert_eq!(
+        engine.compose(direct_conv(), 3, edit, 129),
+        Err(ComposeError::UnknownOriginal)
+    );
+}
+
+#[test]
+fn a_revision_cancels_a_lookup_of_the_superseded_body() {
+    let mut engine = engine();
+    let original = engine
+        .compose(direct_conv(), 1, ComposeIntent::typed("old"), 0)
+        .unwrap();
+    let archived = drain(&mut engine)
+        .into_iter()
+        .find_map(|o| match o {
+            Drained::Transmit { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .unwrap();
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &resend_request(0, false),
+        1000,
+    );
+    let request = drain(&mut engine)
+        .into_iter()
+        .find_map(|o| match o {
+            Drained::LookupOutbound { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    engine
+        .compose(
+            direct_conv(),
+            2,
+            ComposeIntent::Delete {
+                original: ComposeRef::Handle(original),
+            },
+            1001,
+        )
+        .unwrap();
+    drain(&mut engine);
+    engine.archive_result(request, ArchiveResult::Found { payload: &archived }, 1002);
+    assert!(
+        !drain(&mut engine)
+            .iter()
+            .any(|o| matches!(o, Drained::Transmit { .. }))
+    );
+}
+
+#[test]
+fn unrelated_edits_do_not_orphan_a_resendable_revision() {
+    let mut engine = engine();
+    let first = engine
+        .compose(direct_conv(), 1, ComposeIntent::typed("first"), 0)
+        .unwrap();
+    let edit = |original| ComposeIntent::Edit {
+        original: ComposeRef::Handle(original),
+        body: "revised",
+    };
+    engine.compose(direct_conv(), 2, edit(first), 1).unwrap();
+    let other = engine
+        .compose(direct_conv(), 3, ComposeIntent::typed("other"), 2)
+        .unwrap();
+    drain(&mut engine);
+    for i in 0..8 {
+        engine
+            .compose(direct_conv(), 4, edit(other), 3 + i)
+            .unwrap();
+        drain(&mut engine);
+    }
+    engine
+        .compose(
+            direct_conv(),
+            5,
+            ComposeIntent::Delete {
+                original: ComposeRef::Handle(first),
+            },
+            12,
+        )
+        .unwrap();
+    assert!(
+        drain(&mut engine)
+            .iter()
+            .any(|o| matches!(o, Drained::DeleteArchive { message_id: 1 }))
     );
 }
 
@@ -725,11 +935,11 @@ fn compose_reply_uses_conversation_reference_form() {
     let Drained::Transmit {
         destination,
         payload,
-    } = &outputs[1]
+    } = &outputs[2]
     else {
         panic!("expected transmit");
     };
-    assert_eq!(*destination, Destination::Channel(CHANNEL));
+    assert_eq!(*destination, Destination::Group(GROUP));
     let message = parse_payload(payload);
     assert_eq!(message.message_type, MessageType::Status);
     assert_eq!(
@@ -800,7 +1010,7 @@ fn reaction_to_inbound_message_by_wire_ref() {
 
 #[test]
 fn reaction_to_inbound_group_message_needs_a_sender_hint() {
-    // A bare ID is meaningless in a channel group: every member numbers its
+    // A bare ID is meaningless in a Group Chat: every member numbers its
     // own stream.
     let mut engine = engine();
     let error = engine
@@ -1688,11 +1898,9 @@ fn exhausted_gap_flips_placeholder_to_unavailable() {
     for step in 0..12u64 {
         engine.tick(2_200 + step * 8_200);
         for output in drain(&mut engine) {
-            if let Drained::Insert {
+            if let Drained::Placeholder {
                 handle,
-                wire_id: Some(1),
                 presence: Presence::Unavailable,
-                ..
             } = output
             {
                 flipped = Some(handle);
@@ -1704,6 +1912,241 @@ fn exhausted_gap_flips_placeholder_to_unavailable() {
         Some(placeholder_handle),
         "exhausted gap becomes an unavailable marker on the same handle"
     );
+}
+
+/// The answer to the last request a gap sends fills it like any other: the
+/// gap is given up a retry interval after that request, not as it goes out.
+#[test]
+fn the_answer_to_the_last_request_fills_the_gap() {
+    let mut engine = engine();
+    feed(&mut engine, &direct_envelope(), None, &sequenced(0, "a"), 0);
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(2, "c"),
+        100,
+    );
+    let placeholder = drain(&mut engine)
+        .iter()
+        .find_map(|output| match output {
+            Drained::Insert {
+                handle,
+                presence: Presence::GapPending,
+                ..
+            } => Some(*handle),
+            _ => None,
+        })
+        .expect("gap placeholder");
+
+    let budget = usize::from(EngineConfig::default().max_repair_attempts);
+    let mut sent = 0;
+    let mut now_ms = 100;
+    while sent < budget {
+        now_ms += 100;
+        engine.tick(now_ms);
+        let outputs = drain(&mut engine);
+        sent += transmits(&outputs);
+        assert_eq!(redrawn(&outputs, placeholder), None, "at {now_ms} ms");
+    }
+
+    // The answer, just before the interval is up.
+    now_ms += EngineConfig::default().request_retry_ms - 1;
+    engine.tick(now_ms);
+    assert!(drain(&mut engine).is_empty());
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(1, "b"),
+        now_ms,
+    );
+    let outputs = drain(&mut engine);
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        Drained::Insert { handle, presence: Presence::Present, body, late: true, .. }
+            if *handle == placeholder && body == "b"
+    )));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        Drained::Event(Event::RepairFinished {
+            message_id: 1,
+            outcome: RepairOutcome::Repaired,
+            ..
+        })
+    )));
+    engine.tick(now_ms + 600_000);
+    let outputs = drain(&mut engine);
+    assert_eq!(transmits(&outputs), 0);
+    assert_eq!(redrawn(&outputs, placeholder), None);
+}
+
+/// A stream let go of to make room for another takes its gaps with it:
+/// nothing repairs them any more, so none is left waiting.
+#[test]
+fn an_evicted_stream_leaves_no_gap_waiting() {
+    let mut engine = engine();
+    feed(&mut engine, &direct_envelope(), None, &sequenced(0, "a"), 0);
+    feed(&mut engine, &direct_envelope(), None, &sequenced(9, "j"), 1);
+    let slots = waiting(Vec::new(), &drain(&mut engine));
+    assert_eq!(slots.len(), 8);
+
+    // As many more senders as there are streams.
+    for index in 0..16 {
+        let envelope = stranger_envelope(stranger(index));
+        feed(
+            &mut engine,
+            &envelope,
+            None,
+            &sequenced(0, "hi"),
+            10 + u64::from(index),
+        );
+    }
+    assert_eq!(waiting(slots, &drain(&mut engine)), []);
+}
+
+/// An answer finds the slot held for it however many messages came since,
+/// and a slot whose ID has come around again waits no more.
+#[test]
+fn an_answer_fills_its_slot_after_many_newer_messages() {
+    let mut engine = engine();
+    let envelope = stranger_envelope(stranger(1));
+    let hear = |engine: &mut TestEngine, id: u8, now_ms| {
+        feed_as(
+            engine,
+            &envelope,
+            &encoded(&sequenced(id, "x")),
+            Standing::Unaccepted,
+            now_ms,
+        );
+        drain(engine)
+    };
+    hear(&mut engine, 0, 0);
+    let slots = waiting(Vec::new(), &hear(&mut engine, 3, 1));
+    let [one, two] = slots[..] else {
+        panic!("two slots: {slots:?}");
+    };
+    for id in 4..40 {
+        hear(&mut engine, id, u64::from(id));
+    }
+    let outputs = hear(&mut engine, 1, 50);
+    assert_eq!(redrawn(&outputs, one), Some(Presence::Present));
+
+    for id in 40..=u8::MAX {
+        assert_eq!(redrawn(&hear(&mut engine, id, 60), two), None);
+    }
+    hear(&mut engine, 0, 70);
+    hear(&mut engine, 1, 71);
+    // Another message 2, not the one the slot was held for.
+    let outputs = hear(&mut engine, 2, 72);
+    assert_eq!(redrawn(&outputs, two), Some(Presence::Unavailable));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        Drained::Insert { handle, late: false, .. } if *handle != two
+    )));
+}
+
+/// Being told again that a stranger is one takes nothing: not even a
+/// reassembly past their share, which the user asked for.
+#[test]
+fn an_unchanged_standing_takes_nothing() {
+    let mut engine = engine();
+    let key = stranger(1);
+    let envelope = stranger_envelope(key);
+    let hear = |engine: &mut TestEngine, id, now_ms| {
+        let part = fragment_msg(id, 0, 2, b"ab");
+        feed_as(engine, &envelope, &part, Standing::Unaccepted, now_ms);
+        drain(engine)
+    };
+    let handle = shown_handle(&hear(&mut engine, 5, 0));
+    let expired = EngineConfig::default().reassembly_ttl_ms + 1;
+    tick_through(&mut engine, 0, expired);
+    hear(&mut engine, 6, expired);
+    let partial = PartialMessage {
+        conversation: envelope.conversation,
+        sender: envelope.sender,
+        sender_key: Some(key),
+        count: 2,
+        newest_id: Some(6),
+        ..member_partial("ab", expired)
+    };
+    engine
+        .request_missing(&partial, Some(handle), expired)
+        .expect("it can be asked for");
+    assert!(engine.set_standing(|_| Standing::Unaccepted, expired));
+    let outputs = tick_through(&mut engine, expired, expired + 4_000);
+    assert_eq!(finished(&outputs), []);
+    // Both parts, as the one shown is no longer held.
+    assert_eq!(asked(&outputs), [0, 1]);
+}
+
+/// Every sender's last request running out in one tick, as after the host
+/// slept, says more than the output queue holds. What does not fit waits.
+#[test]
+fn many_gaps_running_out_at_once_are_all_given_up() {
+    let mut engine = engine();
+    let mut slots = Vec::new();
+    let envelopes: Vec<Envelope> = (0..16)
+        .map(|index| stranger_envelope(stranger(index)))
+        .collect();
+    for envelope in &envelopes {
+        for id in [0, 2] {
+            feed(&mut engine, envelope, None, &sequenced(id, "x"), 10);
+            slots = waiting(slots, &drain(&mut engine));
+        }
+    }
+    assert_eq!(slots.len(), 16);
+    // Every request has gone, and the last answers are still awaited.
+    let mut now_ms = 10;
+    let mut requests = 0;
+    while requests < 16 * 4 {
+        now_ms += 500;
+        engine.tick(now_ms);
+        let outputs = drain(&mut engine);
+        requests += outputs
+            .iter()
+            .filter(|output| matches!(output, Drained::Transmit { .. }))
+            .count();
+        slots = waiting(slots, &outputs);
+    }
+    for envelope in &envelopes[..4] {
+        let part = fragment_msg(3, 0, 2, b"ab");
+        engine.receive(envelope, None, &part, now_ms).unwrap();
+        drain(&mut engine);
+    }
+    for step in 1..4 {
+        engine.tick(now_ms + 120_000 * step);
+        slots = waiting(slots, &drain(&mut engine));
+    }
+    assert_eq!(engine.lost_outputs(), 0);
+    assert_eq!(slots, []);
+}
+
+/// Every stream losing its standing at once says more than the output queue
+/// holds. Nothing is lost, and no slot of an evicted stream is left waiting
+/// for a repair that nobody holds.
+#[test]
+fn every_stream_losing_its_standing_leaves_no_slot_unaccounted_for() {
+    let mut engine = engine();
+    let mut slots = Vec::new();
+    for index in 0..16 {
+        let envelope = stranger_envelope(stranger(index));
+        for id in [0, 9] {
+            feed(&mut engine, &envelope, None, &sequenced(id, "x"), 10);
+            slots = waiting(slots, &drain(&mut engine));
+        }
+    }
+    assert_eq!(slots.len(), 16 * 8);
+    while !engine.set_standing(|_| Standing::Unaccepted, 20) {
+        slots = waiting(slots, &drain(&mut engine));
+    }
+    slots = waiting(slots, &drain(&mut engine));
+    assert_eq!(engine.lost_outputs(), 0);
+    assert_eq!(slots.len(), umsh_text::requests::UNACCEPTED_STREAMS * 8);
+    for slot in slots {
+        assert_eq!(engine.request_repair(slot, 30), Ok(()));
+        drain(&mut engine);
+    }
 }
 
 /// A sender that disclaims the missing frame flips its placeholder to
@@ -1740,7 +2183,7 @@ fn disclaimed_gap_flips_placeholder_to_unavailable() {
     let outputs = drain(&mut engine);
     assert!(
         outputs.iter().any(|output| matches!(output,
-            Drained::Insert { handle, wire_id: Some(1), presence: Presence::Unavailable, .. }
+            Drained::Placeholder { handle, presence: Presence::Unavailable }
                 if *handle == placeholder_handle)),
         "disclaimed gap becomes an unavailable marker in place"
     );
@@ -1912,10 +2355,10 @@ fn a_second_edit_retires_the_first_edits_archive() {
         .unwrap();
     let outputs = drain(&mut engine);
     assert!(
-        !outputs
+        !outputs[3..]
             .iter()
             .any(|output| matches!(output, Drained::DeleteArchive { message_id: 1 })),
-        "the first edit is still current"
+        "the first edit must remain archived after its transmission"
     );
 
     engine
@@ -2850,8 +3293,9 @@ fn fragmented_message_partial_render_then_completion() {
         unreachable!()
     };
     let handle = *handle;
-    assert_eq!(body, "one [PENDING]");
+    assert_eq!(body, "one …");
     assert!(matches!(status, CompletionStatus::Partial { count: 3, .. }));
+    assert_eq!(gaps(status), [(4, false)]);
 
     engine
         .receive(&envelope, None, &fragment_msg(5, 2, 3, b"three"), 10)
@@ -2859,7 +3303,8 @@ fn fragmented_message_partial_render_then_completion() {
     let outputs = drain(&mut engine);
     assert!(outputs.iter().any(|output| matches!(
         output,
-        Drained::UpdateBody { body, .. } if body == "one [PENDING]three"
+        Drained::UpdateBody { body, status, .. }
+            if body == "one …three" && gaps(status) == [(4, false)]
     )));
 
     engine
@@ -2928,7 +3373,7 @@ fn repair_test_engine() -> TestEngine {
         fragment_grace_ms: 2_000,
         ..EngineConfig::default()
     };
-    Engine::new(DirectChannelProfile, LOCAL, config, 42)
+    Engine::new(DirectAndGroupProfile, LOCAL, config, 42)
 }
 
 #[test]
@@ -3028,7 +3473,7 @@ fn fragmented_repair_serializes_four_attempts_before_advancing() {
 }
 
 #[test]
-fn expired_reassembly_finalizes_with_missing_sentinel() {
+fn expired_reassembly_finalizes_with_its_gap() {
     let mut engine = engine();
     let envelope = direct_envelope();
     engine
@@ -3039,8 +3484,11 @@ fn expired_reassembly_finalizes_with_missing_sentinel() {
     let outputs = drain(&mut engine);
     assert!(outputs.iter().any(|output| matches!(
         output,
-        Drained::UpdateBody { body, status: CompletionStatus::Partial { finalized: true, .. }, .. }
-            if body == "kept [MISSING]"
+        Drained::UpdateBody {
+            body,
+            status: status @ CompletionStatus::Partial { finalized: true, .. },
+            ..
+        } if body == "kept …" && gaps(status) == [(5, false)]
     )));
     assert!(outputs.iter().any(|output| matches!(
         output,
@@ -3070,8 +3518,11 @@ fn fragment_unavailable_marks_portion_and_settles() {
     let outputs = drain(&mut engine);
     assert!(outputs.iter().any(|output| matches!(
         output,
-        Drained::UpdateBody { body, status: CompletionStatus::Partial { finalized: true, .. }, .. }
-            if body == "kept [UNAVAILABLE]"
+        Drained::UpdateBody {
+            body,
+            status: status @ CompletionStatus::Partial { finalized: true, .. },
+            ..
+        } if body == "kept …" && gaps(status) == [(5, true)]
     )));
 }
 
@@ -3114,8 +3565,11 @@ fn fragment_unavailable_past_the_assembly_is_ignored() {
     engine.receive(&envelope, None, &report(1, 2), 100).unwrap();
     assert!(drain(&mut engine).iter().any(|output| matches!(
         output,
-        Drained::UpdateBody { body, status: CompletionStatus::Partial { finalized: true, .. }, .. }
-            if body == "kept [UNAVAILABLE]"
+        Drained::UpdateBody {
+            body,
+            status: status @ CompletionStatus::Partial { finalized: true, .. },
+            ..
+        } if body == "kept …" && gaps(status) == [(5, true)]
     )));
 }
 
@@ -3124,7 +3578,7 @@ fn fragment_unavailable_past_the_assembly_is_ignored() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn group_repair_needs_full_key_and_uses_flagged_blind_unicast() {
+fn group_repair_needs_full_key_and_uses_flagged_group_unicast() {
     let mut engine = engine();
     let member_key = PublicKey([0x33; 32]);
 
@@ -3148,7 +3602,7 @@ fn group_repair_needs_full_key_and_uses_flagged_blind_unicast() {
         })
     )));
 
-    // With the full key: blind-unicast request carrying the group flag.
+    // With the full key: group-unicast request carrying the group flag.
     let mut engine = engine2();
     speak(&mut engine, 0);
     feed(
@@ -3180,12 +3634,12 @@ fn group_repair_needs_full_key_and_uses_flagged_blind_unicast() {
         .expect("group repair request");
     assert_eq!(
         destination,
-        Destination::ChannelPeer {
-            channel: CHANNEL,
+        Destination::GroupPeer {
+            group: GROUP,
             peer: member_key
         }
     );
-    assert!(request.channel_group_resend);
+    assert!(request.group_resend);
     assert_eq!(request.sequence, Some(MessageSequence::unfragmented(1)));
 }
 
@@ -3233,14 +3687,38 @@ fn requests(outputs: &[Drained]) -> usize {
         .count()
 }
 
-/// The presence a placeholder was last redrawn with, if it was.
+/// The presence a placeholder was last redrawn or filled with, if it was.
 fn redrawn(outputs: &[Drained], placeholder: MessageHandle) -> Option<Presence> {
     outputs.iter().rev().find_map(|output| match output {
         Drained::Insert {
             handle, presence, ..
-        } if *handle == placeholder => Some(*presence),
+        }
+        | Drained::Placeholder { handle, presence }
+            if *handle == placeholder =>
+        {
+            Some(*presence)
+        }
         _ => None,
     })
+}
+
+/// The slots still waiting for a missing message after `outputs`, given
+/// those that were before.
+fn waiting(mut slots: Vec<MessageHandle>, outputs: &[Drained]) -> Vec<MessageHandle> {
+    for output in outputs {
+        let (Drained::Insert {
+            handle, presence, ..
+        }
+        | Drained::Placeholder { handle, presence }) = output
+        else {
+            continue;
+        };
+        slots.retain(|held| held != handle);
+        if matches!(presence, Presence::GapPending | Presence::GapIdle) {
+            slots.push(*handle);
+        }
+    }
+    slots
 }
 
 #[test]
@@ -3299,7 +3777,7 @@ fn a_quiet_member_holds_group_gaps_for_the_user() {
             _ => None,
         })
         .expect("the request the user asked for");
-    assert!(request.channel_group_resend);
+    assert!(request.group_resend);
     assert_eq!(request.sequence, Some(MessageSequence::unfragmented(1)));
 
     // Unanswered, it goes back to waiting rather than trying again.
@@ -3385,15 +3863,15 @@ fn a_gap_filled_before_it_is_asked_for_is_no_longer_pending() {
 #[test]
 fn a_group_resend_request_for_an_id_never_sent_goes_unanswered() {
     let mut engine = engine();
-    let blind = Envelope {
-        path: DeliveryPath::BlindUnicast,
-        conversation: ConversationKey::ChannelDirect {
-            channel: CHANNEL,
+    let unicast = Envelope {
+        path: DeliveryPath::GroupUnicast,
+        conversation: ConversationKey::GroupDirect {
+            group: GROUP,
             peer: PEER,
         },
         sender: SenderScope::Peer(PEER),
     };
-    feed(&mut engine, &blind, None, &resend_request(0, true), 1_000);
+    feed(&mut engine, &unicast, None, &resend_request(0, true), 1_000);
     let outputs = drain(&mut engine);
     assert!(outputs.iter().any(|output| matches!(
         output,
@@ -3423,7 +3901,7 @@ fn speak(engine: &mut TestEngine, now_ms: u64) {
 }
 
 fn engine2() -> TestEngine {
-    Engine::new(DirectChannelProfile, LOCAL, EngineConfig::default(), 43)
+    Engine::new(DirectAndGroupProfile, LOCAL, EngineConfig::default(), 43)
 }
 
 #[test]
@@ -3501,11 +3979,11 @@ fn hint_collision_suppresses_repair() {
 // Resend service
 // ---------------------------------------------------------------------
 
-fn resend_request(id: u8, channel_group: bool) -> TextMessage<'static> {
+fn resend_request(id: u8, group_resend: bool) -> TextMessage<'static> {
     let mut message = TextMessage::basic("");
     message.message_type = MessageType::ResendRequest;
     message.sequence = Some(MessageSequence::unfragmented(id));
-    message.channel_group_resend = channel_group;
+    message.group_resend = group_resend;
     message
 }
 
@@ -3635,7 +4113,7 @@ fn resend_service_answers_found_and_unavailable() {
     let outputs = drain(&mut engine);
     let Drained::Transmit {
         payload: archived, ..
-    } = &outputs[1]
+    } = &outputs[2]
     else {
         panic!("expected transmit");
     };
@@ -3781,7 +4259,7 @@ fn resend_service_answers_found_and_unavailable() {
 }
 
 #[test]
-fn channel_group_resend_returns_by_multicast() {
+fn group_resend_returns_by_multicast() {
     let mut engine = engine();
     engine
         .compose(
@@ -3796,17 +4274,17 @@ fn channel_group_resend_returns_by_multicast() {
         .unwrap();
     drain(&mut engine);
 
-    // Request arrives by blind-unicast with the group flag: it selects the
-    // group archive, and the response is re-multicast to the channel.
-    let blind = Envelope {
-        path: DeliveryPath::BlindUnicast,
-        conversation: ConversationKey::ChannelDirect {
-            channel: CHANNEL,
+    // Request arrives by group-unicast with the group flag: it selects the
+    // group archive, and the response is re-multicast to the group.
+    let unicast = Envelope {
+        path: DeliveryPath::GroupUnicast,
+        conversation: ConversationKey::GroupDirect {
+            group: GROUP,
             peer: PEER,
         },
         sender: SenderScope::Peer(PEER),
     };
-    feed(&mut engine, &blind, None, &resend_request(0, true), 1_000);
+    feed(&mut engine, &unicast, None, &resend_request(0, true), 1_000);
     let outputs = drain(&mut engine);
     let Drained::LookupOutbound {
         request_id,
@@ -3834,15 +4312,15 @@ fn channel_group_resend_returns_by_multicast() {
     else {
         unreachable!()
     };
-    assert_eq!(*destination, Destination::Channel(CHANNEL));
+    assert_eq!(*destination, Destination::Group(GROUP));
 }
 
 #[test]
 fn wrong_stream_request_is_kept_separate() {
     let mut engine = engine();
-    // Compose only in the channel-direct conversation.
-    let direct = ConversationKey::ChannelDirect {
-        channel: CHANNEL,
+    // Compose only in the group-direct conversation.
+    let direct = ConversationKey::GroupDirect {
+        group: GROUP,
         peer: PEER,
     };
     engine
@@ -3871,13 +4349,13 @@ fn wrong_stream_request_is_kept_separate() {
     drain(&mut engine);
 
     // A flagged (group) request for the same numeric ID selects the group
-    // stream, not the channel-direct stream.
-    let blind = Envelope {
-        path: DeliveryPath::BlindUnicast,
+    // stream, not the group-direct stream.
+    let unicast = Envelope {
+        path: DeliveryPath::GroupUnicast,
         conversation: direct,
         sender: SenderScope::Peer(PEER),
     };
-    feed(&mut engine, &blind, None, &resend_request(0, true), 1_000);
+    feed(&mut engine, &unicast, None, &resend_request(0, true), 1_000);
     let outputs = drain(&mut engine);
     let Drained::LookupOutbound { conversation, .. } = outputs
         .iter()
@@ -3892,17 +4370,14 @@ fn wrong_stream_request_is_kept_separate() {
 #[test]
 fn destinations_follow_conversation_delivery_mode() {
     assert_eq!(destination_for(&direct_conv()), Destination::Peer(PEER));
+    assert_eq!(destination_for(&group_conv()), Destination::Group(GROUP));
     assert_eq!(
-        destination_for(&group_conv()),
-        Destination::Channel(CHANNEL)
-    );
-    assert_eq!(
-        destination_for(&ConversationKey::ChannelDirect {
-            channel: CHANNEL,
+        destination_for(&ConversationKey::GroupDirect {
+            group: GROUP,
             peer: PEER
         }),
-        Destination::ChannelPeer {
-            channel: CHANNEL,
+        Destination::GroupPeer {
+            group: GROUP,
             peer: PEER
         }
     );
@@ -3925,7 +4400,7 @@ fn oversized_fragment_is_salvaged_as_unavailable() {
     let outputs = drain(&mut engine);
     assert!(outputs.iter().any(|output| matches!(
         output,
-        Drained::Insert { body, .. } if body == "AB [PENDING]"
+        Drained::Insert { body, .. } if body == "AB …"
     )));
 
     // An oversized fragment 1 marks only itself unavailable; the message
@@ -3946,9 +4421,10 @@ fn oversized_fragment_is_salvaged_as_unavailable() {
     assert!(
         outputs.iter().any(|output| matches!(
             output,
-            Drained::UpdateBody { body, .. } if body == "AB [UNAVAILABLE][PENDING]"
+            Drained::UpdateBody { body, status, .. }
+                if body == "AB …" && gaps(status) == [(3, false)]
         )),
-        "the disclaimed portion shows immediately, split from the pending run: {outputs:?}"
+        "some of the gap can still come: {outputs:?}"
     );
 
     // The last valid fragment settles the slot: final render, no TTL wait.
@@ -3959,12 +4435,12 @@ fn oversized_fragment_is_salvaged_as_unavailable() {
             output,
             Drained::UpdateBody {
                 body,
-                status: CompletionStatus::Partial {
+                status: status @ CompletionStatus::Partial {
                     finalized: true,
                     ..
                 },
                 ..
-            } if body == "AB [UNAVAILABLE]CD"
+            } if body == "AB …CD" && gaps(status) == [(3, true)]
         )),
         "settled salvage finalizes with the valid fragments intact: {outputs:?}"
     );
@@ -4006,6 +4482,7 @@ fn oversized_fragment_zero_still_contributes_its_options() {
     let Some(Drained::Insert {
         sender_handle,
         body,
+        status,
         ..
     }) = outputs
         .iter()
@@ -4014,7 +4491,8 @@ fn oversized_fragment_zero_still_contributes_its_options() {
         panic!("metadata from the oversized fragment zero should announce: {outputs:?}");
     };
     assert_eq!(sender_handle.as_deref(), Some("alice"));
-    assert_eq!(body, "[UNAVAILABLE]tail");
+    assert_eq!(body, "…tail");
+    assert_eq!(gaps(status), [(0, true)]);
     // Settled immediately: fragment 0 unavailable, fragment 1 present.
     assert!(
         outputs.iter().any(|output| matches!(
@@ -4134,9 +4612,11 @@ fn fully_unavailable_run_renders_unavailable_before_settling() {
     else {
         panic!("the disclaimed fragment should rerender the message: {outputs:?}");
     };
-    assert!(
-        body.contains("[UNAVAILABLE]") && body.contains("[PENDING]"),
-        "unavailable run shows immediately while the repairable gap stays pending: {body:?}"
+    assert_eq!(body, "a…c…");
+    assert_eq!(
+        gaps(status),
+        [(1, true), (5, false)],
+        "the disclaimed gap is told apart from the one that can still come"
     );
     assert!(matches!(
         status,
@@ -4478,11 +4958,11 @@ fn a_multicast_retires_from_flight_on_its_only_report() {
     engine.transmit_update(transmission_id, DeliveryState::Sent, 5_000);
     drain(&mut engine);
 
-    // A member's request arrives blind-unicast, flagged as a group resend.
-    let blind = Envelope {
-        path: DeliveryPath::BlindUnicast,
-        conversation: ConversationKey::ChannelDirect {
-            channel: CHANNEL,
+    // A member's request arrives group-unicast, flagged as a group resend.
+    let unicast = Envelope {
+        path: DeliveryPath::GroupUnicast,
+        conversation: ConversationKey::GroupDirect {
+            group: GROUP,
             peer: PEER,
         },
         sender: SenderScope::Peer(PEER),
@@ -4490,7 +4970,7 @@ fn a_multicast_retires_from_flight_on_its_only_report() {
     let request = |index: u8| {
         let mut request = TextMessage::basic("");
         request.message_type = MessageType::ResendRequest;
-        request.channel_group_resend = true;
+        request.group_resend = true;
         request.sequence = Some(MessageSequence {
             message_id: archive.message_id,
             fragment: Some(Fragment { index, count: 3 }),
@@ -4498,7 +4978,7 @@ fn a_multicast_retires_from_flight_on_its_only_report() {
         request
     };
 
-    feed(&mut engine, &blind, None, &request(1), 6_000);
+    feed(&mut engine, &unicast, None, &request(1), 6_000);
     let outputs = drain(&mut engine);
     assert!(
         outputs
@@ -4509,7 +4989,7 @@ fn a_multicast_retires_from_flight_on_its_only_report() {
 
     // Fragment 2 has drawn no report at all, so it really is still queued
     // behind fragment 1—that request is coalesced, as before.
-    feed(&mut engine, &blind, None, &request(2), 6_000);
+    feed(&mut engine, &unicast, None, &request(2), 6_000);
     let outputs = drain(&mut engine);
     assert!(
         outputs.iter().any(|output| matches!(
@@ -4589,9 +5069,19 @@ fn shown_handle(outputs: &[Drained]) -> MessageHandle {
         .expect("message 5 was shown")
 }
 
+/// Where a partial body's gaps are, and whether each is unavailable.
+fn gaps(status: &CompletionStatus) -> Vec<(u16, bool)> {
+    match status {
+        CompletionStatus::Complete => Vec::new(),
+        CompletionStatus::Partial { gaps, .. } => {
+            gaps.iter().map(|gap| (gap.at, gap.unavailable)).collect()
+        }
+    }
+}
+
 /// The member's message 5, as a platform stores it with only its first
 /// fragment shown.
-fn member_partial(shown: &str, age_ms: u64) -> PartialMessage<'_> {
+fn member_partial(lead: &str, age_ms: u64) -> PartialMessage<'_> {
     PartialMessage {
         conversation: group_conv(),
         sender: SenderScope::ClaimedMember(MEMBER_HINT),
@@ -4602,7 +5092,7 @@ fn member_partial(shown: &str, age_ms: u64) -> PartialMessage<'_> {
         present: 1,
         age_ms,
         newest_id: Some(5),
-        shown,
+        lead,
     }
 }
 
@@ -4664,7 +5154,7 @@ fn one_request_asks_a_quiet_member_for_every_missing_part() {
     // A member that never spoke here asks for nothing on its own.
     assert!(asked(&tick_through(&mut engine, 0, 20_000)).is_empty());
 
-    let partial = member_partial("aaa[PENDING]", 20_000);
+    let partial = member_partial("aaa", 20_000);
     assert_eq!(
         engine.missing_offer(&partial, Some(handle), 20_000),
         MissingOffer::Ask
@@ -4691,12 +5181,12 @@ fn one_request_asks_a_quiet_member_for_every_missing_part() {
         .unwrap();
     assert_eq!(
         request.0,
-        Destination::ChannelPeer {
-            channel: CHANNEL,
+        Destination::GroupPeer {
+            group: GROUP,
             peer: MEMBER_KEY
         }
     );
-    assert!(request.1.channel_group_resend);
+    assert!(request.1.group_resend);
 
     member_fragment(&mut engine, None, 1, 27_000);
     member_fragment(&mut engine, None, 2, 27_500);
@@ -4725,7 +5215,7 @@ fn asking_again_retries_parts_whose_repair_ran_out() {
         sender: SenderScope::Peer(PEER),
         sender_key: Some(PEER),
         count: 2,
-        ..member_partial("aaa[PENDING]", 70_000)
+        ..member_partial("aaa", 70_000)
     };
     assert_eq!(
         engine.request_missing(&partial, Some(handle), 70_000),
@@ -4751,7 +5241,7 @@ fn a_message_given_up_on_is_fetched_again_without_moving_its_stream() {
         ))
     ));
 
-    let partial = member_partial("aaa[MISSING]", 100_000);
+    let partial = member_partial("aaa", 100_000);
     assert_eq!(
         engine.request_missing(&partial, Some(handle), 100_000),
         Ok(handle)
@@ -4798,7 +5288,7 @@ fn a_message_given_up_on_is_fetched_again_without_moving_its_stream() {
 #[test]
 fn a_message_of_an_earlier_session_is_fetched_under_a_new_handle() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     let outputs = tick_through(&mut engine, 0, 6_000);
     assert_eq!(asked(&outputs), vec![0, 1, 2]);
@@ -4844,7 +5334,7 @@ fn a_message_of_an_earlier_session_is_fetched_under_a_new_handle() {
 #[test]
 fn what_comes_back_must_be_the_message_shown() {
     let mut engine = engine();
-    let partial = member_partial("zzz[MISSING]", 60_000);
+    let partial = member_partial("zzz", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     for index in 0..3 {
@@ -4858,7 +5348,7 @@ fn what_comes_back_must_be_the_message_shown() {
 #[test]
 fn a_fetch_never_shows_less_than_was_shown() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     // Only a part that was not shown comes, without the one that was.
@@ -4874,7 +5364,7 @@ fn a_fetch_never_shows_less_than_was_shown() {
 #[test]
 fn a_fetch_that_adds_parts_shows_them() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     member_fragment(&mut engine, Some(MEMBER_KEY), 0, 7_000);
@@ -4902,7 +5392,7 @@ fn a_fetch_waits_rather_than_evict_another_reassembly() {
             .unwrap();
     }
     drain(&mut engine);
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     assert_eq!(
         engine.request_missing(&partial, None, 1_000),
         Err(MissingRefused::Busy)
@@ -4926,7 +5416,7 @@ fn unavailable(fragment: Option<Fragment>) -> TextMessage<'static> {
 #[test]
 fn an_unavailable_part_leaves_a_fetch_to_the_rest() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     member_fragment(&mut engine, Some(MEMBER_KEY), 0, 7_000);
@@ -4935,15 +5425,52 @@ fn an_unavailable_part_leaves_a_fetch_to_the_rest() {
     assert_eq!(finished(&drain(&mut engine)), vec![]);
     member_fragment(&mut engine, Some(MEMBER_KEY), 2, 8_000);
     let outputs = tick_through(&mut engine, 8_000, 200_000);
-    let (body, _) = final_body(&outputs, handle).expect("shown again");
-    assert!(body.starts_with("aaa") && body.ends_with("ccc"), "{body}");
+    let (body, status) = final_body(&outputs, handle).expect("shown again");
+    assert_eq!(body, "aaa…ccc");
+    assert_eq!(gaps(&status), [(3, true)]);
     assert_eq!(finished(&outputs), vec![(handle, MissingOutcome::Improved)]);
+}
+
+#[test]
+fn a_fetch_ends_when_every_missing_part_is_unavailable() {
+    let mut engine = engine();
+    let partial = member_partial("aaa", 60_000);
+    let handle = engine.request_missing(&partial, None, 0).unwrap();
+    tick_through(&mut engine, 0, 6_000);
+    member_fragment(&mut engine, Some(MEMBER_KEY), 0, 7_000);
+    for index in [1, 2] {
+        assert_eq!(finished(&drain(&mut engine)), vec![]);
+        let part = unavailable(Some(Fragment { index, count: 3 }));
+        feed(&mut engine, &group_envelope(), None, &part, 7_500);
+    }
+    let outputs = drain(&mut engine);
+    assert_eq!(final_body(&outputs, handle), None);
+    assert_eq!(
+        finished(&outputs),
+        vec![(handle, MissingOutcome::Unavailable)]
+    );
+}
+
+#[test]
+fn a_fetch_ends_when_a_part_it_must_show_again_is_unavailable() {
+    let mut engine = engine();
+    let partial = member_partial("aaa", 60_000);
+    let handle = engine.request_missing(&partial, None, 0).unwrap();
+    tick_through(&mut engine, 0, 2_000);
+    let part = unavailable(Some(Fragment { index: 0, count: 3 }));
+    feed(&mut engine, &group_envelope(), None, &part, 3_000);
+    assert_eq!(
+        finished(&drain(&mut engine)),
+        vec![(handle, MissingOutcome::Unavailable)]
+    );
+    // Nothing more is asked for.
+    assert_eq!(asked(&tick_through(&mut engine, 4_000, 60_000)), []);
 }
 
 #[test]
 fn an_unavailable_message_ends_a_fetch_as_it_is() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     member_fragment(&mut engine, Some(MEMBER_KEY), 0, 7_000);
@@ -5004,11 +5531,11 @@ fn what_cannot_be_asked_for_is_refused() {
 fn a_group_fetches_one_message_at_a_time() {
     let mut engine = engine();
     engine
-        .request_missing(&member_partial("aaa[MISSING]", 0), None, 0)
+        .request_missing(&member_partial("aaa", 0), None, 0)
         .unwrap();
     let other = PartialMessage {
         message_id: 4,
-        ..member_partial("aaa[MISSING]", 0)
+        ..member_partial("aaa", 0)
     };
     assert_eq!(
         engine.request_missing(&other, None, 0),
@@ -5041,7 +5568,7 @@ fn an_unaddressable_part_is_given_up_on_once() {
 #[test]
 fn asking_again_after_a_fetch_that_came_to_nothing_takes_its_answers() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let first = engine.request_missing(&partial, None, 0).unwrap();
     let outputs = tick_through(&mut engine, 0, 200_000);
     assert_eq!(
@@ -5067,7 +5594,7 @@ fn asking_again_after_a_fetch_that_came_to_nothing_takes_its_answers() {
 #[test]
 fn a_message_that_came_back_different_is_not_asked_for_again() {
     let mut engine = engine();
-    let partial = member_partial("zzz[MISSING]", 60_000);
+    let partial = member_partial("zzz", 60_000);
     engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     for index in 0..3 {
@@ -5085,7 +5612,7 @@ fn an_open_group_part_is_asked_of_the_key_the_platform_knows() {
     let mut engine = engine();
     member_fragment(&mut engine, None, 0, 0);
     let handle = shown_handle(&drain(&mut engine));
-    let partial = member_partial("aaa[PENDING]", 0);
+    let partial = member_partial("aaa", 0);
     assert_eq!(
         engine.request_missing(&partial, Some(handle), 0),
         Ok(handle)
@@ -5095,7 +5622,7 @@ fn an_open_group_part_is_asked_of_the_key_the_platform_knows() {
     assert!(outputs.iter().all(|output| !matches!(
         output,
         Drained::Transmit { destination, .. }
-            if *destination != Destination::ChannelPeer { channel: CHANNEL, peer: MEMBER_KEY }
+            if *destination != Destination::GroupPeer { group: GROUP, peer: MEMBER_KEY }
     )));
 }
 
@@ -5105,11 +5632,11 @@ fn a_group_asks_for_one_message_at_a_time_however_it_is_held() {
     member_fragment(&mut engine, Some(MEMBER_KEY), 0, 0);
     let handle = shown_handle(&drain(&mut engine));
     engine
-        .request_missing(&member_partial("aaa[PENDING]", 0), Some(handle), 0)
+        .request_missing(&member_partial("aaa", 0), Some(handle), 0)
         .unwrap();
     let other = PartialMessage {
         message_id: 4,
-        ..member_partial("aaa[MISSING]", 0)
+        ..member_partial("aaa", 0)
     };
     assert_eq!(
         engine.request_missing(&other, None, 0),
@@ -5120,7 +5647,7 @@ fn a_group_asks_for_one_message_at_a_time_however_it_is_held() {
 #[test]
 fn an_edit_ends_a_fetch_of_what_it_replaces() {
     let mut engine = engine();
-    let partial = member_partial("aaa[MISSING]", 60_000);
+    let partial = member_partial("aaa", 60_000);
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     tick_through(&mut engine, 0, 6_000);
     let mut edit = sequenced(6, "edited");
@@ -5137,6 +5664,244 @@ fn an_edit_ends_a_fetch_of_what_it_replaces() {
     );
 }
 
+/// What an edit, or a delete when `body` is empty, of message 5 leaves to
+/// come when only its first fragment is here.
+fn revised_while_reassembling(body: &str, in_fragments: bool) {
+    let mut engine = engine();
+    feed_fragment(&mut engine, 5, 0, 2, b"one ", 0);
+    let handle = shown_handle(&drain(&mut engine));
+    let mut edit = sequenced(6, body);
+    edit.editing = Some(5);
+    if in_fragments {
+        let mut buffer = [0u8; 512];
+        edit.sequence = Some(MessageSequence {
+            message_id: 6,
+            fragment: Some(Fragment { index: 0, count: 2 }),
+        });
+        let len = codec::encode(&edit, &mut buffer).unwrap();
+        engine
+            .receive(&direct_envelope(), None, &buffer[..len], 1_000)
+            .unwrap();
+        feed_fragment(&mut engine, 6, 1, 2, body.as_bytes(), 1_000);
+    } else {
+        feed(&mut engine, &direct_envelope(), None, &edit, 1_000);
+    }
+    let outputs = drain(&mut engine);
+    assert!(outputs.iter().any(|output| match output {
+        Drained::Edit { original, .. } | Drained::Delete { original, .. } =>
+            *original == ResolvedRef::Handle(handle),
+        _ => false,
+    }));
+    feed_fragment(&mut engine, 5, 1, 2, b"two", 2_000);
+    let mut outputs = drain(&mut engine);
+    outputs.extend(tick_through(&mut engine, 4_000, 200_000));
+    assert_eq!(final_body(&outputs, handle), None);
+    assert_eq!(asked(&outputs), []);
+}
+
+#[test]
+fn an_edit_ends_the_reassembly_of_what_it_replaces() {
+    revised_while_reassembling("edited", false);
+    revised_while_reassembling("edited", true);
+}
+
+#[test]
+fn a_delete_ends_the_reassembly_of_what_it_removes() {
+    revised_while_reassembling("", false);
+}
+
+#[test]
+fn a_fragmented_edit_that_names_itself_is_survived() {
+    let mut engine = engine();
+    let mut edit = sequenced(5, "one ");
+    edit.editing = Some(5);
+    edit.sequence = Some(MessageSequence {
+        message_id: 5,
+        fragment: Some(Fragment { index: 0, count: 2 }),
+    });
+    let mut buffer = [0u8; 512];
+    let len = codec::encode(&edit, &mut buffer).unwrap();
+    engine
+        .receive(&direct_envelope(), None, &buffer[..len], 0)
+        .unwrap();
+    feed_fragment(&mut engine, 5, 1, 2, b"two", 0);
+    assert!(!tick_through(&mut engine, 0, 2_000).is_empty());
+}
+
+/// Each body already shown is ended, though the arena cannot hold them all
+/// at once: not being UTF-8, they take three octets for every one that came.
+#[test]
+fn a_sequence_reset_ends_what_was_still_arriving() {
+    let mut engine = engine();
+    let mut shown = Vec::new();
+    for id in 0..3 {
+        for index in 0..4 {
+            feed_fragment(&mut engine, id, index, 10, &[0xFF; 160], 0);
+            shown.extend(drain(&mut engine).iter().filter_map(|output| match output {
+                Drained::Insert { handle, .. } => Some(*handle),
+                _ => None,
+            }));
+        }
+    }
+    assert_eq!(shown.len(), 3);
+    let mut reset = sequenced(9, "back");
+    reset.sequence_reset = true;
+    feed(&mut engine, &direct_envelope(), None, &reset, 1_000);
+    let mut outputs = drain(&mut engine);
+    engine.tick(1_100);
+    outputs.extend(drain(&mut engine));
+    for handle in shown {
+        let (_, status) = final_body(&outputs, handle).expect("a final body");
+        assert!(matches!(
+            status,
+            CompletionStatus::Partial {
+                finalized: true,
+                ..
+            }
+        ));
+    }
+}
+
+/// The final body of a reassembly a Sequence Reset ended may come after
+/// the new numbering has a gap of the same ID.
+#[test]
+fn what_a_sequence_reset_ended_leaves_a_new_gap_of_its_id_alone() {
+    let mut engine = engine();
+    for id in 0..3 {
+        for index in 0..4 {
+            feed_fragment(&mut engine, id, index, 10, &[0xFF; 160], 0);
+            drain(&mut engine);
+        }
+    }
+    let mut reset = sequenced(250, "back");
+    reset.sequence_reset = true;
+    feed(&mut engine, &direct_envelope(), None, &reset, 1_000);
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(1, "one"),
+        1_000,
+    );
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(3, "three"),
+        1_000,
+    );
+    let gap = drain(&mut engine)
+        .iter()
+        .find_map(|output| match output {
+            Drained::Insert {
+                handle,
+                wire_id: Some(2),
+                presence: Presence::GapPending,
+                ..
+            } => Some(*handle),
+            _ => None,
+        })
+        .expect("a placeholder for the new message 2");
+    let outputs = tick_through(&mut engine, 2_000, 200_000);
+    assert_eq!(redrawn(&outputs, gap), Some(Presence::Unavailable));
+}
+
+/// Message IDs come around again: a fragment of a new message 10 is not
+/// the message 10 shown long before it.
+#[test]
+fn an_id_come_around_again_leaves_the_message_it_named_alone() {
+    let mut engine = engine();
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(10, "keep me"),
+        0,
+    );
+    let kept = drain(&mut engine)
+        .iter()
+        .find_map(|output| match output {
+            Drained::Insert { handle, .. } => Some(*handle),
+            _ => None,
+        })
+        .expect("shown");
+    for id in [120, 220] {
+        feed(
+            &mut engine,
+            &direct_envelope(),
+            None,
+            &sequenced(id, "later"),
+            0,
+        );
+    }
+    feed_fragment(&mut engine, 10, 1, 2, b"two", 1_000);
+    let mut outputs = drain(&mut engine);
+    outputs.extend(tick_through(&mut engine, 2_000, 200_000));
+    assert_eq!(redrawn(&outputs, kept), None);
+    assert_eq!(final_body(&outputs, kept), None);
+}
+
+/// Message 1, whose place was held, with only its second fragment here.
+/// Returns the engine and the placeholder.
+fn placeholder_with_a_later_fragment() -> (TestEngine, MessageHandle) {
+    let mut engine = engine();
+    feed(&mut engine, &direct_envelope(), None, &sequenced(0, "a"), 0);
+    feed(&mut engine, &direct_envelope(), None, &sequenced(2, "c"), 0);
+    let placeholder = drain(&mut engine)
+        .iter()
+        .find_map(|output| match output {
+            Drained::Insert {
+                handle,
+                presence: Presence::GapPending,
+                ..
+            } => Some(*handle),
+            _ => None,
+        })
+        .expect("a placeholder");
+    feed_fragment(&mut engine, 1, 1, 2, b"two", 1_000);
+    drain(&mut engine);
+    (engine, placeholder)
+}
+
+#[test]
+fn a_placeholder_ends_with_the_reassembly_that_took_it_over() {
+    let (mut engine, placeholder) = placeholder_with_a_later_fragment();
+    let outputs = tick_through(&mut engine, 2_000, 200_000);
+    assert_eq!(redrawn(&outputs, placeholder), Some(Presence::Unavailable));
+}
+
+#[test]
+fn an_edit_fills_a_placeholder_a_reassembly_took_over() {
+    let (mut engine, placeholder) = placeholder_with_a_later_fragment();
+    let mut edit = sequenced(3, "edited");
+    edit.editing = Some(1);
+    feed(&mut engine, &direct_envelope(), None, &edit, 2_000);
+    let outputs = drain(&mut engine);
+    assert!(outputs.iter().any(|output| matches!(output,
+        Drained::Insert { handle, presence: Presence::Present, body, .. }
+            if *handle == placeholder && body == "edited")));
+    let later = tick_through(&mut engine, 4_000, 200_000);
+    assert_eq!(final_body(&later, placeholder), None);
+    assert_eq!(redrawn(&later, placeholder), None);
+}
+
+#[test]
+fn an_unavailable_message_leaves_no_part_to_ask_for() {
+    let mut engine = engine();
+    feed_fragment(&mut engine, 5, 0, 3, b"aaa", 0);
+    let handle = shown_handle(&drain(&mut engine));
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &unavailable(None),
+        1_000,
+    );
+    let (body, status) = final_body(&drain(&mut engine), handle).expect("a final body");
+    assert_eq!(body, "aaa…");
+    assert_eq!(gaps(&status), [(3, true)]);
+}
+
 #[test]
 fn a_reply_to_a_fetched_message_names_it() {
     let mut engine = engine();
@@ -5144,7 +5909,7 @@ fn a_reply_to_a_fetched_message_names_it() {
         conversation: direct_conv(),
         sender: SenderScope::Peer(PEER),
         sender_key: Some(PEER),
-        ..member_partial("aaa[MISSING]", 60_000)
+        ..member_partial("aaa", 60_000)
     };
     let handle = engine.request_missing(&partial, None, 0).unwrap();
     drain(&mut engine);
@@ -5152,4 +5917,184 @@ fn a_reply_to_a_fetched_message_names_it() {
         regarding_sent(&mut engine, handle),
         Some(umsh_text::Regarding::Unicast { message_id: 5 })
     );
+}
+
+// ---------------------------------------------------------------------
+// Sender standing
+// ---------------------------------------------------------------------
+
+fn stranger(index: u8) -> PublicKey {
+    PublicKey([0x80 | index; 32])
+}
+
+fn stranger_envelope(peer: PublicKey) -> Envelope {
+    Envelope {
+        path: DeliveryPath::Unicast,
+        conversation: ConversationKey::Direct { peer },
+        sender: SenderScope::Peer(peer),
+    }
+}
+
+fn feed_as(
+    engine: &mut TestEngine,
+    envelope: &Envelope,
+    payload: &[u8],
+    standing: Standing,
+    now_ms: u64,
+) {
+    engine
+        .receive_with_standing(envelope, None, payload, standing, now_ms)
+        .expect("receive should validate");
+}
+
+fn encoded(message: &TextMessage<'_>) -> Vec<u8> {
+    let mut buffer = [0u8; 512];
+    let len = codec::encode(message, &mut buffer).unwrap();
+    buffer[..len].to_vec()
+}
+
+#[test]
+fn an_unaccepted_gap_of_eight_sends_no_repair() {
+    let mut engine = engine();
+    let envelope = stranger_envelope(stranger(1));
+    feed_as(
+        &mut engine,
+        &envelope,
+        &encoded(&sequenced(0, "a")),
+        Standing::Unaccepted,
+        0,
+    );
+    drain(&mut engine);
+    feed_as(
+        &mut engine,
+        &envelope,
+        &encoded(&sequenced(9, "j")),
+        Standing::Unaccepted,
+        100,
+    );
+    let outputs = drain(&mut engine);
+    // The gap is held for the user, as an idle group gap is.
+    let held: Vec<MessageHandle> = outputs
+        .iter()
+        .filter_map(|output| match output {
+            Drained::Insert {
+                handle,
+                presence: Presence::GapIdle,
+                ..
+            } => Some(*handle),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held.len(), 8);
+    for now_ms in (1_000..120_000).step_by(1_000) {
+        engine.tick(now_ms);
+        assert_eq!(transmits(&drain(&mut engine)), 0, "at {now_ms} ms");
+    }
+
+    // The user can still ask for one, and its answer fills it.
+    engine.request_repair(held[0], 120_000).unwrap();
+    engine.tick(120_000);
+    assert_eq!(transmits(&drain(&mut engine)), 1);
+    feed_as(
+        &mut engine,
+        &envelope,
+        &encoded(&sequenced(1, "b")),
+        Standing::Unaccepted,
+        123_000,
+    );
+    assert_eq!(
+        redrawn(&drain(&mut engine), held[0]),
+        Some(Presence::Present)
+    );
+}
+
+#[test]
+fn strangers_never_evict_an_accepted_stream_or_reassembly() {
+    let mut engine = engine();
+    let accepted = direct_envelope();
+    feed_as(
+        &mut engine,
+        &accepted,
+        &encoded(&sequenced(0, "hello")),
+        Standing::Accepted,
+        0,
+    );
+    feed_as(
+        &mut engine,
+        &accepted,
+        &fragment_msg(1, 0, 2, b"ab"),
+        Standing::Accepted,
+        10,
+    );
+    drain(&mut engine);
+
+    // Sixteen strangers, each opening a stream and a reassembly.
+    for index in 0..16 {
+        let envelope = stranger_envelope(stranger(index));
+        let now_ms = 100 + u64::from(index);
+        feed_as(
+            &mut engine,
+            &envelope,
+            &encoded(&sequenced(0, "hi")),
+            Standing::Unaccepted,
+            now_ms,
+        );
+        feed_as(
+            &mut engine,
+            &envelope,
+            &fragment_msg(1, 0, 2, b"xy"),
+            Standing::Unaccepted,
+            now_ms,
+        );
+    }
+    drain(&mut engine);
+
+    // The accepted stream still deduplicates...
+    feed_as(
+        &mut engine,
+        &accepted,
+        &encoded(&sequenced(0, "hello")),
+        Standing::Accepted,
+        200,
+    );
+    assert!(drain(&mut engine).iter().any(|output| matches!(
+        output,
+        Drained::Diagnostic(Diagnostic::DuplicateMessage { message_id: 0 })
+    )));
+    // ...and its reassembly completes.
+    feed_as(
+        &mut engine,
+        &accepted,
+        &fragment_msg(1, 1, 2, b"cd"),
+        Standing::Accepted,
+        210,
+    );
+    assert!(drain(&mut engine).iter().any(|output| matches!(
+        output,
+        Drained::UpdateBody {
+            body,
+            status: CompletionStatus::Complete,
+            ..
+        } if body == "abcd"
+    )));
+}
+
+#[test]
+fn losing_standing_holds_pending_repairs_for_the_user() {
+    let mut engine = engine();
+    feed(&mut engine, &direct_envelope(), None, &sequenced(0, "a"), 0);
+    feed(
+        &mut engine,
+        &direct_envelope(),
+        None,
+        &sequenced(3, "d"),
+        100,
+    );
+    drain(&mut engine);
+    assert!(engine.set_standing(|_| Standing::Unaccepted, 200));
+    drain(&mut engine);
+    for now_ms in (1_000..60_000).step_by(1_000) {
+        engine.tick(now_ms);
+        assert_eq!(transmits(&drain(&mut engine)), 0, "at {now_ms} ms");
+    }
 }

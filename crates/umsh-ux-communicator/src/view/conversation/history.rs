@@ -7,7 +7,7 @@ use umsh_embedded_gui::{Extent, ScrollOptions};
 
 use super::super::{Ui, avatar};
 use super::SIDE;
-use super::bubble::{BUBBLE_PAD_Y, IN_X, Mark, RING_GAP, body_line, bubble};
+use super::bubble::{BUBBLE_PAD_Y, Context, IN_X, Mark, RING_GAP, body_line, bubble};
 use super::head::{Notes, SENDER_LINE, head};
 use crate::board::Metrics;
 use crate::message_text::{
@@ -30,7 +30,8 @@ const REMEMBERED: u16 = 16;
 
 /// What every row of the history reads beyond its own message.
 #[derive(Clone, Copy)]
-struct Row {
+struct Row<'a> {
+    state: &'a State,
     m: &'static Metrics,
     node: &'static dyn Node,
     chat: ChatId,
@@ -40,10 +41,13 @@ struct Row {
     acting_on: Option<MessageId>,
     /// The message of mine being edited.
     editing: Option<MessageId>,
-    /// In a channel, where a member's run has their name and avatar.
-    channel: bool,
-    /// In a channel anyone can read, where mine are green.
+    /// In a group, where a member's run has their name and avatar.
+    group: bool,
+    /// In a group anyone can read, where mine are green.
     open: bool,
+    /// The device's limits cover joining an invitation's group, and
+    /// opening a contact.
+    limited: (bool, bool),
     times: Times,
 }
 
@@ -64,18 +68,24 @@ pub(super) fn history(
     let m = state.metrics();
     let node = state.node;
     let sent = state.conversation(chat).map_or(0, |c| c.sent);
+    state.arriving.borrow_mut().clear();
     let row = Row {
+        state,
         m,
         node,
         chat,
         latest: node.latest_sent(chat),
         acting_on,
         editing,
-        channel: matches!(
+        group: matches!(
             state.chat(chat).map(|s| s.kind),
-            Some(ChatKind::Channel { .. })
+            Some(ChatKind::Group { .. })
         ),
         open,
+        limited: (
+            state.limited(crate::model::LimitsLevel::Settings),
+            state.limited(crate::model::LimitsLevel::Supervised),
+        ),
         times: Times {
             now: state.wall_time,
             zone: state.clock.zone,
@@ -121,7 +131,7 @@ struct Run {
     follows_same: bool,
     /// The message after it is not.
     ends_run: bool,
-    /// A channel member's: their avatar stands beside its run.
+    /// A group member's: their avatar stands beside its run.
     beside_avatar: bool,
     /// From its side's edge of the screen to its bubble.
     lead: u32,
@@ -129,7 +139,7 @@ struct Run {
 
 /// Where the message in row `i` stands. A status message names its sender
 /// and has no bubble: it joins no run.
-fn run(row: &Row, i: usize, message: &Message) -> Run {
+fn run(row: &Row<'_>, i: usize, message: &Message) -> Run {
     let status = message.status.is_some();
     let same = |n: &Neighbor| {
         !status && !n.status && n.direction == message.direction && n.sender == message.sender
@@ -145,8 +155,8 @@ fn run(row: &Row, i: usize, message: &Message) -> Run {
         .node
         .neighbor(row.chat, i + 1)
         .is_none_or(|next| !same(&next));
-    // A channel's received bubbles stand clear of their senders' avatars.
-    let beside_avatar = row.channel && message.direction == Direction::Inbound;
+    // A group's received bubbles stand clear of their senders' avatars.
+    let beside_avatar = row.group && message.direction == Direction::Inbound;
     Run {
         separator,
         gap: if i == 0 || follows_same {
@@ -162,10 +172,10 @@ fn run(row: &Row, i: usize, message: &Message) -> Run {
 }
 
 /// A message, the row `i` of the history, with its delivery below it when
-/// it shows. In a channel, each run of messages from one member has the
+/// it shows. In a group, each run of messages from one member has the
 /// member's name over its first and their avatar beside its last.
 #[inline(never)]
-fn item(ui: &mut Ui, row: &Row, message: &Message, i: usize, key: FocusKey) {
+fn item(ui: &mut Ui, row: &Row<'_>, message: &Message, i: usize, key: FocusKey) {
     let m = row.m;
     let run = run(row, i, message);
     let status = message.status.is_some();
@@ -180,14 +190,8 @@ fn item(ui: &mut Ui, row: &Row, message: &Message, i: usize, key: FocusKey) {
         None => {
             // A deleted one has nothing left to deliver.
             let delivery = !message.deleted
-                && delivery_shows(
-                    message.delivery,
-                    Some(message.id) == row.latest,
-                    row.channel,
-                );
-            let caption = caption(message, delivery);
-            let parts = message.parts;
-            (caption.is_some() || parts.is_some()).then_some(Notes::Below { caption, parts })
+                && delivery_shows(message.delivery, Some(message.id) == row.latest, row.group);
+            caption(message, delivery).map(Notes::Below)
         }
     };
     let sender = message
@@ -220,7 +224,6 @@ fn item(ui: &mut Ui, row: &Row, message: &Message, i: usize, key: FocusKey) {
             if shown {
                 bubble(
                     ui,
-                    m,
                     key,
                     message,
                     if row.editing == Some(message.id) {
@@ -230,7 +233,15 @@ fn item(ui: &mut Ui, row: &Row, message: &Message, i: usize, key: FocusKey) {
                     } else {
                         Mark::None
                     },
-                    row.open,
+                    Context {
+                        state: row.state,
+                        open: row.open,
+                        card_limited: match message.card {
+                            Some(crate::model::Card::Group(_)) => row.limited.0,
+                            Some(crate::model::Card::Contact(_)) => row.limited.1,
+                            None => false,
+                        },
+                    },
                     run.lead,
                 );
             }

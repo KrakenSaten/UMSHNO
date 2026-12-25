@@ -131,6 +131,17 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
         queue.drainWrites()
     }
 
+    /** The link ended on the radio's or the stack's account: release the port and report the loss. */
+    private fun ended(status: Int) {
+        val port = port ?: return
+        this.port = null
+        lifecycle.clear()
+        reset()
+        port.disconnect()
+        port.close()
+        sink.lost(status)
+    }
+
     private fun reset() {
         queue.clear()
         handles = null
@@ -217,6 +228,8 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
         val op = queue.current as? GattQueue.Op.Discover ?: return
         if (lifecycle.phase != RadioLinkLifecycle.Phase.Services) return
         if (event.status != RadioGatt.GATT_SUCCESS) {
+            // A status naming the link's end is that loss, reported first.
+            if (event.status in LINK_ENDED) return ended(event.status)
             sink.fault(gattProblem(event.status))
             return
         }
@@ -253,6 +266,7 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
             RadioGatt.GATT_INSUFFICIENT_AUTHENTICATION,
             RadioGatt.GATT_INSUFFICIENT_ENCRYPTION,
             -> sink.fault(RadioTransportProblem.AttachmentRefused.problem)
+            in LINK_ENDED -> ended(status)
             else -> sink.fault(gattProblem(status))
         }
     }
@@ -263,6 +277,15 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
         if (queue.isStale(op)) return queue.complete(op)
         if (status == RadioGatt.GATT_SUCCESS) {
             queue.complete(op)
+            return
+        }
+        if (status in LINK_ENDED) {
+            // The write carried word of the link ending before the
+            // disconnect did. It is the same loss, and is handled as the
+            // disconnect would be: a link out of range is sought again,
+            // not charged to the driver's fault budget.
+            AppLog.i(TAG, "ble: link ended under a write (status $status)")
+            ended(status)
             return
         }
         if (status in INVALIDATING) {
@@ -331,7 +354,15 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
                 sink.bondFailed()
             }
             is GattQueue.Op.Write -> sink.fault(RadioTransportProblem.WriteUnacknowledged.problem)
-            else -> sink.fault(RadioTransportProblem.AttachmentIncomplete.problem)
+            else -> if (needsBond) {
+                // A first pairing: the step may be waiting on a passkey
+                // nobody entered, and another try would ask again.
+                sink.fault(RadioTransportProblem.AttachmentIncomplete.problem)
+            } else {
+                // A bonded radio that stops answering mid-attach is a link
+                // degrading at the edge of range: lost, and sought again.
+                ended(SUPERVISION_TIMEOUT)
+            }
         }
     }
 
@@ -352,6 +383,16 @@ class BleRadioLink(private val scheduler: LinkScheduler, private val sink: Sink)
          * ending the link, a lost link layer, a failed connection.
          */
         val INVALIDATING = setOf(133, 8, 19, 22, 34, 62)
+
+        /**
+         * Of [INVALIDATING], the statuses that name the link's end itself:
+         * a supervision timeout, the radio or this phone ending it, a lost
+         * link layer, a failed connection. The generic error stays a fault.
+         */
+        val LINK_ENDED = setOf(8, 19, 22, 34, 62)
+
+        /** HCI connection timeout: what a bonded radio's stalled attach is reported as. */
+        const val SUPERVISION_TIMEOUT = 8
 
         /** Link ends that mean the keys were refused: authentication failure, PIN or key missing (HCI 0x05, 0x06). */
         val KEYS_REFUSED = setOf(5, 6)

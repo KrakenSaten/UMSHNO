@@ -1,14 +1,14 @@
-//! The Chats list: two lines per chat, newest first, the last row cut by
-//! the screen's edge when the list goes on; and a chat's menu, and Delete's
-//! confirmation, over it.
+//! The Chats list: Requests at its head while there are any, then two
+//! lines per chat, newest first, the last row cut by the screen's edge when
+//! the list goes on; and a chat's menu, and Delete's confirmation, over it.
 
 use umsh_embedded_gui::prelude::*;
 
 use crate::board::Metrics;
-use crate::model::{ChatKind, ChatSummary, Section, State, age};
+use crate::model::{ChatKind, ChatSummary, LimitsLevel, Section, State, age};
 use crate::nav::{ChatMenu, keys};
 use crate::view::rows::{AVATAR, Lit, ROW, RowLook, TEXT_X, list_row};
-use crate::view::setting::{card_beside, choice};
+use crate::view::setting::{card_beside, choice, choice_limited};
 use crate::view::{Ui, avatar, icon, line, list};
 use crate::{font, theme};
 
@@ -28,14 +28,31 @@ pub(super) fn view(state: &State, ui: &mut Ui, menu: Option<ChatMenu>) {
     let m = state.metrics();
     let node = state.node;
     let held = menu.map(ChatMenu::chat);
+    // While only saved peers are reached, chats with others are not shown.
+    let requests = state.shown_request_count();
+    // Requests, while there are any, head the list.
+    let head = usize::from(requests > 0);
     list(ui, |ui| {
         ui.list(
-            node.chat_count(),
+            head + state.shown_chat_count(),
             Extent::Fixed(ROW),
-            |i| keys::chat(node.chat_at(i).unwrap_or_default()),
-            |ui, i, key| {
-                if let Some(chat) = node.chat_at(i).and_then(|id| node.chat(id)) {
-                    row(state, ui, m, key, &chat, held == Some(chat.id));
+            |i| match i.checked_sub(head) {
+                None => keys::REQUESTS,
+                Some(i) => keys::chat(state.shown_chat_at(i).unwrap_or_default()),
+            },
+            |ui, i, key| match i.checked_sub(head) {
+                None => requests_row(ui, m, requests),
+                Some(i) => {
+                    if let Some(chat) = state.shown_chat_at(i).and_then(|id| node.chat(id)) {
+                        let id = chat.id;
+                        row(state, ui, m, key, &chat, held == Some(id))
+                            .on_press(super::in_section(Section::Chats, move |s| {
+                                s.open_chat(id);
+                            }))
+                            .on_touch_hold(super::in_section(Section::Chats, move |s| {
+                                s.open_chat_menu(id);
+                            }));
+                    }
                 }
             },
         );
@@ -57,18 +74,47 @@ pub(super) fn view(state: &State, ui: &mut Ui, menu: Option<ChatMenu>) {
     });
 }
 
-/// A chat's row: its avatar, then its name over its last message, lit while
-/// `held` by its menu. A tap opens it; a finger held on it opens its menu.
+/// The row heading the list while there are `count` requests, which opens
+/// them.
 #[inline(never)]
-fn row(
+fn requests_row(ui: &mut Ui, m: &'static Metrics, count: usize) {
+    list_row(ui, keys::REQUESTS, RowLook::default(), |ui, _| {
+        ui.row(|ui| {
+            line(ui, "Requests", &font::SEMIBOLD, m.body, theme::TEXT);
+            ui.spacer();
+            line(
+                ui,
+                count,
+                &font::SEMIBOLD,
+                m.secondary,
+                theme::TEXT_TERTIARY,
+            )
+            .no_shrink();
+        })
+        .align_children(Align::Center)
+        .pad_left(TEXT_X)
+        .pad_right(10)
+        .fill_width()
+        .height(ROW);
+        ui.mask(&icon::PEERS)
+            .color(theme::TEXT_TERTIARY)
+            .width(TEXT_X)
+            .align(Alignment::LEFT);
+    })
+    .on_press(super::in_section(Section::Chats, State::open_requests));
+}
+
+/// A chat's row: its avatar, then its name over its last message, lit while
+/// `held` by its menu. What pressing it does is the caller's.
+#[inline(never)]
+pub(super) fn row<'u>(
     state: &State,
-    ui: &mut Ui,
+    ui: &'u mut Ui,
     m: &'static Metrics,
     key: FocusKey,
     chat: &ChatSummary,
     held: bool,
-) {
-    let id = chat.id;
+) -> crate::view::Node<'u, kind::Button> {
     let look = RowLook {
         lit: Lit::Held(held),
         ..RowLook::default()
@@ -95,10 +141,6 @@ fn row(
             .align_children(Alignment::CENTER)
             .align(Alignment::LEFT);
     })
-    .on_press(super::in_section(Section::Chats, move |s| s.open_chat(id)))
-    .on_touch_hold(super::in_section(Section::Chats, move |s| {
-        s.open_chat_menu(id)
-    }));
 }
 
 /// A band of a row `height` tall, with `line` down its middle as a whole:
@@ -187,15 +229,15 @@ fn preview_line<'u>(
 }
 
 /// A chat's menu, or Delete's confirmation, Cancel focused, beside the
-/// rail: a channel's has Leave in Delete's place. Backspace, and a touch
+/// rail: a group's has Leave in Delete's place. Backspace, and a touch
 /// outside it, close either back to the chat's row.
 #[inline(never)]
 pub(super) fn menu(state: &State, ui: &mut Ui, menu: ChatMenu) {
     let m = state.metrics();
-    let channel = state
+    let group = state
         .node
         .chat(menu.chat())
-        .is_some_and(|c| matches!(c.kind, ChatKind::Channel { .. }));
+        .is_some_and(|c| matches!(c.kind, ChatKind::Group { .. }));
     let side = match menu {
         ChatMenu::Open(_) => Align::End,
         ChatMenu::ConfirmDelete(_) => Align::Center,
@@ -209,18 +251,16 @@ pub(super) fn menu(state: &State, ui: &mut Ui, menu: ChatMenu) {
         State::close_chat_menu,
         |ui| match menu {
             ChatMenu::Open(_) => {
-                let show = if channel { "Show channel" } else { "Show peer" };
+                let show = if group { "Show group" } else { "Show peer" };
                 choice(ui, m, show, keys::CHAT_SHOW, theme::TEXT, None).on_press(State::show_chat);
-                let delete = if channel { "Leave" } else { "Delete" };
-                choice(ui, m, delete, keys::CHAT_DELETE, theme::RED, None)
+                let delete = if group { "Leave" } else { "Delete" };
+                // Leaving a group changes the device's own.
+                let limited = group && state.limited(LimitsLevel::Settings);
+                choice_limited(ui, m, delete, keys::CHAT_DELETE, theme::RED, None, limited)
                     .on_press(State::ask_delete_chat);
             }
             ChatMenu::ConfirmDelete(_) => {
-                let delete = if channel {
-                    "Leave channel"
-                } else {
-                    "Delete chat"
-                };
+                let delete = if group { "Leave group" } else { "Delete chat" };
                 choice(ui, m, delete, keys::DELETE_CONFIRM, theme::RED, None)
                     .on_press(State::delete_chat);
                 choice(ui, m, "Cancel", keys::DELETE_CANCEL, theme::TEXT, None)

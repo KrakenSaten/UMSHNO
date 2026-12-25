@@ -5,6 +5,7 @@ import com.voria.umsh.core.MobileAppCore
 import com.voria.umsh.core.MobileAppException
 import com.voria.umsh.core.MobileAppLearnedPathOffer
 import com.voria.umsh.core.MobileAppLifecycle
+import com.voria.umsh.core.MobilePfsSessionRecord
 import com.voria.umsh.core.MobileAppPolicyRecord
 import com.voria.umsh.core.MobileAppPositionReading
 import com.voria.umsh.core.MobileAppStartFailure
@@ -20,14 +21,15 @@ import com.voria.umsh.core.MobileSetupCompanionRecord
 import com.voria.umsh.core.MobileSetupGoal
 import com.voria.umsh.core.MobileStoredChatCursorRecord
 import com.voria.umsh.core.PublicIdentityRecord
+import com.voria.umsh.core.inspectPublicIdentity
 import com.voria.umsh.features.devicesetup.SetupDevice
 import com.voria.umsh.features.peers.HopNames
 import com.voria.umsh.features.peers.NeighborSource
 import com.voria.umsh.features.remotemanagement.ManageTarget
 import com.voria.umsh.features.remotemanagement.ManagedDeviceLease
 import com.voria.umsh.models.AppStateSnapshot
-import com.voria.umsh.models.ChannelPreview
-import com.voria.umsh.models.JoinedChannel
+import com.voria.umsh.models.GroupPreview
+import com.voria.umsh.models.JoinedGroup
 import com.voria.umsh.models.KeyProtection
 import com.voria.umsh.models.LocalIdentity
 import com.voria.umsh.models.ManualPath
@@ -188,7 +190,7 @@ class AppRuntime(
 
     private val _appState = MutableStateFlow<AppStateSnapshot?>(null)
 
-    /** Peers, channels and conversations; null until the first read. */
+    /** Peers, groups and conversations; null until the first read. */
     val appState: StateFlow<AppStateSnapshot?> = _appState.asStateFlow()
 
     /**
@@ -224,6 +226,11 @@ class AppRuntime(
 
     private val _forwardSecretConversations = MutableStateFlow<Set<String>>(emptySet())
     val forwardSecretConversations: StateFlow<Set<String>> = _forwardSecretConversations.asStateFlow()
+
+    private val _pfsSessions = MutableStateFlow<Map<String, MobilePfsSessionRecord>>(emptyMap())
+
+    /** Each peer's PFS session as the core reports it, by address. */
+    val pfsSessions: StateFlow<Map<String, MobilePfsSessionRecord>> = _pfsSessions.asStateFlow()
 
     private val _emergencyCertified = MutableStateFlow(false)
     val emergencyCertified: StateFlow<Boolean> = _emergencyCertified.asStateFlow()
@@ -513,21 +520,23 @@ class AppRuntime(
      */
     fun setMeetWanted(wanted: Boolean): Deferred<Unit> = scope.async { core.setMeetWanted(wanted) }
 
-    /** Ask Nearby's [device] to exchange contacts. Whether the ask went out. */
+    /**
+     * Accept [device]'s ask, or else ask it to exchange contacts, withdrawing
+     * any ask of this phone's to another device first. Whether the ask went
+     * out.
+     */
     fun askToExchange(device: Long): Deferred<Boolean> = scope.async { core.askToExchange(device.toUInt()) }
 
-    /**
-     * Exchange ([accept]) or Not now, to the device asking; nothing once no
-     * device is asking. Declining opens the meet again under a fresh key.
-     */
-    fun answerExchange(accept: Boolean): Deferred<Unit> = scope.async { core.answerExchange(accept) }
+    /** Withdraw this phone's own ask, keeping the meet's key. Whether there was one. */
+    fun withdrawAsk(): Deferred<Boolean> = scope.async { core.withdrawAsk() }
 
     /** Same ([same]) or Different, about the code both screens show. */
     fun confirmCode(same: Boolean): Deferred<Unit> = scope.async { core.confirmCode(same) }
 
     /**
-     * Leave the exchange under way (or ended) and open the meet again under
-     * a fresh key; nothing when none is.
+     * Leave the attempt under way (accepted, comparing, or ended) and open
+     * the meet again under a fresh key. Nothing otherwise: an ask of this
+     * phone's is withdrawn with [withdrawAsk].
      */
     fun backOutOfExchange(): Deferred<Unit> = scope.async { core.backOutOfExchange() }
 
@@ -627,9 +636,9 @@ class AppRuntime(
 
     /**
      * Delete a conversation and its history from this phone, direct or a
-     * channel's. For a channel this is leaving its chat: the channel stays
+     * group's. For a group this is leaving its chat: the group stays
      * joined, and a new message there opens the conversation again (as iOS;
-     * leaving the channel itself is the channel page's, Phase 3).
+     * leaving the group itself is the group page's, Phase 3).
      */
     fun deleteConversation(address: String): Deferred<Unit> = scope.async {
         core.deleteConversation(address)
@@ -643,6 +652,36 @@ class AppRuntime(
         address
     }
 
+    // region Message requests
+
+    /**
+     * Accept a direct request: its sender's conversation opens with what
+     * they sent in it. Answers with the conversation's address.
+     */
+    fun acceptMessageRequest(address: String): Deferred<String> = scope.async {
+        val conversation = core.acceptMessageRequest(address)
+        reload(full = true).await()
+        conversation
+    }
+
+    /** Delete a request and what it holds from this phone. Nothing is sent. */
+    fun declineMessageRequest(address: String): Deferred<Unit> = scope.async {
+        core.declineMessageRequest(address)
+        reload(full = false).await()
+    }
+
+    fun declineAllMessageRequests(): Deferred<Unit> = scope.async {
+        core.declineAllMessageRequests()
+        reload(full = false).await()
+    }
+
+    fun markMessageRequestRead(address: String): Deferred<Unit> = scope.async {
+        core.markMessageRequestRead(address)
+        reload(full = false).await()
+    }
+
+    // endregion
+
     // region Peers (peer page and list)
 
     /** What this user calls a peer, trimmed; empty or null clears it, and the advertised name shows again. */
@@ -653,6 +692,15 @@ class AppRuntime(
 
     /** Arm or disarm the one-shot watch: a notice the next time the peer is heard. */
     fun setNotifyWhenHeard(address: String, armed: Boolean): Deferred<Unit> = peerEdit { core.setNotifyWhenHeard(address, armed) }
+
+    /** Automatic PFS for the peer; off ends its session. */
+    fun setAutoPfs(address: String, enabled: Boolean): Deferred<Unit> = peerEdit { core.setAutoPfs(address, enabled) }
+
+    /** Ask the peer for a PFS session now; how it goes arrives in [pfsSessions]. */
+    fun startPfs(address: String): Deferred<Unit> = peerEdit { core.startPfs(address) }
+
+    /** End the PFS session with the peer, or the request for one. */
+    fun endPfs(address: String): Deferred<Unit> = peerEdit { core.endPfs(address) }
 
     /** Add a peer heard over the air (or opened from a link) to Peers. */
     fun promotePeer(address: String): Deferred<Unit> = peerEdit { core.promotePeer(address) }
@@ -928,91 +976,91 @@ class AppRuntime(
 
     // endregion
 
-    /** Open a joined channel's conversation, or find it open: its address. */
-    fun openChannelConversation(channelId: String): Deferred<String> = scope.async {
-        val address = core.openChannelConversation(channelId)
+    /** Open a joined group's conversation, or find it open: its address. */
+    fun openGroupConversation(groupRecordId: String): Deferred<String> = scope.async {
+        val address = core.openGroupConversation(groupRecordId)
         reload(full = false).await()
         address
     }
 
-    // region Channels (Settings › Channels, the join preview, the channel page)
+    // region Groups (Settings › Groups, the join preview, the group page)
 
     /**
-     * A channel name or a `umsh:` invitation, read locally with what this
+     * A group name or a `umsh:` invitation, read locally with what this
      * phone already holds under its key or its name. Nothing is stored or
      * sent. Fails `InvalidInput` for text that is neither.
      */
-    suspend fun previewChannel(input: String): ChannelPreview =
-        stored { RecordMapping.channelPreview(input, core.previewChannel(input)) }
+    suspend fun previewGroup(input: String): GroupPreview =
+        stored { RecordMapping.groupPreview(input, core.previewGroup(input)) }
 
     /**
      * Join by the text a preview was read from, which the core reads again:
      * a key already held is rejoined if it was left and given the alias, one
      * not held is stored and registered. With [openConversation] its
      * conversation opens too, and its address comes back. A phone holding
-     * as many channels as it can fails `ChannelTableFull`, keeping nothing.
-     * The core keeps a held channel's alias when [alias] is empty;
+     * as many groups as it can fails `GroupTableFull`, keeping nothing.
+     * The core keeps a held group's alias when [alias] is empty;
      * [clearAlias] clears it instead.
      */
-    fun joinChannel(input: String, alias: String?, openConversation: Boolean, clearAlias: Boolean = false): Deferred<JoinedChannel> = scope.async {
+    fun joinGroup(input: String, alias: String?, openConversation: Boolean, clearAlias: Boolean = false): Deferred<JoinedGroup> = scope.async {
         val named = alias?.trim()?.ifEmpty { null }
-        val joined = core.joinChannel(input.trim(), named, openConversation)
+        val joined = core.joinGroup(input.trim(), named, openConversation)
         if (clearAlias && named == null) {
             // Joined either way: an alias left in place is not a failed join.
             try {
-                core.setChannelAlias(joined.channelId, null)
+                core.setGroupAlias(joined.groupRecordId, null)
             } catch (error: MobileAppException) {
-                AppLog.w(TAG, "channel alias not cleared: ${error.javaClass.simpleName}")
+                AppLog.w(TAG, "group alias not cleared: ${error.javaClass.simpleName}")
             }
         }
         reload(full = false).await()
-        JoinedChannel(joined.channelId, joined.conversationAddress)
+        JoinedGroup(joined.groupRecordId, joined.conversationAddress)
     }
 
-    /** A private channel under a new key made in the core, called [name]: its ID. */
-    fun createPrivateChannel(name: String): Deferred<String> = scope.async {
-        val id = core.createPrivateChannel(name.trim())
+    /** A private group under a new key made in the core, called [name]: its record ID. */
+    fun createPrivateGroup(name: String): Deferred<String> = scope.async {
+        val id = core.createPrivateGroup(name.trim())
         reload(full = false).await()
         id
     }
 
     /**
-     * Leave a channel on this phone: its conversation and messages go, and
-     * the key and row of any but the built-in channels, which stay to be
+     * Leave a group on this phone: its conversation and messages go, and
+     * the key and row of any but the built-in groups, which stay to be
      * joined again.
      */
-    fun leaveChannel(id: String): Deferred<Unit> = scope.async {
-        core.leaveChannel(id)
+    fun leaveGroup(id: String): Deferred<Unit> = scope.async {
+        core.leaveGroup(id)
         reload(full = false).await()
     }
 
-    /** Join a channel this phone left but still holds (a built-in one, from Suggested channels). */
-    fun rejoinChannel(id: String): Deferred<Unit> = scope.async {
-        core.rejoinChannel(id)
+    /** Join a group this phone left but still holds (a built-in one, from Suggested groups). */
+    fun rejoinGroup(id: String): Deferred<Unit> = scope.async {
+        core.rejoinGroup(id)
         reload(full = false).await()
     }
 
-    /** What this user calls a channel, trimmed; empty or null clears it. */
-    fun setChannelAlias(id: String, alias: String?): Deferred<Unit> = scope.async {
-        core.setChannelAlias(id, alias?.trim()?.ifEmpty { null })
+    /** What this user calls a group, trimmed; empty or null clears it. */
+    fun setGroupAlias(id: String, alias: String?): Deferred<Unit> = scope.async {
+        core.setGroupAlias(id, alias?.trim()?.ifEmpty { null })
         reload(full = false).await()
     }
 
     /**
-     * The link that invites someone to a channel: its name for a named
-     * channel, its key for a private one. The alias never travels.
+     * The link that invites someone to a group: its name for a public
+     * group, its key for a private one. The alias never travels.
      */
-    fun channelInvitation(id: String): Deferred<String> = scope.async { core.channelInvitation(id) }
+    fun groupInvitation(id: String): Deferred<String> = scope.async { core.groupInvitation(id) }
 
-    /** Whether a channel's conversation may notify. A direct one's is [setConversationNotifications]. */
-    fun setChannelNotifications(id: String, enabled: Boolean): Deferred<Unit> = scope.async {
-        core.setChannelNotifications(id, enabled)
+    /** Whether a group's conversation may notify. A direct one's is [setConversationNotifications]. */
+    fun setGroupNotifications(id: String, enabled: Boolean): Deferred<Unit> = scope.async {
+        core.setGroupNotifications(id, enabled)
         reload(full = false).await()
     }
 
     /**
-     * Ask the member of the channel conversation at [address] known by its
-     * three-byte node [hint] who it is, over the channel. The answer arrives
+     * Ask the member of the group conversation at [address] known by its
+     * three-byte node [hint] who it is, over the group. The answer arrives
      * as a peers change, and fills in the sender of every message the hint
      * names. On `EMERGENCY` the core refuses it until the warning is agreed
      * to ([SendOutcome.Refused.needsEmergencyAgreement]); [SendOutcome.Kept]
@@ -1079,7 +1127,7 @@ class AppRuntime(
             directConversations = state.directConversations.map { conversation ->
                 pending[conversation.address]?.let { conversation.copy(draftText = it) } ?: conversation
             },
-            channelConversations = state.channelConversations.map { conversation ->
+            groupConversations = state.groupConversations.map { conversation ->
                 pending[conversation.address]?.let { conversation.copy(draftText = it) } ?: conversation
             },
         )
@@ -1365,6 +1413,7 @@ class AppRuntime(
         }
         changes.radio?.let { apply(RadioSnapshot.from(it)) }
         changes.forwardSecretConversations?.let { _forwardSecretConversations.value = it.toSet() }
+        changes.pfsSessions?.let { sessions -> _pfsSessions.value = sessions.associateBy { it.address } }
         changes.emergencyCertified?.let { _emergencyCertified.value = it }
         if (changes.managedDevices.isNotEmpty()) {
             managedRevisions.update { revisions ->
@@ -1389,7 +1438,7 @@ class AppRuntime(
                 revisions.toMutableMap().apply { transcripts.forEach { merge(it, 1L, Long::plus) } }
             }
         }
-        if (changes.peersChanged || changes.channelsChanged || changes.exchangedPeer != null) {
+        if (changes.peersChanged || changes.groupsChanged || changes.exchangedPeer != null) {
             reload(full = true).await()
         } else if (changes.conversationsChanged || transcripts.isNotEmpty()) {
             reload(full = false).await()
@@ -1412,6 +1461,7 @@ class AppRuntime(
         apply(status.lifecycle)
         apply(RadioSnapshot.from(status.radio))
         _forwardSecretConversations.value = status.forwardSecretConversations.toSet()
+        _pfsSessions.value = status.pfsSessions.associateBy { it.address }
         _emergencyCertified.value = status.emergencyCertified
         showMeet(status.meet?.let(RecordMapping::meet))
     }
@@ -1421,18 +1471,23 @@ class AppRuntime(
         MeetExchange.Opening -> "opening"
         MeetExchange.Idle -> "idle"
         is MeetExchange.Asking -> "asking"
-        is MeetExchange.Asked -> "asked"
         is MeetExchange.Accepted -> "accepted"
         is MeetExchange.Comparing -> if (exchange.sent) "comparing, sent" else "comparing"
         is MeetExchange.Ended -> "ended ${exchange.reason}"
         is MeetExchange.Exchanged -> "exchanged"
     }
 
-    /** Publishes the exchange, logging where it went: its step and how many are listed, nothing that names anyone. */
+    /**
+     * Publishes the exchange, logging where it went: its step, how many are
+     * listed and how many ask, nothing that names anyone.
+     */
     private fun showMeet(meet: MeetState?) {
         val shown = _meet.value
-        if (meet?.exchange?.let(::stepName) != shown?.exchange?.let(::stepName) || meet?.devices?.size != shown?.devices?.size) {
-            AppLog.i(TAG, "meet: ${meet?.exchange?.let(::stepName) ?: "closed"}, ${meet?.devices?.size ?: 0} nearby")
+        if (meet?.exchange?.let(::stepName) != shown?.exchange?.let(::stepName) ||
+            meet?.devices?.size != shown?.devices?.size ||
+            meet?.askers?.size != shown?.askers?.size
+        ) {
+            AppLog.i(TAG, "meet: ${meet?.exchange?.let(::stepName) ?: "closed"}, ${meet?.devices?.size ?: 0} nearby, ${meet?.askers?.size ?: 0} asking")
         }
         _meet.value = meet
     }
@@ -1475,7 +1530,11 @@ class AppRuntime(
                     record = withContext(read) { core.state(false) }
                 }
             }
+            val requests = withContext(read) { core.messageRequests() }.map { request ->
+                RecordMapping.request(request, runCatching { RecordMapping.hint(inspectPublicIdentity(request.senderAddress)) }.getOrNull())
+            }
             val mapped = withPendingDrafts(RecordMapping.state(record, _transcriptRevisions.value, _appState.value))
+                .copy(requests = requests)
             // Before the lists publish, so a reader of the new peers never pairs them with an old revision.
             if (isFull) _peersRevision.update { it + 1 }
             _appState.value = mapped

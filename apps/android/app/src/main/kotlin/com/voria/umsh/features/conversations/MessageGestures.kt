@@ -39,6 +39,7 @@ import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.MessageRef
 import kotlin.math.abs
 import kotlinx.coroutines.launch
+import com.voria.umsh.designsystem.secondaryClick
 
 /** What a transcript row can ask of its thread. */
 @Stable
@@ -53,14 +54,14 @@ internal class MessageHandlers(
     val onChip: (ChatMessage, ReactionChip) -> Unit,
     /** A gap tapped: its placeholders. */
     val onGap: (List<ChatMessage>) -> Unit,
-    /** A menu item chosen without the menu: TalkBack's custom actions. */
+    /** A menu item chosen without the menu: TalkBack's custom actions, and a tear's label. */
     val onMenuItem: (ChatMessage, MenuItem) -> Unit,
     /** A `umsh:` link in a message's body, tapped. */
     val onOpenLink: (String) -> Unit = {},
-    /** A channel sender's avatar, tapped: their member sheet. Null in a direct chat. */
+    /** A group sender's avatar, tapped: their member sheet. Null in a direct chat. */
     val onMember: ((ChatMessage) -> Unit)? = null,
 ) {
-    /** Whether [message]'s sender has a member sheet: received in a channel, with a hint. */
+    /** Whether [message]'s sender has a member sheet: received in a group, with a hint. */
     fun hasMember(message: ChatMessage): Boolean = onMember != null && !message.isOutbound && message.senderHint != null
 }
 
@@ -89,6 +90,7 @@ internal fun Modifier.messageGestures(message: ChatMessage, handlers: MessageHan
     val labels = items.map { stringResource(it.label) }
     val reacts = MessageMenu.reactions(message)
     return this
+        .secondaryClick { currentHandlers.onMenu(current) }
         .pointerInput(Unit) {
             detectTapGestures(
                 onLongPress = {

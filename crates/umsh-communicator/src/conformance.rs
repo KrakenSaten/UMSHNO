@@ -13,20 +13,21 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use umsh_core::{ChannelTag, NodeHint, PublicKey, RepeaterHint};
+use umsh_core::{NodeHint, PublicKey, RepeaterHint, ShortGroupId};
 use umsh_text::engine::sequence::MessageHandle;
 use umsh_text::engine::{
-    ArchiveKey, ComposeIntent, ComposeRef, DeliveryState, Direction, Engine, EngineConfig,
-    MessageMutation, MutationKind, Output, RegardingRef, StreamCheckpoint,
+    ArchiveKey, CompletionStatus, ComposeIntent, ComposeRef, DeliveryState, Direction, Engine,
+    EngineConfig, MessageMutation, MutationKind, Output, Presence, RegardingRef, StreamCheckpoint,
 };
-use umsh_text::validate::{DeliveryPath, DirectChannelProfile, Envelope};
+use umsh_text::gaps::Piece;
+use umsh_text::validate::{DeliveryPath, DirectAndGroupProfile, Envelope};
 use umsh_text::{ConversationKey, SenderScope};
 
 use crate::batch::{Batch, CommitStep, Committed, Subject};
-use crate::ids::{ChatId, MessageId};
+use crate::ids::{ChatId, MessageId, PeerId};
 use crate::reaction::{Cluster, Reacted, Reaction};
 use crate::record::{
-    ChannelAccess, ChannelChange, ChannelRecord, ChatChange, ChatRecord, LinkInfo, MessageMeta,
+    ChatChange, ChatRecord, GroupAccess, GroupChange, GroupRecord, LinkInfo, MessageMeta,
     MessageRecord, PeerChange, PeerFilter, PeerRecord, ReactorRecord, StoreError, Usage, WireAlias,
 };
 use crate::store::ChatStore;
@@ -55,11 +56,14 @@ pub fn run<H: Harness>(harness: &mut H) {
     interruption(harness);
     wire_aliases(harness);
     reactions(harness);
+    reactions_heard_late(harness);
     edits_and_deletes(harness);
+    gaps(harness);
+    lost_messages(harness);
     chats(harness);
     clear(harness);
     peers(harness);
-    channels(harness);
+    groups(harness);
     buffers(harness);
     remount(harness);
     power_cuts(harness);
@@ -75,17 +79,17 @@ pub fn run<H: Harness>(harness: &mut H) {
 pub const LOCAL: PublicKey = PublicKey([0xA5; 32]);
 /// The peer's key.
 pub const PEER: PublicKey = PublicKey([0x3C; 32]);
-/// A channel both are on.
-pub const CHANNEL: ChannelTag = ChannelTag([0x7E; 16]);
+/// A group both are on.
+pub const GROUP: ShortGroupId = ShortGroupId([0x7E; 16]);
 
-type TextEngine = Engine<DirectChannelProfile, 4, 24>;
+type TextEngine = Engine<DirectAndGroupProfile, 4, 24>;
 
 pub(crate) fn direct() -> ConversationKey {
     ConversationKey::Direct { peer: PEER }
 }
 
 pub(crate) fn group() -> ConversationKey {
-    ConversationKey::ChannelGroup { channel: CHANNEL }
+    ConversationKey::GroupChat { group: GROUP }
 }
 
 /// What one drain of this node's engine committed.
@@ -111,13 +115,13 @@ impl Rig {
     pub(crate) fn new() -> Self {
         Self {
             engine: Box::new(Engine::new(
-                DirectChannelProfile,
+                DirectAndGroupProfile,
                 LOCAL,
                 EngineConfig::default(),
                 7,
             )),
             peer: Box::new(Engine::new(
-                DirectChannelProfile,
+                DirectAndGroupProfile,
                 PEER,
                 EngineConfig::default(),
                 9,
@@ -138,7 +142,7 @@ impl Rig {
     /// A reboot: a new engine, restored from the store's checkpoints, and
     /// a new engine lifetime's handles.
     fn reboot<S: ChatStore>(&mut self, store: &S) {
-        *self.engine = Engine::new(DirectChannelProfile, LOCAL, EngineConfig::default(), 11);
+        *self.engine = Engine::new(DirectAndGroupProfile, LOCAL, EngineConfig::default(), 11);
         let checkpoints: Vec<StreamCheckpoint> = store.recent_checkpoints(32).collect();
         self.engine.restore(&checkpoints, self.now_ms);
         self.handles.clear();
@@ -287,8 +291,6 @@ impl Rig {
         (handle, id)
     }
 
-    /// The peer composes `intent` in `conversation` and this node hears
-    /// it. Returns the peer's handle and what this node committed.
     /// What the radio said of each frame [`hear`](Self::hear) delivers.
     const HEARD: LinkInfo = LinkInfo {
         rssi_dbm: Some(-91),
@@ -299,16 +301,29 @@ impl Rig {
         forward_secret: false,
     };
 
+    /// The peer composes `intent` in `conversation` and this node hears
+    /// it. Returns the peer's handle and what this node committed.
     fn hear<S: ChatStore>(
         &mut self,
         store: &mut S,
         conversation: ConversationKey,
         intent: ComposeIntent<'_>,
     ) -> (MessageHandle, Committed) {
+        self.hear_parts(store, conversation, intent, |_| true)
+    }
+
+    /// [`hear`](Self::hear), with only the parts `heard` names arriving.
+    fn hear_parts<S: ChatStore>(
+        &mut self,
+        store: &mut S,
+        conversation: ConversationKey,
+        intent: ComposeIntent<'_>,
+        heard: impl Fn(usize) -> bool,
+    ) -> (MessageHandle, Committed) {
         self.tick();
         let (theirs, envelope) = match conversation {
-            ConversationKey::ChannelGroup { channel } => (
-                ConversationKey::ChannelGroup { channel },
+            ConversationKey::GroupChat { group } => (
+                ConversationKey::GroupChat { group },
                 Envelope {
                     path: DeliveryPath::Multicast,
                     conversation,
@@ -341,9 +356,9 @@ impl Rig {
                 .transmit_update(id, DeliveryState::Acked, self.now_ms);
         }
         while self.peer.poll_output().is_some() {}
-        for payload in payloads {
+        for (_, payload) in payloads.iter().enumerate().filter(|(i, _)| heard(*i)) {
             self.engine
-                .receive(&envelope, Some(PEER), &payload, self.now_ms)
+                .receive(&envelope, Some(PEER), payload, self.now_ms)
                 .expect("this node takes it");
         }
         let committed = self
@@ -353,9 +368,42 @@ impl Rig {
         (handle, committed)
     }
 
+    /// A single-frame message the peer sends in a direct chat that is not
+    /// heard here. Returns its payload, to be heard later.
+    pub(crate) fn miss(&mut self, intent: ComposeIntent<'_>) -> Vec<u8> {
+        self.tick();
+        self.peer
+            .compose(
+                ConversationKey::Direct { peer: LOCAL },
+                self.token,
+                intent,
+                self.now_ms,
+            )
+            .expect("the peer composes it");
+        let mut payloads = Vec::new();
+        let mut sent = Vec::new();
+        while let Some(output) = self.peer.poll_output() {
+            if let Output::Transmit(transmission) = output {
+                sent.push(transmission.transmission_id);
+                payloads.push(transmission.payload.to_vec());
+            }
+        }
+        for id in sent {
+            self.peer
+                .transmit_update(id, DeliveryState::Acked, self.now_ms);
+        }
+        while self.peer.poll_output().is_some() {}
+        let [payload] = <[Vec<u8>; 1]>::try_from(payloads).expect("one frame");
+        payload
+    }
+
     /// A frame from the peer, as `payload` spells it, heard in a direct
     /// chat. Returns what this node committed.
-    fn hear_payload<S: ChatStore>(&mut self, store: &mut S, payload: &[u8]) -> Committed {
+    pub(crate) fn hear_payload<S: ChatStore>(
+        &mut self,
+        store: &mut S,
+        payload: &[u8],
+    ) -> Committed {
         self.tick();
         let envelope = Envelope {
             path: DeliveryPath::Unicast,
@@ -439,7 +487,7 @@ struct Snapshot {
     drafts: Vec<Option<String>>,
     peers: Vec<PeerRecord>,
     heard: Vec<PeerRecord>,
-    channels: Vec<ChannelRecord>,
+    groups: Vec<GroupRecord>,
     checkpoints: Vec<StreamCheckpoint>,
     usage: Usage,
 }
@@ -463,7 +511,7 @@ fn snapshot<S: ChatStore>(store: &S) -> Snapshot {
         drafts,
         peers: store.peers(PeerFilter::All).map(Result::unwrap).collect(),
         heard: store.peers(PeerFilter::Heard).map(Result::unwrap).collect(),
-        channels: store.channels().map(Result::unwrap).collect(),
+        groups: store.groups().map(Result::unwrap).collect(),
         checkpoints: store.recent_checkpoints(usize::MAX).collect(),
         usage: store.usage(),
     }
@@ -619,10 +667,30 @@ pub fn delivery<H: Harness>(harness: &mut H) {
 
 /// A new session fails what the last one left awaited: a direct message
 /// sent but unacknowledged, and, undelivered, messages never sent. A
-/// channel message once sent, and a direct one acknowledged, are settled.
+/// group message once sent, and a direct one acknowledged, are settled.
+/// What was missing from either kind of chat is lost.
 pub fn interruption<H: Harness>(harness: &mut H) {
     let mut store = harness.fresh();
     let mut rig = Rig::new();
+    let mut lose = |store: &mut H::Store, conversation| {
+        let text = |body| ComposeIntent::Text {
+            body,
+            status: false,
+        };
+        rig.hear(store, conversation, text("before"));
+        rig.hear_parts(store, conversation, text("lost"), |_| false);
+        let (_, after) = rig.hear(store, conversation, text("after"));
+        let [(_, gap), (_, after)] = after.inserted[..] else {
+            panic!("a slot for the one missing, and the one after it");
+        };
+        (gap, after)
+    };
+    let (pending, after) = lose(&mut store, direct());
+    let (idle, _) = lose(&mut store, group());
+    let presence = |store: &H::Store, id| record(store, id).presence;
+    assert_eq!(presence(&store, pending), Presence::GapPending);
+    assert_eq!(presence(&store, idle), Presence::GapIdle);
+
     let (_, delivered) = rig.say(&mut store, direct(), "delivered");
     let mut sent = |store: &mut H::Store, conversation, text| {
         let (handle, drained) = rig.send(
@@ -660,11 +728,13 @@ pub fn interruption<H: Harness>(harness: &mut H) {
     assert_eq!(state(awaiting), Some(DeliveryState::Failed));
     assert_eq!(state(broadcast), Some(DeliveryState::Sent));
     assert_eq!(state(unsent), Some(DeliveryState::Undelivered));
+    assert_eq!(presence(&store, pending), Presence::Unavailable);
+    assert_eq!(presence(&store, idle), Presence::Unavailable);
+    assert_eq!(presence(&store, after), Presence::Present);
 }
 
-/// A reference that outlives the engine's handles finds the newest
-/// message with its wire ID, and a recycled ID's resend material is the
-/// newest message's.
+/// An epoch distinguishes successive uses of the same wire ID. An
+/// unqualified reference and the resend archive follow the newest use.
 pub fn wire_aliases<H: Harness>(harness: &mut H) {
     let mut store = harness.fresh();
     let mut rig = Rig::new();
@@ -685,7 +755,10 @@ pub fn wire_aliases<H: Harness>(harness: &mut H) {
     while record(&store, last).wire_id != Some(alias.wire_id) || last == first {
         last = rig.say(&mut store, direct(), "again").1;
     }
-    assert_eq!(store.resolve_wire(&alias), Some(last));
+    let latest = record(&store, last).alias(direct()).unwrap();
+    assert_eq!(latest.epoch, Some(alias.epoch.unwrap().wrapping_add(1)));
+    assert_eq!(store.resolve_wire(&alias), Some(first));
+    assert_eq!(store.resolve_wire(&latest), Some(last));
     assert_eq!(
         store.resolve_wire(&WireAlias {
             epoch: None,
@@ -821,7 +894,7 @@ pub fn reactions<H: Harness>(harness: &mut H) {
 
 /// The peer's reaction about a message by wire ID, naming it as theirs or
 /// mine as the peer sees it.
-fn peers_reaction(wire: u8, direction: Direction) -> ComposeIntent<'static> {
+pub(crate) fn peers_reaction(wire: u8, direction: Direction) -> ComposeIntent<'static> {
     ComposeIntent::Reply {
         body: "<3",
         regarding: RegardingRef::Wire {
@@ -832,6 +905,64 @@ fn peers_reaction(wire: u8, direction: Direction) -> ComposeIntent<'static> {
         },
         status: true,
     }
+}
+
+/// A reaction that was missing, and came once asked for again, folds in as
+/// any other does, and the slot held for it goes. It is older than what
+/// came while it was missing.
+pub fn reactions_heard_late<H: Harness>(harness: &mut H) {
+    let mut store = harness.fresh();
+    let mut rig = Rig::new();
+    let (_, mine) = rig.say(&mut store, direct(), "lunch?");
+    let wire = record(&store, mine).wire_id.unwrap();
+    let chat = store.chat_for(&direct()).unwrap();
+    let about = |message_id, body| ComposeIntent::Reply {
+        body,
+        regarding: RegardingRef::Wire {
+            message_id,
+            direction: Direction::Inbound,
+            sender_hint: None,
+            epoch: None,
+        },
+        status: true,
+    };
+    let shown = |store: &H::Store| -> Vec<Reaction> {
+        let reactions = record(store, mine).reactions;
+        reactions.iter().map(|reacted| reacted.reaction).collect()
+    };
+    rig.hear_text(&mut store, direct(), "hm");
+
+    let lost = rig.miss(about(wire, "<3"));
+    rig.hear_text(&mut store, direct(), "noon?");
+    let held = store.messages(chat, None).count();
+    assert!(shown(&store).is_empty());
+    let committed = rig.hear_payload(&mut store, &lost);
+    assert_eq!(shown(&store), [Reaction::Heart]);
+    assert_eq!(store.messages(chat, None).count(), held - 1);
+    assert_eq!(committed.messages.len(), 2, "the slot gone and the target");
+
+    // Missing while a later one came, it is already superseded.
+    let lost = rig.miss(about(wire, "+1"));
+    rig.hear(&mut store, direct(), about(wire, "lol"));
+    rig.hear_payload(&mut store, &lost);
+    assert_eq!(shown(&store), [Reaction::Laugh]);
+    assert_eq!(store.messages(chat, None).count(), held - 1);
+
+    // So is one taken back before it came.
+    let lost = rig.miss(about(wire, "+1"));
+    rig.hear(&mut store, direct(), about(wire, ""));
+    rig.hear_payload(&mut store, &lost);
+    assert!(shown(&store).is_empty());
+    assert_eq!(store.messages(chat, None).count(), held - 1);
+
+    // About a message not held, only its slot goes.
+    let lost = rig.miss(about(wire.wrapping_add(100), "<3"));
+    rig.hear_text(&mut store, direct(), "one, then");
+    let with_slot = store.messages(chat, None).count();
+    rig.hear_payload(&mut store, &lost);
+    assert_eq!(store.messages(chat, None).count(), with_slot - 1);
+    harness.power_on(&mut store);
+    assert_eq!(store.messages(chat, None).count(), with_slot - 1);
 }
 
 /// Two parties number their messages apart, so an ID in a direct chat is
@@ -1029,6 +1160,152 @@ pub fn edits_and_deletes<H: Harness>(harness: &mut H) {
     );
     assert_eq!(body(&store, heard), "running late");
     assert!(record(&store, heard).flags.edited);
+}
+
+/// A message that came in part keeps where its gaps are, and that its
+/// sender no longer has what goes there. One edited or deleted is missing
+/// nothing, and stays as it was made once its reassembly would have ended.
+pub fn gaps<H: Harness>(harness: &mut H) {
+    let mut store = harness.fresh();
+    let mut rig = Rig::new();
+    let said = "The upper trail is washed out past the second crossing. ".repeat(8);
+    let hear = |rig: &mut Rig, store: &mut H::Store| {
+        let intent = ComposeIntent::Text {
+            body: &said,
+            status: false,
+        };
+        let (theirs, committed) = rig.hear_parts(store, direct(), intent, |part| part != 1);
+        (theirs, committed.inserted[0].1)
+    };
+    let torn = |store: &H::Store, id| -> Vec<bool> {
+        let CompletionStatus::Partial { gaps, .. } = record(store, id).status else {
+            return Vec::new();
+        };
+        gaps.pieces(&body(store, id))
+            .filter_map(|piece| match piece {
+                Piece::Gap { unavailable } => Some(unavailable),
+                Piece::Text(_) => None,
+            })
+            .collect()
+    };
+
+    // Past when what is still arriving is given up.
+    let late = |rig: &mut Rig, store: &mut H::Store| {
+        rig.now_ms += 2 * EngineConfig::default().reassembly_ttl_ms;
+        rig.engine.tick(rig.now_ms);
+        rig.drain(store, None).result.expect("it commits");
+    };
+    let finalized = |store: &H::Store, id| match record(store, id).status {
+        CompletionStatus::Partial { finalized, .. } => finalized,
+        CompletionStatus::Complete => true,
+    };
+
+    let (_, id) = hear(&mut rig, &mut store);
+    assert!(!finalized(&store, id));
+    late(&mut rig, &mut store);
+    assert!(finalized(&store, id));
+    assert_eq!(torn(&store, id), [false]);
+
+    let (theirs, id) = hear(&mut rig, &mut store);
+    assert_eq!(torn(&store, id), [false]);
+    let resolve = |_| None;
+    let mut batch = Batch::new(None, &resolve);
+    batch.unavailable(id);
+    store.commit(&batch).expect("it commits");
+    assert_eq!(torn(&store, id), [true]);
+    rig.hear(
+        &mut store,
+        direct(),
+        ComposeIntent::Edit {
+            original: ComposeRef::Handle(theirs),
+            body: "the upper trail is out",
+        },
+    );
+    late(&mut rig, &mut store);
+    assert_eq!(body(&store, id), "the upper trail is out");
+    assert_eq!(record(&store, id).status, CompletionStatus::Complete);
+
+    let (theirs, id) = hear(&mut rig, &mut store);
+    assert_eq!(torn(&store, id), [false]);
+    rig.hear(
+        &mut store,
+        direct(),
+        ComposeIntent::Delete {
+            original: ComposeRef::Handle(theirs),
+        },
+    );
+    late(&mut rig, &mut store);
+    assert!(record(&store, id).flags.deleted);
+    assert!(body(&store, id).is_empty());
+    assert_eq!(record(&store, id).status, CompletionStatus::Complete);
+}
+
+/// The slot of a message that never came shows what its sender says of it
+/// later, and goes for good with its chat.
+pub fn lost_messages<H: Harness>(harness: &mut H) {
+    let mut store = harness.fresh();
+    let mut rig = Rig::new();
+    let text = |body| ComposeIntent::Text {
+        body,
+        status: false,
+    };
+    rig.hear(&mut store, direct(), text("before"));
+    let (edited, _) = rig.hear_parts(&mut store, direct(), text("at 5"), |_| false);
+    let (deleted, _) = rig.hear_parts(&mut store, direct(), text("never mind"), |_| false);
+    let (_, after) = rig.hear(&mut store, direct(), text("after"));
+    let [(_, first), (_, second), _] = after.inserted[..] else {
+        panic!("two slots, and the message after them");
+    };
+    store.interrupt().unwrap();
+    harness.power_on(&mut store);
+    rig.reboot(&store);
+    assert_eq!(record(&store, first).presence, Presence::Unavailable);
+    let chat = store.chat_for(&direct()).unwrap();
+    let unread = |store: &H::Store| store.chat(chat).unwrap().unread;
+    let before = unread(&store);
+    rig.hear(
+        &mut store,
+        direct(),
+        ComposeIntent::Edit {
+            original: ComposeRef::Handle(edited),
+            body: "at 6",
+        },
+    );
+    assert_eq!(record(&store, first).presence, Presence::Present);
+    assert_eq!(body(&store, first), "at 6");
+    assert_eq!(unread(&store), before + 1);
+    rig.hear(
+        &mut store,
+        direct(),
+        ComposeIntent::Delete {
+            original: ComposeRef::Handle(deleted),
+        },
+    );
+    // It stays, so that nothing late brings back what it said.
+    let gone = record(&store, second);
+    assert!(gone.flags.deleted);
+    assert_eq!(gone.presence, Presence::Present);
+
+    // The repair of one whose chat was cleared, or removed, goes on until
+    // its requests run out, and brings nothing back.
+    for change in [ChatChange::Clear, ChatChange::Delete] {
+        rig.hear_parts(&mut store, direct(), text("lost"), |_| false);
+        let (_, after) = rig.hear(&mut store, direct(), text("after"));
+        let slot = after.inserted[0].1;
+        assert_eq!(record(&store, slot).presence, Presence::GapPending);
+        let chat = store.chat_for(&direct()).unwrap();
+        store.update_chat(chat, change).unwrap();
+        for _ in 0..60 {
+            rig.tick();
+            rig.engine.tick(rig.now_ms);
+            rig.drain(&mut store, None).result.expect("it commits");
+        }
+        assert!(store.message(slot).unwrap().is_none());
+        assert!(
+            (store.chat_for(&direct())).is_none_or(|chat| store.message_count(chat) == 0),
+            "nothing came"
+        );
+    }
 }
 
 /// Chats order by activity, keep drafts and names, and are made and
@@ -1370,11 +1647,27 @@ pub fn peers<H: Harness>(harness: &mut H) {
     assert_eq!(store.peer(&key(2)).unwrap(), None);
     assert!(store.update_peer(&key(2), heard(12)).unwrap() > first);
 
-    // Find keeps the newest 32 heard; the saved peer stays.
+    // Find keeps the newest 32 heard; the saved peer stays. Each one let
+    // go is reported, by the update that let it go.
+    let mut ids: Vec<(PeerId, PublicKey)> = [2u8, 3]
+        .into_iter()
+        .filter_map(|n| Some((store.peer(&key(n)).unwrap()?.id, key(n))))
+        .collect();
+    let mut evicted = Vec::new();
     for n in 10..50u8 {
-        store
+        let id = store
             .update_peer(&key(n), heard(100 + u32::from(n)))
             .unwrap();
+        ids.push((id, key(n)));
+        evicted.extend_from_slice(store.evicted_peers());
+    }
+    assert!(!evicted.is_empty());
+    for gone in &evicted {
+        let (_, key) = ids
+            .iter()
+            .find(|(id, _)| id == gone)
+            .expect("a peer it held");
+        assert_eq!(store.peer(key).unwrap(), None);
     }
     let found: Vec<PublicKey> = store
         .peers(PeerFilter::Heard)
@@ -1389,32 +1682,30 @@ pub fn peers<H: Harness>(harness: &mut H) {
     assert_eq!(store.peers(PeerFilter::Saved).count(), 1);
 }
 
-/// Channels are kept by tag, without their keys.
-pub fn channels<H: Harness>(harness: &mut H) {
+/// Groups are kept by short group ID, without their keys.
+pub fn groups<H: Harness>(harness: &mut H) {
     let mut store = harness.fresh();
     store
-        .update_channel(
-            &CHANNEL,
-            ChannelChange::Add {
+        .update_group(
+            &GROUP,
+            GroupChange::Add {
                 name: "hikers",
-                access: ChannelAccess::Private,
+                access: GroupAccess::Private,
                 builtin: None,
             },
         )
         .unwrap();
     store
-        .update_channel(&CHANNEL, ChannelChange::Rename("ridge hikers"))
+        .update_group(&GROUP, GroupChange::Rename("ridge hikers"))
         .unwrap();
-    let channels: Vec<ChannelRecord> = store.channels().map(Result::unwrap).collect();
-    assert_eq!(channels.len(), 1);
-    assert_eq!(channels[0].name.as_str(), "ridge hikers");
-    assert_eq!(channels[0].access, ChannelAccess::Private);
-    store
-        .update_channel(&CHANNEL, ChannelChange::Remove)
-        .unwrap();
-    assert_eq!(store.channels().count(), 0);
+    let groups: Vec<GroupRecord> = store.groups().map(Result::unwrap).collect();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name.as_str(), "ridge hikers");
+    assert_eq!(groups[0].access, GroupAccess::Private);
+    store.update_group(&GROUP, GroupChange::Remove).unwrap();
+    assert_eq!(store.groups().count(), 0);
     assert_eq!(
-        store.update_channel(&CHANNEL, ChannelChange::Rename("gone")),
+        store.update_group(&GROUP, GroupChange::Rename("gone")),
         Err(StoreError::NotFound)
     );
 }
@@ -1488,11 +1779,11 @@ pub fn remount<H: Harness>(harness: &mut H) {
         )
         .unwrap();
     store
-        .update_channel(
-            &CHANNEL,
-            ChannelChange::Add {
+        .update_group(
+            &GROUP,
+            GroupChange::Add {
                 name: "hikers",
-                access: ChannelAccess::Named,
+                access: GroupAccess::Public,
                 builtin: None,
             },
         )

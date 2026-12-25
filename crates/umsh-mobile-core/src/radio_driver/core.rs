@@ -27,6 +27,7 @@ use super::{
     MobileRadioClockRecord, MobileRadioError, MobileRadioPhase, MobileRadioProblem,
     MobileRadioStateRecord, MobileRadioTransportPhase, MobileRadioTransportStateRecord,
 };
+use crate::mobile_mesh::TransmitOutcome;
 use crate::ulcp::{
     UlcpLocalManagementEventRecord, UlcpOperationErrorRecord, UlcpOperationFailureKind,
     UlcpPropertyPushRecord, UlcpRawTransmitDisposition, UlcpRawTransmitResultRecord,
@@ -40,10 +41,9 @@ use crate::{
 /// The length of a radio's device key: an Ed25519 public key.
 const DEVICE_KEY_LENGTH: usize = 32;
 
-/// Busy answers one raw transmit may get before it is given up.
-pub(crate) const MAXIMUM_RAW_TRANSMIT_BUSY_RETRIES: u32 = 20;
-/// How long a busy raw transmit waits before it is tried again.
-pub(crate) const RAW_TRANSMIT_BUSY_RETRY_MS: u64 = 100;
+/// Busy answers in a row after which the radio is shown as busy: as many as
+/// the MAC takes before it gives a frame up.
+pub(crate) const BUSY_ANSWERS_SHOWN: u8 = umsh_mac::MAX_CAD_ATTEMPTS;
 /// Raw transmits handed to the radio at once.
 ///
 /// The mobile MAC needs the radio's physical transmit completion before it
@@ -75,8 +75,9 @@ pub(crate) const HOST_RELEASE_TIMEOUT_MS: u64 = 2_000;
 /// the same way every time, so the budget is small: reconnecting past it
 /// only hides the disagreement behind more teardowns.
 pub(crate) const FATAL_FAULT_RETRY_BUDGET: u8 = 2;
-/// How long an attach must hold before a fault after it gets a fresh
-/// budget. Below this the attach is part of the failure rather than proof
+/// How long an attach must hold before the next fault gets a fresh budget,
+/// whether that fault ends the attach or comes after the link was lost
+/// some other way. Below this the attach is part of the failure rather than proof
 /// against it: a radio that attaches and at once faults would otherwise
 /// refill its budget every cycle and never give up.
 pub(crate) const FATAL_FAULT_BUDGET_REFILL_MS: u64 = 60_000;
@@ -308,7 +309,7 @@ pub(crate) enum Effect {
     /// Report a mesh frame's physical transmit result.
     MeshComplete {
         frame_id: u64,
-        transmitted: bool,
+        outcome: TransmitOutcome,
     },
     /// Fail every frame the mesh session is waiting on.
     MeshFailOutbound,
@@ -328,6 +329,8 @@ struct MeshFrame {
     /// Transmit without the radio's channel-activity check: an immediate
     /// ack.
     nocca: bool,
+    /// The time on the radio's reception clock that bounds `nocca`.
+    nocca_until: Option<u32>,
     power_dbm: Option<i8>,
     /// Which mesh session the frame came from, so a completion never
     /// reaches the one that replaced it.
@@ -336,7 +339,6 @@ struct MeshFrame {
     taken_at_ms: u64,
     /// The order the driver took frames in, for the mesh's turns.
     sequence: u64,
-    busy_retries: u32,
 }
 
 impl MeshFrame {
@@ -561,9 +563,8 @@ pub(crate) struct DriverCore {
     /// Mesh frames for the radio as it is now.
     pending_raw: VecDeque<MeshFrame>,
     in_flight: BTreeMap<u8, InFlight>,
-    /// When a busy raw transmit is to be tried again, and under which
-    /// generation.
-    raw_retry: Option<(u64, u64)>,
+    /// How many raw transmits in a row have found the channel busy.
+    busy_answers: u8,
 
     auto_enable_generation: Option<u64>,
     auto_claim_generation: Option<u64>,
@@ -626,7 +627,7 @@ impl DriverCore {
             backlog: VecDeque::new(),
             pending_raw: VecDeque::new(),
             in_flight: BTreeMap::new(),
-            raw_retry: None,
+            busy_answers: 0,
             auto_enable_generation: None,
             auto_claim_generation: None,
             host_key_restart_generation: None,
@@ -656,7 +657,7 @@ impl DriverCore {
     /// Act on one event.
     pub(crate) fn handle(&mut self, event: Event, now: Now) -> Vec<Effect> {
         match event {
-            Event::Transport(report) => self.transport_changed(report),
+            Event::Transport(report) => self.transport_changed(report, now),
             Event::LinkReady { bound_radio } => self.link_ready(bound_radio, now),
             Event::LinkReceived(frame) => self.link_received(frame, now),
             Event::LinkWritesFailed {
@@ -706,14 +707,6 @@ impl DriverCore {
         for transaction_id in expired {
             self.raw_transmit_timed_out(transaction_id, now);
         }
-        if let Some((due, generation)) = self.raw_retry
-            && due <= at
-        {
-            self.raw_retry = None;
-            if generation == self.generation {
-                self.pump_raw_transmits(now);
-            }
-        }
         if self
             .control_deadline()
             .is_some_and(|deadline| deadline <= at)
@@ -738,7 +731,6 @@ impl DriverCore {
         [
             self.control_deadline(),
             self.in_flight.values().map(|f| f.deadline_ms).min(),
-            self.raw_retry.map(|(due, _)| due),
             self.host_release.as_ref().map(|r| r.deadline_ms),
             // The oldest entry is the first to expire.
             self.exchanges
@@ -838,13 +830,10 @@ impl DriverCore {
     }
 
     /// Whether the mesh leaves the radio free for an exchange: the link is
-    /// up, no mesh frame is in flight or waiting out a busy retry, and the
-    /// mesh's turn is done. Control work is the caller's to check.
+    /// up, no mesh frame is in flight, and the mesh's turn is done. Control
+    /// work is the caller's to check.
     fn mesh_idle_for_exchange(&self) -> bool {
-        self.link_up
-            && self.in_flight.is_empty()
-            && self.raw_retry.is_none()
-            && !self.mesh_turn_pending()
+        self.link_up && self.in_flight.is_empty() && !self.mesh_turn_pending()
     }
 
     /// Whether frames of the mesh's turn are still waiting and can go.
@@ -863,10 +852,9 @@ impl DriverCore {
     }
 
     /// Whether `frame` goes ahead of a waiting exchange: it is part of the
-    /// mesh's turn, or it was on the air and is waiting out a busy retry,
-    /// which keeps the place it had.
+    /// mesh's turn.
     fn frame_goes_first(&self, frame: &MeshFrame) -> bool {
-        frame.busy_retries > 0 || frame.sequence < self.mesh_turn_ends_before
+        frame.sequence < self.mesh_turn_ends_before
     }
 
     /// Fail the entries that have waited their limit. Entries are in
@@ -906,10 +894,10 @@ impl DriverCore {
     /// the core offered none: the invalidation trails whatever the
     /// transport had already queued. That reconnect is about to be called
     /// off, so the failure holds through it.
-    fn transport_changed(&mut self, report: MobileRadioTransportStateRecord) {
+    fn transport_changed(&mut self, report: MobileRadioTransportStateRecord, now: Now) {
         if self.link_up {
             self.link_up = false;
-            self.retire_session();
+            self.retire_session(now);
         }
         let mut state = MobileRadioStateRecord::transport(&report);
         // The last battery reading stays, marked as from an earlier link,
@@ -1123,13 +1111,8 @@ impl DriverCore {
             );
             return;
         }
-        if self
-            .attached_at_ms
-            .is_some_and(|at| now.monotonic_ms.saturating_sub(at) >= FATAL_FAULT_BUDGET_REFILL_MS)
-        {
-            // A fault after a session that held is a new incident.
-            self.fault_retries_remaining = Self::fault_retry_budget(self.administrative);
-        }
+        // A fault after a session that held is a new incident.
+        self.credit_held_attach(now);
         let retry = self.fault_retries_remaining > 0;
         self.log(
             Level::Warn,
@@ -1139,7 +1122,7 @@ impl DriverCore {
             ),
         );
         self.link_up = false;
-        self.retire_session();
+        self.retire_session(now);
         // A retry shows as the reconnect it is: a failure the app is
         // about to undo would flash an error the user cannot act on.
         self.state.phase = if retry {
@@ -1163,11 +1146,14 @@ impl DriverCore {
     /// a new session is starting over it: release everything that was
     /// waiting on the radio and retire the generation, so work armed
     /// against this session cannot act on the next.
-    fn retire_session(&mut self) {
+    fn retire_session(&mut self, now: Now) {
         self.generation = self.generation.wrapping_add(1);
-        // The attach is over however it ended. Leaving the stamp would let
-        // a fault in the next attach's handshake claim credit for how long
-        // this one held.
+        // The attach is over however it ended. One that held earns the next
+        // incident a fresh budget whether it ended in a fault or in an
+        // ordinary loss of the link. Leaving the stamp would let a fault in
+        // the next attach's handshake claim credit for how long this one
+        // held.
+        self.credit_held_attach(now);
         self.attached_at_ms = None;
         self.finish_pending_operations();
         // With the link gone there is nothing left to wait for.
@@ -1178,12 +1164,23 @@ impl DriverCore {
         self.auto_claim_generation = None;
         self.control_deadlines.clear();
         self.side_transactions.clear();
-        self.raw_retry = None;
+        self.busy_answers = 0;
         self.attach_announced = None;
         self.attach_settled = false;
         // The reading came from this session. It stays, as an earlier one,
         // until the next session reports its own.
         self.state.battery_cached = self.state.battery.is_some();
+    }
+
+    /// Refill the fault budget if the current attach held long enough to
+    /// count as proof against the last incident.
+    fn credit_held_attach(&mut self, now: Now) {
+        if self
+            .attached_at_ms
+            .is_some_and(|at| now.monotonic_ms.saturating_sub(at) >= FATAL_FAULT_BUDGET_REFILL_MS)
+        {
+            self.fault_retries_remaining = Self::fault_retry_budget(self.administrative);
+        }
     }
 
     fn begin_synchronization(&mut self, now: Now) {
@@ -1192,7 +1189,7 @@ impl DriverCore {
         }
         // Whatever the transport was part-way through belongs to the
         // session being replaced, not the one starting here.
-        self.retire_session();
+        self.retire_session(now);
         self.effects.push(Effect::ResetFraming);
         let host_key = self.host_key.map(|key| key.to_vec());
         let result = self
@@ -1239,7 +1236,7 @@ impl DriverCore {
         self.note_refusals(&update);
         let automatic = self.automatic_work(&update);
         if let Some(result) = update.raw_transmit_result.take() {
-            self.finish_raw_transmit(result, now)?;
+            self.finish_raw_transmit(result)?;
         }
         for received in std::mem::take(&mut update.received_frames) {
             self.deliver_received(received);
@@ -1325,7 +1322,14 @@ impl DriverCore {
             // How long this attach holds says whether the next fault is a
             // new incident or the same one still going.
             self.attached_at_ms = Some(now.monotonic_ms);
-            // Frames that waited out the link go now.
+            // Frames that waited out the link go now. An immediate reply
+            // among them has long missed its slot, and its deadline is on a
+            // clock the radio may have restarted since: it listens first,
+            // like any other frame.
+            for frame in self.backlog.iter_mut().chain(self.pending_raw.iter_mut()) {
+                frame.nocca = false;
+                frame.nocca_until = None;
+            }
             self.pending_raw.extend(self.backlog.drain(..));
         }
         // The radio's own answer is the only authoritative name; the
@@ -1498,28 +1502,30 @@ impl DriverCore {
     fn finish_raw_transmit(
         &mut self,
         result: UlcpRawTransmitResultRecord,
-        now: Now,
     ) -> Result<(), ApplyError> {
         // A frame given up on was abandoned in the session too, which
         // refuses its late answer before it reaches here. One the session
         // still expected and the driver does not know is a disagreement.
-        let Some(mut in_flight) = self.in_flight.remove(&result.transaction_id) else {
+        let Some(in_flight) = self.in_flight.remove(&result.transaction_id) else {
             return Err(ApplyError::UnknownRawTransaction(result.transaction_id));
         };
         match result.disposition {
-            UlcpRawTransmitDisposition::Sent => self.complete_mesh_frame(&in_flight.frame, true),
-            UlcpRawTransmitDisposition::Retry
-                if in_flight.frame.busy_retries < MAXIMUM_RAW_TRANSMIT_BUSY_RETRIES =>
-            {
-                in_flight.frame.busy_retries += 1;
-                self.pending_raw.push_front(in_flight.frame);
-                self.raw_retry = Some((
-                    now.monotonic_ms + RAW_TRANSMIT_BUSY_RETRY_MS,
-                    self.generation,
-                ));
+            UlcpRawTransmitDisposition::Sent => {
+                self.busy_answers = 0;
+                self.complete_mesh_frame(&in_flight.frame, TransmitOutcome::Sent);
             }
-            UlcpRawTransmitDisposition::Retry | UlcpRawTransmitDisposition::Rejected => {
-                self.complete_mesh_frame(&in_flight.frame, false);
+            // The MAC waits and tries again. Trying again here would keep it
+            // from hearing the frame that held the channel, which may be one
+            // it has to answer.
+            UlcpRawTransmitDisposition::Retry => {
+                self.busy_answers = self.busy_answers.saturating_add(1);
+                self.complete_mesh_frame(&in_flight.frame, TransmitOutcome::ChannelBusy);
+                if self.busy_answers >= BUSY_ANSWERS_SHOWN {
+                    self.state.problem = Some(MobileRadioProblem::RadioBusy);
+                }
+            }
+            UlcpRawTransmitDisposition::Rejected => {
+                self.complete_mesh_frame(&in_flight.frame, TransmitOutcome::Failed);
                 self.log(
                     Level::Warn,
                     format_args!(
@@ -1527,12 +1533,9 @@ impl DriverCore {
                         result.status_name, result.status_code
                     ),
                 );
-                self.state.problem = Some(match result.disposition {
-                    UlcpRawTransmitDisposition::Retry => MobileRadioProblem::RadioBusy,
-                    _ => MobileRadioProblem::TransmissionRejected {
-                        status_code: result.status_code,
-                        status_name: result.status_name,
-                    },
+                self.state.problem = Some(MobileRadioProblem::TransmissionRejected {
+                    status_code: result.status_code,
+                    status_name: result.status_name,
                 });
             }
         }
@@ -1549,6 +1552,7 @@ impl DriverCore {
             was_buffered: received.was_buffered,
             was_acknowledged: received.was_acknowledged,
             age_seconds: received.age_seconds,
+            rx_end_ms: received.rx_end_ms,
         };
         if self.mesh_session.is_some() {
             self.effects.push(Effect::MeshReceive(record));
@@ -1756,11 +1760,11 @@ impl DriverCore {
                     id: frame.id,
                     data: frame.data,
                     nocca: frame.nocca,
+                    nocca_until: frame.nocca_until,
                     power_dbm: frame.power_dbm,
                     session,
                     taken_at_ms: now.monotonic_ms,
                     sequence,
-                    busy_retries: 0,
                 }
             })
             .collect();
@@ -1791,14 +1795,13 @@ impl DriverCore {
                 Level::Warn,
                 format_args!("raw transmit could not start: {error}"),
             );
-            self.complete_mesh_frame(&dropped, false);
+            self.complete_mesh_frame(&dropped, TransmitOutcome::Failed);
             self.state.problem = Some(MobileRadioProblem::TransmissionUnsendable);
         }
     }
 
     fn start_raw_transmits(&mut self, now: Now) -> Result<(), CallError> {
         while self.in_flight.len() < MAXIMUM_RAW_TRANSMITS_IN_FLIGHT
-            && self.raw_retry.is_none()
             && self.control_deadlines.is_empty()
             && self
                 .pending_raw
@@ -1823,7 +1826,12 @@ impl DriverCore {
             // the caller finds it.
             let started = self
                 .session
-                .transmit_raw(frame.data.clone(), frame.nocca, frame.power_dbm)
+                .transmit_raw(
+                    frame.data.clone(),
+                    frame.nocca,
+                    frame.nocca_until,
+                    frame.power_dbm,
+                )
                 .and_then(|update| {
                     update
                         .raw_transmit_started_transaction_id
@@ -1845,11 +1853,16 @@ impl DriverCore {
                     deadline_ms: now.monotonic_ms + RAW_TRANSMIT_TIMEOUT_MS,
                 },
             );
+            // Trying again is no sign that the channel cleared.
+            let busy = self.state.problem == Some(MobileRadioProblem::RadioBusy);
             if let Err(error) = self.apply(update, now) {
                 if let Some(in_flight) = self.in_flight.remove(&transaction_id) {
                     self.pending_raw.push_front(in_flight.frame);
                 }
                 return Err(CallError::Apply(error));
+            }
+            if busy {
+                self.state.problem = Some(MobileRadioProblem::RadioBusy);
             }
         }
         Ok(())
@@ -1872,17 +1885,17 @@ impl DriverCore {
             in_flight.frame.data.len(),
         ));
         let _ = self.session.abandon_raw_transmits(vec![transaction_id]);
-        self.complete_mesh_frame(&in_flight.frame, false);
+        self.complete_mesh_frame(&in_flight.frame, TransmitOutcome::Failed);
         self.state.problem = Some(MobileRadioProblem::TransmissionUnreported);
         self.pump_raw_transmits(now);
     }
 
-    fn complete_mesh_frame(&mut self, frame: &MeshFrame, transmitted: bool) {
+    fn complete_mesh_frame(&mut self, frame: &MeshFrame, outcome: TransmitOutcome) {
         // A frame from a session since replaced has nobody to tell.
         if self.mesh_session == Some(frame.session) {
             self.effects.push(Effect::MeshComplete {
                 frame_id: frame.id,
-                transmitted,
+                outcome,
             });
         }
     }

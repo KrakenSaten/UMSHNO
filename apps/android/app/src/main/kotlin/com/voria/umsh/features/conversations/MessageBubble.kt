@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,8 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.HorizontalAlignmentLine
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -67,6 +68,7 @@ import com.voria.umsh.designsystem.dateLineText
 import com.voria.umsh.designsystem.isolated
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.DeliveryState
+import com.voria.umsh.models.MessagePiece
 import com.voria.umsh.models.MessageRef
 import com.voria.umsh.models.NodeHint
 import com.voria.umsh.models.Presence
@@ -76,8 +78,9 @@ import com.voria.umsh.models.TranscriptRow
 import java.time.Instant
 import kotlinx.coroutines.delay
 import com.voria.umsh.designsystem.userIsolated
+import com.voria.umsh.designsystem.secondaryClick
 
-/** How wide a bubble may grow, and the gutter a channel's member avatars take. */
+/** How wide a bubble may grow, and the gutter a group's member avatars take. */
 internal data class BubbleLayout(val maxBubbleWidth: Dp, val memberGutter: Dp)
 
 /** A row of the transcript (`threads.svg`, `bubbles.svg`, `replies-reactions.svg` 3 and 5). */
@@ -143,13 +146,14 @@ private fun MessageRow(
             stringResource(R.string.message_unavailable),
             outbound = false,
             modifier = tag,
-            inset = if (context.isChannel) layout.memberGutter else 0.dp,
+            inset = if (context.isGroup) layout.memberGutter else 0.dp,
         )
         message.isStatus -> StatusLine(
             message,
             context,
+            handlers,
             tag.messageGestures(message, handlers),
-            inset = if (context.isChannel) layout.memberGutter else 0.dp,
+            inset = if (context.isGroup) layout.memberGutter else 0.dp,
         )
         else -> SwipeToReply(message, handlers) { Bubble(row, context, layout, isMostRecentOutbound, handlers, tag) }
     }
@@ -175,18 +179,44 @@ private fun SideLine(text: String, outbound: Boolean, modifier: Modifier, inset:
     )
 }
 
-/** Status text ("/me"): no bubble, the name in bold. */
+/** Status text ("/me"): no bubble, the name in bold; a zigzag line where a part is missing. */
 @Composable
-private fun StatusLine(message: ChatMessage, context: ThreadContext, modifier: Modifier, inset: Dp) {
+private fun StatusLine(message: ChatMessage, context: ThreadContext, handlers: MessageHandlers, modifier: Modifier, inset: Dp) {
     val name = senderText(context.statusName(message))
     val bold = buildAnnotatedString { withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(name) } }
-    Text(
-        annotatedStringResource(R.string.status_line, userIsolated(bold), AnnotatedString(userIsolated(message.body))),
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.fillMaxWidth().padding(start = inset).semantics(mergeDescendants = true) {},
-    )
+
+    @Composable
+    fun named(body: String) = annotatedStringResource(R.string.status_line, userIsolated(bold), AnnotatedString(userIsolated(body)))
+
+    val line = modifier.fillMaxWidth().padding(start = inset).semantics(mergeDescendants = true) {}
+    if (message.pieces.isEmpty()) {
+        StatusText(named(message.body), line)
+        return
+    }
+    val tearActions = tearActions(message, handlers)
+    Box(line) {
+        Column(Modifier.width(IntrinsicSize.Max), verticalArrangement = Arrangement.spacedBy(TEAR_SPACING)) {
+            StatusText(named((message.pieces.first() as? MessagePiece.Text)?.text.orEmpty()), Modifier.fillMaxWidth())
+            message.pieces.forEachIndexed { index, piece ->
+                when (piece) {
+                    is MessagePiece.Text -> if (index > 0) StatusText(AnnotatedString(piece.text), Modifier.fillMaxWidth())
+                    is MessagePiece.Gap -> {
+                        TearLine(Modifier.padding(top = TEAR_SPACING))
+                        TearLabel(piece.gap, tearActions)
+                    }
+                }
+            }
+        }
+    }
 }
+
+@Composable
+private fun StatusText(text: AnnotatedString, modifier: Modifier = Modifier) = Text(
+    text,
+    style = MaterialTheme.typography.bodyLarge,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier = modifier,
+)
 
 @Composable
 private fun Bubble(
@@ -208,7 +238,7 @@ private fun Bubble(
     val chips = remember(message.reactions) { ReactionChip.of(message.reactions) }
     val label = if (presentation.isFirstInRun) context.runLabel(message) else null
     val avatar = context.memberAvatar(message)
-    val gutter = if (context.isChannel && !outbound) layout.memberGutter else 0.dp
+    val gutter = if (context.isGroup && !outbound) layout.memberGutter else 0.dp
 
     // The retry button beside a failed message of mine that can go again.
     val retry = outbound && message.actions.resend != null &&
@@ -228,65 +258,105 @@ private fun Bubble(
                 modifier = Modifier.padding(start = gutter + 12.dp, bottom = 2.dp).testTag(Tags.RUN_LABEL),
             )
         }
-        Row(verticalAlignment = Alignment.Bottom) {
-            if (gutter > 0.dp) {
-                // Level with the bubble's bottom, not the chips hanging below it.
-                Box(Modifier.width(gutter).alignBy { it.measuredHeight }) {
-                    if (presentation.isLastInRun && avatar != null) {
-                        MemberAvatar(avatar.first, avatar.second, context.runLabel(message), message, handlers)
+        BubbleRow(
+            outbound,
+            gutter = if (gutter > 0.dp) {
+                {
+                    Box(Modifier.width(gutter)) {
+                        if (presentation.isLastInRun && avatar != null) {
+                            MemberAvatar(avatar.first, avatar.second, context.runLabel(message), message, handlers)
+                        }
                     }
                 }
-            }
-            if (retry) {
-                IconButton(
-                    onClick = { handlers.onRetry(message) },
-                    modifier = Modifier.alignBy(BubbleBottom).testTag(Tags.RETRY_MESSAGE),
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_refresh),
-                        contentDescription = stringResource(R.string.retry_message),
-                        tint = MaterialTheme.colorScheme.error,
+            } else {
+                null
+            },
+            retry = if (retry) {
+                {
+                    IconButton(
+                        onClick = { handlers.onRetry(message) },
+                        modifier = Modifier.testTag(Tags.RETRY_MESSAGE),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_refresh),
+                            contentDescription = stringResource(R.string.retry_message),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            } else {
+                null
+            },
+            bubble = {
+                val shape = bubbleShape(outbound, presentation.isFirstInRun, presentation.isLastInRun)
+                val sized = Modifier.widthIn(max = layout.maxBubbleWidth).testTag(Tags.BUBBLE)
+                if (message.pieces.isEmpty()) {
+                    Column(sized.width(IntrinsicSize.Max).background(fill, shape)) {
+                        BubbleContent(message.body, message.quote, message, context, ink, handlers)
+                    }
+                } else {
+                    TornBubble(message.pieces, fill, shape, sized, tearActions(message, handlers)) { text, first ->
+                        BubbleContent(text, message.quote.takeIf { first }, message, context, ink, handlers)
+                    }
+                }
+            },
+            chips = if (chips.isEmpty()) {
+                null
+            } else {
+                {
+                    ReactionChipRow(
+                        chips,
+                        context.security,
+                        Modifier.padding(horizontal = 8.dp),
+                        onChip = if (message.actions.react) ({ chip -> handlers.onChip(message, chip) }) else null,
                     )
                 }
-            }
-            BubbleWithChips(
-                outbound,
-                Modifier.alignBy(BubbleBottom),
-                bubble = {
-                    Column(
-                        Modifier
-                            .widthIn(max = layout.maxBubbleWidth)
-                            .width(IntrinsicSize.Max)
-                            .background(fill, bubbleShape(outbound, presentation.isFirstInRun, presentation.isLastInRun))
-                            .testTag(Tags.BUBBLE),
-                    ) {
-                        message.quote?.let { quote ->
-                            QuoteBlock(quote, context, outbound, handlers.onOpenQuote)
-                        }
-                        Text(
-                            remember(message.body, handlers) { linkified(message.body, onUmsh = handlers.onOpenLink) },
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = ink,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        )
-                    }
-                },
-                chips = if (chips.isEmpty()) {
-                    null
-                } else {
-                    {
-                        ReactionChipRow(
-                            chips,
-                            context.security,
-                            Modifier.padding(horizontal = 8.dp),
-                            onChip = if (message.actions.react) ({ chip -> handlers.onChip(message, chip) }) else null,
-                        )
-                    }
-                },
-            )
-        }
+            },
+            // A label at the bottom is not to be covered.
+            chipTuck = if (message.pieces.lastOrNull() is MessagePiece.Gap) 0.dp else CHIP_TUCK,
+        )
         CaptionLine(message, context, isMostRecentOutbound, Modifier.padding(start = gutter + 4.dp, end = 4.dp, top = 2.dp))
     }
+}
+
+/** What [message]'s tears can do; null when its missing parts may not be asked for. */
+private fun tearActions(message: ChatMessage, handlers: MessageHandlers): TearActions? =
+    if (message.actions.requestParts) {
+        TearActions(
+            onAsk = { handlers.onMenuItem(message, MenuItem.RequestParts) },
+            onMenu = { handlers.onMenu(message) },
+        )
+    } else {
+        null
+    }
+
+/** What a bubble holds: its quote, then [text]. */
+@Composable
+private fun BubbleContent(
+    text: String,
+    quote: Quote?,
+    message: ChatMessage,
+    context: ThreadContext,
+    ink: Color,
+    handlers: MessageHandlers,
+) {
+    quote?.let {
+        QuoteBlock(
+            it,
+            context,
+            message.isOutbound,
+            handlers.onOpenQuote,
+            onMenu = if (MessageMenu.hasMenu(message)) ({ handlers.onMenu(message) }) else null,
+        )
+    }
+    Text(
+        remember(text, handlers) { linkified(text, onUmsh = handlers.onOpenLink) },
+        style = MaterialTheme.typography.bodyLarge,
+        color = ink,
+        // A torn piece is as wide as the widest: its words start at their own side of it.
+        modifier = (if (message.pieces.isEmpty()) Modifier else Modifier.fillMaxWidth())
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    )
 }
 
 /** Joined, not tailed: tight corners on the run's side (its end for mine, its start for theirs, mirrored right to left) between bubbles of one run. */
@@ -300,13 +370,19 @@ internal fun bubbleShape(outbound: Boolean, first: Boolean, last: Boolean): Roun
     }
 }
 
-/** A reply's quote inside its bubble: the name, then one line; tapping it shows the original. */
+/**
+ * A reply's quote inside its bubble: the name, then one line; tapping it
+ * shows the original. A long press on it is the message's, as anywhere else
+ * on the bubble: [onMenu] opens the message menu (the quote takes the press
+ * before the bubble's own gesture can).
+ */
 @Composable
 private fun QuoteBlock(
     quote: Quote,
     context: ThreadContext,
     outbound: Boolean,
     onOpenQuote: (MessageRef) -> Unit,
+    onMenu: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val accent = if (outbound) LocalFixedColors.current.onSent else LocalFixedColors.current.sent(context.security)
@@ -338,7 +414,18 @@ private fun QuoteBlock(
             .height(IntrinsicSize.Min)
             .fillMaxWidth()
             .background(wash, RoundedCornerShape(12.dp))
-            .then(if (open != null) Modifier.clickable(onClickLabel = stringResource(R.string.quote_show_original), onClick = open) else Modifier)
+            .then(
+                if (open != null) {
+                    Modifier.secondaryClick(onMenu).combinedClickable(
+                        onClickLabel = stringResource(R.string.quote_show_original),
+                        onLongClickLabel = stringResource(R.string.message_actions),
+                        onLongClick = onMenu,
+                        onClick = open,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             // A one-line block (a deleted original) still makes a 48 dp target.
             .heightIn(min = 48.dp)
             .padding(7.dp)
@@ -374,7 +461,7 @@ private fun QuoteBlock(
 /** The line under a message: Edited, Received late, or how mine is getting on. */
 @Composable
 private fun CaptionLine(message: ChatMessage, context: ThreadContext, isMostRecentOutbound: Boolean, modifier: Modifier) {
-    val expectsAcknowledgment = !context.isChannel
+    val expectsAcknowledgment = !context.isGroup
     // A direct message names its repeaters for a moment, then settles into
     // waiting: the caption changes by itself once, at that moment.
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -452,7 +539,7 @@ private fun GapRow(
     Box(
         Modifier
             .fillMaxWidth()
-            .padding(top = 10.dp, start = 16.dp + if (context.isChannel) layout.memberGutter else 0.dp)
+            .padding(top = 10.dp, start = 16.dp + if (context.isGroup) layout.memberGutter else 0.dp)
             .testTag(Tags.GAP),
     ) {
         Box(
@@ -494,37 +581,63 @@ private val MEMBER_AVATAR = 28.dp
 /** How much of a bubble's bottom its reaction chips cover; the rest of their height hangs below it. */
 private val CHIP_TUCK = 8.dp
 
-/** A bubble's bottom edge, which the member avatar is level with whatever hangs below it. */
-private val BubbleBottom = HorizontalAlignmentLine(::minOf)
+/** Which of a [BubbleRow]'s children is which. */
+private enum class BubblePart { Gutter, Retry, Bubble, Chips }
 
 /**
- * A bubble and its reaction chips, if any: the chips over the bubble's
- * bottom [CHIP_TUCK], toward the middle of the screen, hanging below by
- * whatever their measured height leaves (it grows with the text size).
+ * A bubble with what sits beside it and below it, in one layout: the
+ * member avatar's gutter, its bottom level with the bubble's whatever
+ * hangs below it; the retry button, centered on the bubble
+ * (`bubbles.svg` 4); and the reaction chips over the bubble's bottom
+ * [chipTuck], toward the middle of the screen, hanging below by whatever
+ * their measured height leaves (it grows with the text size).
+ *
+ * One layout rather than a row aligned on a custom alignment line: Compose's
+ * lookahead faults on such a line when the thread moves in place between one
+ * pane and two (DP5-46).
  */
 @Composable
-private fun BubbleWithChips(
+private fun BubbleRow(
     outbound: Boolean,
-    modifier: Modifier,
+    gutter: (@Composable () -> Unit)?,
+    retry: (@Composable () -> Unit)?,
     bubble: @Composable () -> Unit,
     chips: (@Composable () -> Unit)?,
+    chipTuck: Dp,
 ) {
     Layout(
         content = {
-            bubble()
-            chips?.invoke()
+            gutter?.let { Box(Modifier.layoutId(BubblePart.Gutter)) { it() } }
+            retry?.let { Box(Modifier.layoutId(BubblePart.Retry)) { it() } }
+            Box(Modifier.layoutId(BubblePart.Bubble)) { bubble() }
+            chips?.let { Box(Modifier.layoutId(BubblePart.Chips)) { it() } }
         },
-        modifier = modifier,
     ) { measurables, constraints ->
+        fun part(id: BubblePart) = measurables.firstOrNull { it.layoutId == id }
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        val body = measurables[0].measure(loose)
-        val row = measurables.getOrNull(1)?.measure(loose)
-        val chipTop = body.height - CHIP_TUCK.roundToPx()
-        val width = maxOf(body.width, row?.width ?: 0)
-        val height = if (row == null) body.height else maxOf(body.height, chipTop + row.height)
-        layout(width, height, mapOf(BubbleBottom to body.height)) {
-            body.placeRelative(if (outbound) width - body.width else 0, 0)
-            row?.placeRelative(if (outbound) 0 else width - row.width, chipTop)
+        val avatar = part(BubblePart.Gutter)?.measure(loose)
+        val button = part(BubblePart.Retry)?.measure(loose)
+        val lead = (avatar?.width ?: 0) + (button?.width ?: 0)
+        val rest = if (loose.hasBoundedWidth) loose.copy(maxWidth = (loose.maxWidth - lead).coerceAtLeast(0)) else loose
+        val body = part(BubblePart.Bubble)!!.measure(rest)
+        val row = part(BubblePart.Chips)?.measure(rest)
+        val chipTop = body.height - chipTuck.roundToPx()
+        // Tops relative to the bubble's; whatever rises above it moves everything down.
+        val avatarTop = avatar?.let { body.height - it.height } ?: 0
+        val buttonTop = button?.let { (body.height - it.height) / 2 } ?: 0
+        val bubbleTop = maxOf(0, -avatarTop, -buttonTop)
+        val groupWidth = maxOf(body.width, row?.width ?: 0)
+        val groupHeight = if (row == null) body.height else maxOf(body.height, chipTop + row.height)
+        val height = maxOf(
+            bubbleTop + groupHeight,
+            avatar?.let { bubbleTop + avatarTop + it.height } ?: 0,
+            button?.let { bubbleTop + buttonTop + it.height } ?: 0,
+        )
+        layout(lead + groupWidth, height) {
+            avatar?.placeRelative(0, bubbleTop + avatarTop)
+            button?.placeRelative(avatar?.width ?: 0, bubbleTop + buttonTop)
+            body.placeRelative(lead + if (outbound) groupWidth - body.width else 0, bubbleTop)
+            row?.placeRelative(lead + if (outbound) 0 else groupWidth - row.width, bubbleTop + chipTop)
         }
     }
 }
@@ -532,7 +645,7 @@ private const val HIGHLIGHT_ALPHA = 0.14f
 private const val HIGHLIGHT_FADE_MS = 800
 
 /**
- * A channel run's sender avatar. Tapped, it opens their member sheet
+ * A group run's sender avatar. Tapped, it opens their member sheet
  * (`conversation-info.svg` 6); TalkBack reads it as one button named for
  * them, apart from the message.
  */

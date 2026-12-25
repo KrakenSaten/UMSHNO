@@ -4,9 +4,9 @@ import UMSHMobileCore
 
 /// One open transcript, whichever kind of conversation it belongs to.
 ///
-/// Direct chats and channel group chats differ in who is on the other end,
+/// Direct chats and group chats differ in who is on the other end,
 /// not in how a transcript behaves—scrolling, composing, editing, and
-/// delivery all work the same—so they share this view and the channel case
+/// delivery all work the same—so they share this view and the group case
 /// adds only what a group needs: a sender over each inbound bubble, and a way
 /// to ask an unidentified member who they are.
 struct ConversationThreadView: View {
@@ -44,27 +44,39 @@ struct ConversationThreadView: View {
     let radioSnapshot: RadioSnapshot
     let messageActions: ChatMessageActions
     let peerActions: PeerActions
-    let channelActions: ChannelConversationActions
-    /// Channel management, for the channel sheet the group conversation's
+    let groupActions: GroupConversationActions
+    /// Group management, for the group sheet the group conversation's
     /// info sheet leads to.
-    let channelManagementActions: ChannelActions
+    let groupManagementActions: GroupActions
     /// The full conversation list, handed to the peer profile sheet so its
     /// own "Message" push lands on a real transcript instead of a blank
     /// destination.
     @Binding var conversations: [DirectConversationSummary]
-    /// Every saved peer, for naming channel members: a member can be a peer
+    /// Every saved peer, for naming group members: a member can be a peer
     /// this phone knows without a direct chat ever having been opened.
     let peers: [PeerSummary]
     /// What is waiting in the conversations this one is covering, counted by
     /// whoever opened it—the pill on the back button, as in Messages.
     let unreadElsewhere: Int
+    /// Where the transcript is shown, which decides its chrome.
+    let placement: ConversationThreadPlacement
+    /// Ask to delete this conversation, with the list's confirmation. Nil
+    /// where nothing would be left to show once it is gone.
+    let requestDelete: (@MainActor () -> Void)?
+    /// Put the transcript away beside the list, where there is nothing to
+    /// pop back from.
+    let leave: (@MainActor () -> Void)?
+    /// Whether the peer or group is open beside the transcript, held by
+    /// whoever shows it so the inspector stays open from one conversation
+    /// to the next, as Mail's does. Nil keeps it here.
+    let infoPresented: Binding<Bool>?
 
     @State private var draft: String
     /// The draft was written under forward secrecy, so it goes under it
     /// whatever is held when it is sent, until it is erased: what was
     /// written in violet never turns plain just before it is sent.
     @State private var secretDraft = false
-    @State private var showsConversationInfo = false
+    @State private var showsInfoHere = false
     /// A command that did not happen, and why.
     @State private var failure: FailureNotice?
     /// A send is under way, so another tap of Send is not a second message.
@@ -75,6 +87,9 @@ struct ConversationThreadView: View {
     @State private var learnedPathOffer: LearnedPathOffer?
     @State private var editDraft = ""
     @State private var deletingMessage: ChatMessageSummary?
+    /// The message an emoji is being picked for.
+    @State private var reactingMessage: ChatMessageSummary?
+    @AppStorage(ReactionEmoji.recentKey) private var recentReactions = ""
     @State private var resendingMessage: ChatMessageSummary?
     /// The warning before transmitting on `EMERGENCY` is open.
     @State private var showsEmergencyWarning = false
@@ -108,6 +123,15 @@ struct ConversationThreadView: View {
     @Environment(\.transcriptLoader) private var transcriptLoader
     @Environment(\.showOnMap) private var showOnMap
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.scenePhase) private var scenePhase
+    /// Between appearing and disappearing. Another screen pushed over this
+    /// one leaves it alive, but not being read.
+    @State private var isOnScreen = false
+    /// Whether this transcript is counted as being read, so the service holds
+    /// its banners back. Kept apart from `isOnScreen` so that every count
+    /// taken is given back exactly once.
+    @State private var isReportedVisible = false
     @State private var transcript = TranscriptWindow()
     /// Where the reader is, held by reference so that following a scroll costs
     /// nothing to draw. Every one of these changes many times per drag, and as
@@ -136,25 +160,33 @@ struct ConversationThreadView: View {
         radioSnapshot: RadioSnapshot,
         messageActions: ChatMessageActions = .unavailable,
         peerActions: PeerActions = .unavailable,
-        channelActions: ChannelConversationActions = .unavailable,
-        channelManagementActions: ChannelActions = .unavailable,
+        groupActions: GroupConversationActions = .unavailable,
+        groupManagementActions: GroupActions = .unavailable,
         conversations: Binding<[DirectConversationSummary]> = .constant([]),
         peers: [PeerSummary] = [],
-        unreadElsewhere: Int = 0
+        unreadElsewhere: Int = 0,
+        placement: ConversationThreadPlacement = .pushed,
+        requestDelete: (@MainActor () -> Void)? = nil,
+        leave: (@MainActor () -> Void)? = nil,
+        infoPresented: Binding<Bool>? = nil
     ) {
         _conversation = conversation
         self.radioSnapshot = radioSnapshot
         self.messageActions = messageActions
         self.peerActions = peerActions
-        self.channelActions = channelActions
-        self.channelManagementActions = channelManagementActions
+        self.groupActions = groupActions
+        self.groupManagementActions = groupManagementActions
         _conversations = conversations
         self.peers = peers
         self.unreadElsewhere = unreadElsewhere
+        self.placement = placement
+        self.requestDelete = requestDelete
+        self.leave = leave
+        self.infoPresented = infoPresented
         _draft = State(initialValue: conversation.wrappedValue.draftText)
     }
 
-    /// The peer on the other end, for a direct conversation. A channel has
+    /// The peer on the other end, for a direct conversation. A group has
     /// members rather than a counterpart, so this is nil there and every
     /// peer-specific affordance keys off it.
     private var peer: PeerSummary? {
@@ -169,8 +201,8 @@ struct ConversationThreadView: View {
         learnedPathOffer = LearnedPathOffer(peer: peer, route: route)
     }
 
-    private var channelConversation: ChannelConversationSummary? {
-        if case let .channel(channel) = conversation { return channel }
+    private var groupConversation: GroupConversationSummary? {
+        if case let .group(group) = conversation { return group }
         return nil
     }
 
@@ -229,15 +261,15 @@ struct ConversationThreadView: View {
                                         security: conversation.security,
                                         presentation: presentation,
                                         isMostRecentOutbound: message.id == lastOutboundID,
-                                        expectsAcknowledgment: !isChannel,
+                                        expectsAcknowledgment: !isGroup,
                                         // Only a group message needs to say
                                         // who sent it; a direct one has one
                                         // possible sender.
-                                        senderLabel: isChannel && !message.isOutbound
+                                        senderLabel: isGroup && !message.isOutbound
                                             ? memberName(for: message)
                                             : nil,
                                         statusName: statusName(for: message),
-                                        senderHint: isChannel && !message.isOutbound
+                                        senderHint: isGroup && !message.isOutbound
                                             ? message.senderNodeHint
                                             : nil,
                                         senderShape: message.senderAddress
@@ -262,7 +294,7 @@ struct ConversationThreadView: View {
                                             ? { afterEmergencyCertified { requestParts(message) } }
                                             : nil,
                                         onShowDetails: { inspectedMessage = message },
-                                        onShowSender: isChannel && !message.isOutbound
+                                        onShowSender: isGroup && !message.isOutbound
                                             ? {
                                                 inspectedMember = message.senderHint.map {
                                                     InspectedMember(hint: $0, nodeHint: message.senderNodeHint)
@@ -271,9 +303,15 @@ struct ConversationThreadView: View {
                                             : nil,
                                         onReact: message.actions.react
                                             ? { glyph in
-                                                afterEmergencyCertified { react(to: message, with: glyph) }
+                                                afterEmergencyCertified {
+                                                    react(to: message, with: glyph)
+                                                }
                                             }
                                             : nil,
+                                        onPickReaction: message.actions.react
+                                            ? { afterEmergencyCertified { reactingMessage = message } }
+                                            : nil,
+                                        recentReactions: ReactionEmoji.recent(from: recentReactions),
                                         onReply: message.actions.reply
                                             ? { startReply(to: message) }
                                             : nil,
@@ -313,7 +351,7 @@ struct ConversationThreadView: View {
                                 case let .gap(_, messages):
                                     GapPlaceholderBubble(
                                         count: messages.count,
-                                        reservesAvatarGutter: isChannel,
+                                        reservesAvatarGutter: isGroup,
                                         onRequest: messages.first?.actions.requestMissing == true
                                             ? { afterEmergencyCertified { requestMissing(messages) } }
                                             : nil
@@ -489,18 +527,19 @@ struct ConversationThreadView: View {
             .onChange(of: holdsSecret) { settleSecretDraft() }
         }
         // A conversation is a place, not a tab: Messages gives the transcript
-        // the whole screen, and the way back is the navigation bar.
-        .toolbarVisibility(.hidden, for: .tabBar)
+        // the whole screen, and the way back is the navigation bar. Beside
+        // the list it shares the screen, and the tabs stay.
+        .toolbarVisibility(placement == .pushed ? .hidden : .automatic, for: .tabBar)
         .navigationTitle(conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         // Keyed on the revision, so a reload that changed no messages here—
         // a peer heard, another conversation's traffic, this one being marked
         // read—costs nothing.
         .task(id: conversation.messageRevision) { await refreshTranscript() }
-        // An edit or resend window closing changes what a row offers but
-        // nothing in storage, so no revision brings it: read again just
-        // past it. The continuous clock keeps counting while the phone
-        // sleeps.
+        // An edit or resend window closing, or the time to ask for missing
+        // parts running out, changes what a row offers but nothing in
+        // storage, so no revision brings it: read again just past it. The
+        // continuous clock keeps counting while the phone sleeps.
         .task(id: transcript.nextActionExpiry) {
             guard let expiry = transcript.nextActionExpiry else { return }
             let wait = max(0, expiry.timeIntervalSinceNow) + 0.001
@@ -513,10 +552,19 @@ struct ConversationThreadView: View {
         }
         .onChange(of: transcript.messages) { _, messages in
             dropUnrepliableReplyTarget(in: messages)
+            markReadIfSeen()
         }
+        // The count can land after the messages it counts, and messages that
+        // came while the app was away are seen on its return.
+        .onChange(of: conversation.unreadCount) { markReadIfSeen() }
+        .onChange(of: scenePhase) {
+            markReadIfSeen()
+            reportVisibility()
+        }
+        .onChange(of: isOnScreen) { markReadIfSeen() }
         // Needed again after it was not: the agreement was dropped, as an
         // identity change drops it, so the warning comes back.
-        .onChange(of: channelConversation?.needsEmergencyAgreement) { previous, needs in
+        .onChange(of: groupConversation?.needsEmergencyAgreement) { previous, needs in
             if previous == false, needs == true { agreedHere = false }
         }
         // Deliveries are what move a held route's record, so a new revision
@@ -526,21 +574,18 @@ struct ConversationThreadView: View {
             LearnedPathPromptSheet(peer: offer.peer, route: offer.route, actions: peerActions)
         }
         .onAppear {
-            visibleConversationReporter.appeared(conversation.conversationAddress)
-            Task { await messageActions.markRead(conversation.conversationAddress) }
+            isOnScreen = true
+            reportVisibility()
         }
         .onDisappear {
-            visibleConversationReporter.disappeared(conversation.conversationAddress)
+            isOnScreen = false
+            reportVisibility()
             // Hand the final text to the runtime-owned draft store even when
             // navigation cancels the view's debounce task.
             let text = draft
             let address = conversation.conversationAddress
             let saveDraft = messageActions.saveDraft
             Task { _ = await saveDraft(address, text) }
-            // Again on the way out: anything that arrived while the
-            // transcript was on screen was seen, and must not leave a badge.
-            let markRead = messageActions.markRead
-            Task { await markRead(address) }
         }
         // The header is this view's own rather than the navigation bar's. An
         // inline bar squeezes its principal item into the height it would
@@ -548,10 +593,30 @@ struct ConversationThreadView: View {
         // avatar and a name at the sizes Messages uses. This is the same
         // arrangement as the composer at the other edge, and being a safe-area
         // inset it starts below the status bar, clear of the Dynamic Island.
-        .toolbar(.hidden, for: .navigationBar)
+        // Not pushed, the bar stays for what it carries there: the sidebar
+        // button, the radio and the inspector's button.
+        .toolbar(placement == .pushed ? .hidden : .automatic, for: .navigationBar)
         .safeAreaInset(edge: .top) { header }
-        .background { InteractivePopGestureRestorer() }
-        .sheet(isPresented: $showsConversationInfo) { conversationInfoSheet }
+        .windowTitle(conversation.title)
+        .background {
+            if placement == .pushed { InteractivePopGestureRestorer() }
+        }
+        .modifier(ConversationInfoPresentation(
+            placement: placement,
+            isPresented: infoPresented ?? $showsInfoHere,
+            sheet: { conversationInfoSheet },
+            inspector: { conversationInspector }
+        ))
+        // Published only while this transcript is the one being read, for
+        // the peer page's reason: several can be alive in one scene—in a
+        // hidden tab, under a push, beside a peer page—and SwiftUI does not
+        // say which of several scene values wins.
+        .background {
+            if answersMenuBar {
+                Color.clear
+                    .focusedSceneValue(\.conversationCommands, conversationCommands)
+            }
+        }
         .sheet(item: $inspectedMember, onDismiss: {
             // The warning is this conversation's, so the member sheet steps
             // aside for it.
@@ -563,19 +628,19 @@ struct ConversationThreadView: View {
             // while the sheet is open reaches it.
             let member = member(hint: inspected.hint, nodeHint: inspected.nodeHint)
             NavigationStack {
-                ChannelMemberSheet(
+                GroupMemberSheet(
                     member: member,
                     knownPeer: memberPeer(for: member),
-                    requestIdentity: channelConversation.map { conversation in
+                    requestIdentity: groupConversation.map { conversation in
                         { hint in
-                            // Asking goes out over the channel, so on
+                            // Asking goes out over the group, so on
                             // EMERGENCY it waits for the warning.
                             if needsEmergencyCertification {
                                 certifyAfterMemberSheet = { requestMemberIdentity(conversation, hint) }
                                 inspectedMember = nil
                                 return
                             }
-                            try await channelActions.requestMemberIdentity(conversation, hint)
+                            try await groupActions.requestMemberIdentity(conversation, hint)
                         }
                     },
                     dismiss: { inspectedMember = nil },
@@ -608,6 +673,15 @@ struct ConversationThreadView: View {
                 cancel: { editingMessage = nil }
             )
         }
+        .sheet(item: $reactingMessage) { message in
+            EmojiReactionSheet { emoji in
+                reactingMessage = nil
+                recentReactions = ReactionEmoji.recent(recentReactions, picking: emoji)
+                sendReaction { try await messageActions.react(conversation, message, .other(cluster: emoji)) }
+            } cancel: {
+                reactingMessage = nil
+            }
+        }
         // Turning the warning down before a send, by Cancel or a swipe,
         // leaves EMERGENCY too. The draft stays. Turned down before anything
         // else, it just drops what was waiting. Agreed to but not taken by
@@ -619,12 +693,12 @@ struct ConversationThreadView: View {
                 certificationFailure = nil
                 failure = notice
             } else if wasSend, !agreedHere {
-                dismiss()
+                leaveConversation()
             }
         }) {
             EmergencyWarningSheet(sends: certifiedAction == nil) {
                 do {
-                    try channelActions.certifyEmergency()
+                    try groupActions.certifyEmergency()
                     agreedHere = true
                 } catch {
                     certificationFailure = FailureNotice(
@@ -710,8 +784,8 @@ struct ConversationThreadView: View {
                         resend(message, forwardSecret: false)
                     } label: {
                         Text(
-                            "Send Without Forward Secrecy",
-                            comment: "Button: send an undelivered message again without forward secrecy."
+                            "Send Without PFS",
+                            comment: "Button: send an undelivered message again without perfect forward secrecy. PFS is an acronym and is not translated."
                         )
                     }
                 }
@@ -719,7 +793,7 @@ struct ConversationThreadView: View {
         }
     }
 
-    /// What the header opens: the peer's own page, or the channel behind a
+    /// What the header opens: the peer's own page, or the group behind a
     /// group conversation.
     private var conversationInfoSheet: some View {
         NavigationStack {
@@ -737,13 +811,15 @@ struct ConversationThreadView: View {
                         returnToConversation: { showsConversationInfo = false }
                     )
                     .environment(\.showOnMap, showOnMapClosingInfo)
-                } else if let channelConversation {
-                    ChannelConversationDetailView(
-                        conversation: channelConversation,
-                        channelActions: channelManagementActions,
-                        setNotifications: channelActions.setNotifications,
-                        clearMessages: clearMessages,
-                        countMessages: countMessages
+                } else if let groupConversation {
+                    // The group's own page, with this chat's switch and
+                    // Clear Messages folded in, as a peer's page is.
+                    GroupDetailView(
+                        group: groupConversation.group,
+                        groupConversations: [groupConversation],
+                        actions: groupPageActions,
+                        messageActions: messageActions,
+                        returnToConversation: { showsConversationInfo = false }
                     )
                 }
             }
@@ -752,6 +828,117 @@ struct ConversationThreadView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { showsConversationInfo = false }
                 }
+            }
+        }
+    }
+
+    /// The same, beside the transcript: the peer page's first part, or the
+    /// group's page, so the conversation stays readable while it is open.
+    private var conversationInspector: some View {
+        NavigationStack {
+            Group {
+                if case let .direct(direct) = conversation {
+                    PeerDetailView(
+                        peer: direct.peer,
+                        radioSnapshot: .constant(radioSnapshot),
+                        conversations: $conversations,
+                        actions: peerActions,
+                        messageActions: messageActions,
+                        returnToConversation: { showsConversationInfo = false },
+                        layout: .inspector
+                    )
+                    .environment(\.showOnMap, showOnMapClosingInfo)
+                } else if let groupConversation {
+                    GroupDetailView(
+                        group: groupConversation.group,
+                        groupConversations: [groupConversation],
+                        actions: groupPageActions,
+                        messageActions: messageActions,
+                        returnToConversation: { showsConversationInfo = false }
+                    )
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .inspectorColumnWidth(min: 320, ideal: 360, max: 480)
+    }
+
+    /// Put the transcript away, as declining the EMERGENCY warning does:
+    /// back to the list, or the window closed when it is the only thing in
+    /// it.
+    private func leaveConversation() {
+        switch placement {
+        case .pushed: dismiss()
+        case .splitDetail: leave?()
+        case .window: dismissWindow()
+        }
+    }
+
+    /// Counts this transcript as read while it is on screen in a scene that
+    /// is not in the background. A window left open behind another neither
+    /// disappears nor marks anything read, so it must not hold banners back.
+    private func reportVisibility() {
+        let visible = isOnScreen && scenePhase != .background
+        guard visible != isReportedVisible else { return }
+        isReportedVisible = visible
+        if visible {
+            visibleConversationReporter.appeared(conversation.conversationAddress)
+        } else {
+            visibleConversationReporter.disappeared(conversation.conversationAddress)
+        }
+    }
+
+    /// Whether the menu bar's Chat menu acts on this transcript: it is on
+    /// screen and nothing of its own is up over it, save the peer or group
+    /// that Show Info toggles.
+    private var answersMenuBar: Bool {
+        isOnScreen
+            && inspectedMember == nil && inspectedMessage == nil
+            && editingMessage == nil && learnedPathOffer == nil
+            && deletingMessage == nil && resendingMessage == nil
+            && !showsEmergencyWarning
+            && failure == nil && certificationFailure == nil
+    }
+
+    /// What the menu bar can do to this conversation.
+    private var conversationCommands: ConversationCommandActions {
+        // The newest message from someone else, when the window reaches the
+        // newest message at all: a window scrolled back into history does
+        // not know which one that is.
+        var replyToLatest: (@MainActor () -> Void)?
+        var replyTarget: AnyHashable?
+        if !transcript.hasNewer,
+           let latest = transcript.messages.last(where: { !$0.isOutbound && $0.actions.reply }) {
+            replyToLatest = { startReply(to: latest) }
+            replyTarget = AnyHashable(latest)
+        }
+        return ConversationCommandActions(
+            key: [AnyHashable(conversation.id), replyTarget, AnyHashable(requestDelete != nil)],
+            replyToLatest: replyToLatest,
+            toggleInfo: { showsConversationInfo.toggle() },
+            delete: requestDelete
+        )
+    }
+
+    /// What the group page opened from this chat can do. The switch works
+    /// even where no management actions were handed in, since the chat
+    /// carries its own.
+    private var groupPageActions: GroupActions {
+        var actions = groupManagementActions
+        if actions.setNotifications == nil {
+            actions.setNotifications = groupActions.setNotifications
+        }
+        return actions
+    }
+
+    /// Whether the peer or group is showing, wherever that is held.
+    private var showsConversationInfo: Bool {
+        get { infoPresented?.wrappedValue ?? showsInfoHere }
+        nonmutating set {
+            if let infoPresented {
+                infoPresented.wrappedValue = newValue
+            } else {
+                showsInfoHere = newValue
             }
         }
     }
@@ -785,8 +972,8 @@ struct ConversationThreadView: View {
                         Group {
                             if let peer {
                                 PeerAvatar(peer: peer, diameter: 54)
-                            } else if let channelConversation {
-                                ChannelAvatar(channel: channelConversation.channel, size: 54)
+                            } else if let groupConversation {
+                                GroupAvatar(group: groupConversation.group, size: 54)
                             }
                         }
                         .zIndex(1)
@@ -798,9 +985,13 @@ struct ConversationThreadView: View {
                 Spacer(minLength: 72)
             }
 
-            HStack {
-                UnreadBackButton(unreadElsewhere: unreadElsewhere)
-                Spacer()
+            // Beside the list or alone in a window there is nothing to go
+            // back to.
+            if placement == .pushed {
+                HStack {
+                    UnreadBackButton(unreadElsewhere: unreadElsewhere)
+                    Spacer()
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -874,7 +1065,7 @@ struct ConversationThreadView: View {
     /// core's word, until the user agrees here and the conversation is read
     /// again saying so.
     private var needsEmergencyCertification: Bool {
-        channelConversation?.needsEmergencyAgreement == true && !agreedHere
+        groupConversation?.needsEmergencyAgreement == true && !agreedHere
     }
 
     /// Run `action` now, or once the user agrees to the `EMERGENCY` warning.
@@ -889,12 +1080,12 @@ struct ConversationThreadView: View {
 
     /// Ask a member to identify themselves, from here rather than from their
     /// sheet when the warning came between.
-    private func requestMemberIdentity(_ conversation: ChannelConversationSummary, _ hint: Data) {
+    private func requestMemberIdentity(_ conversation: GroupConversationSummary, _ hint: Data) {
         Task {
             await $failure.attempt(
                 String(localized: "Not Sent", comment: "Alert title: a request could not go out.")
             ) {
-                try await channelActions.requestMemberIdentity(conversation, hint)
+                try await groupActions.requestMemberIdentity(conversation, hint)
             }
         }
     }
@@ -938,15 +1129,25 @@ struct ConversationThreadView: View {
     /// A reaction is fire-and-forget from the transcript's point of view: it
     /// adds no row to follow, so nothing scrolls and the reader stays put.
     /// Picking the reaction already ours takes it back; the core decides
-    /// which from the message as it stands, not as this menu was drawn.
+    /// which from the message as it stands, not as this menu was drawn. An
+    /// emoji lately picked goes as itself, so it never takes back one of ours
+    /// that only reads the same.
     private func react(to message: ChatMessageSummary, with glyph: String) {
         let kind = ReactionEmoji.kind(for: glyph)
+        if case .other = kind, message.myReaction?.glyph != glyph {
+            sendReaction { try await messageActions.react(conversation, message, kind) }
+        } else {
+            sendReaction { try await messageActions.toggleReaction(conversation, message, kind) }
+        }
+    }
+
+    private func sendReaction(_ send: @escaping () async throws -> Void) {
         Task {
             await $failure.attempt(String(
                 localized: "Reaction Not Sent",
                 comment: "Alert title: a reaction to a message did not go out. The message says why."
             )) {
-                try await messageActions.toggleReaction(conversation, message, kind)
+                try await send()
             }
         }
     }
@@ -1252,22 +1453,22 @@ struct ConversationThreadView: View {
     private func statusName(for message: ChatMessageSummary) -> String? {
         guard message.isStatus else { return nil }
         if message.isOutbound { return ownChatName }
-        return isChannel ? memberName(for: message) : conversation.title
+        return isGroup ? memberName(for: message) : conversation.title
     }
 
     /// Who the composer says the draft replies to.
     private func replyName(for message: ChatMessageSummary) -> String {
         if message.isOutbound { return "yourself" }
-        return isChannel ? memberName(for: message) : conversation.title
+        return isGroup ? memberName(for: message) : conversation.title
     }
 
     /// Who a quote names: me, the peer of a direct chat, or the member of a
-    /// channel by the same rules as their own messages' labels. A quote of a
+    /// group by the same rules as their own messages' labels. A quote of a
     /// message that is not here cannot say whose it was.
     private func quoteName(for quote: MessageQuote) -> String? {
         guard quote.state != .unavailable else { return nil }
         if quote.isOutbound { return "You" }
-        guard isChannel else { return conversation.title }
+        guard isGroup else { return conversation.title }
         return memberName(
             address: quote.senderAddress,
             handle: quote.senderHandle,
@@ -1329,6 +1530,18 @@ struct ConversationThreadView: View {
         }
     }
 
+    /// Mark the conversation read through the newest message shown, while it
+    /// is being looked at: on screen, the app in front, and the reader at the
+    /// live edge. Called wherever one of those may have become true.
+    private func markReadIfSeen() {
+        guard isOnScreen, scenePhase == .active,
+              let through = scroll.takeReadThrough(in: transcript, unreadCount: conversation.unreadCount)
+        else { return }
+        let address = conversation.conversationAddress
+        let markRead = messageActions.markRead
+        Task { await markRead(address, through) }
+    }
+
     private func updateFollowState(distanceFromBottom: CGFloat, userDriven: Bool) {
         // A window with messages beyond it has no live edge to follow: reaching
         // its bottom is reaching the end of what is loaded, not the end of the
@@ -1339,6 +1552,7 @@ struct ConversationThreadView: View {
         }
         if distanceFromBottom <= Self.resumeFollowingDistance {
             scroll.followsLatestMessage = true
+            markReadIfSeen()
         } else if userDriven && distanceFromBottom >= Self.stopFollowingDistance {
             scroll.followsLatestMessage = false
         }
@@ -1424,33 +1638,20 @@ struct ConversationThreadView: View {
         await followNewMessage()
     }
 
-    /// Erase this conversation's transcript, closing the sheet the action was
-    /// taken from: what that sheet described is gone, and leaving it open
-    /// would sit a "Clear All Messages" button over an empty conversation.
-    /// When nothing was erased the sheet stays, and says why.
-    private func clearMessages() async throws {
-        try await messageActions.clearMessages(conversation.conversationAddress)
-        showsConversationInfo = false
-    }
-
-    private func countMessages() async -> Int {
-        await messageActions.countMessages(conversation.conversationAddress)
-    }
-
-    private var isChannel: Bool { channelConversation != nil }
+    private var isGroup: Bool { groupConversation != nil }
 
     private var emptyStateDescription: String {
         if let peer {
             return "Messages with \(peer.displayName) will appear here."
         }
-        return "Messages sent to this channel by anyone holding its key will appear here."
+        return "Messages sent to this group by anyone holding its key will appear here."
     }
 
     private var deleteMessageWarning: String {
         if let peer {
             return "A deletion is broadcast to \(peer.displayName) and cannot be undone."
         }
-        return "A deletion is broadcast to everyone in this channel and cannot be undone."
+        return "A deletion is broadcast to everyone in this group and cannot be undone."
     }
 
     /// What to call whoever sent a group message, in descending order of
@@ -1458,7 +1659,7 @@ struct ConversationThreadView: View {
     /// then their address, then the bare hint.
     ///
     /// The message-borne name is the sender's own unverified claim—the
-    /// channel MIC proves membership, not identity, so anyone with the key
+    /// group MIC proves membership, not identity, so anyone with the key
     /// can write any name there. It is useful precisely when we know nothing
     /// else, and must never displace a name this phone established itself.
     private func memberName(for message: ChatMessageSummary) -> String {
@@ -1489,13 +1690,13 @@ struct ConversationThreadView: View {
     /// Who a member is *now*, rebuilt from the window every time this view
     /// updates rather than captured when their avatar was tapped.
     ///
-    /// A channel message carries a hint; the address behind it can arrive
+    /// A group message carries a hint; the address behind it can arrive
     /// minutes later, in the identity response this sheet is the place to ask
     /// for. That response backfills the sender of every stored message from
     /// the same hint and bumps the conversation's revision, so re-reading the
     /// window is what lets an answer turn into a peer while the sheet is still
     /// open—a value captured at the tap never could.
-    private func member(hint: Data, nodeHint: MeshNodeHint?) -> ChannelMember {
+    private func member(hint: Data, nodeHint: MeshNodeHint?) -> GroupMember {
         // Any of their messages will do once resolution has landed, since it
         // fills them all in; preferring one that names an address keeps a
         // straggler stored before that from hiding a resolved sibling.
@@ -1511,7 +1712,7 @@ struct ConversationThreadView: View {
         guard let chosen else {
             // Everything they said has left the window while the sheet was
             // open. The hint is still theirs, and still worth asking about.
-            return ChannelMember(
+            return GroupMember(
                 hint: hint,
                 nodeHint: nodeHint,
                 address: nil,
@@ -1519,7 +1720,7 @@ struct ConversationThreadView: View {
                 displayName: nodeHint.map { "Member \($0.text)" } ?? "Unknown member"
             )
         }
-        return ChannelMember(
+        return GroupMember(
             hint: hint,
             nodeHint: chosen.senderNodeHint ?? nodeHint,
             address: chosen.senderAddress,
@@ -1528,7 +1729,7 @@ struct ConversationThreadView: View {
         )
     }
 
-    private func memberPeer(for member: ChannelMember) -> PeerSummary? {
+    private func memberPeer(for member: GroupMember) -> PeerSummary? {
         guard let address = member.address else { return nil }
         return knownPeer(address: address)
     }
@@ -1839,8 +2040,8 @@ private struct LearnedPathOffer: Identifiable {
 /// The warning before the first message sent on `EMERGENCY` since launch.
 /// Red throughout, so that it reads as no ordinary confirmation.
 private struct EmergencyWarningSheet: View {
-    /// The channel's name, which is never translated.
-    private static let channelName = "EMERGENCY"
+    /// The group's name, which is never translated.
+    private static let groupName = "EMERGENCY"
 
     /// Whether agreeing sends the draft, rather than going on with
     /// something else the user did.
@@ -1855,17 +2056,17 @@ private struct EmergencyWarningSheet: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 44, weight: .bold))
                         .accessibilityHidden(true)
-                    Text("Emergencies Only", comment: "Title of the warning shown before the first message sent on the EMERGENCY channel.")
+                    Text("Emergencies Only", comment: "Title of the warning shown before the first message sent on the EMERGENCY group.")
                         .font(.title.bold())
                         .accessibilityAddTraits(.isHeader)
                     Text(
-                        "\(Self.channelName) is only for reporting or responding to genuine emergencies involving potential loss of life or significant imminent property damage.",
-                        comment: "The warning before the first message sent on the EMERGENCY channel. The placeholder is the channel's name, EMERGENCY, which is not translated."
+                        "\(Self.groupName) is only for reporting or responding to genuine emergencies involving potential loss of life or significant imminent property damage.",
+                        comment: "The warning before the first message sent on the EMERGENCY group. The placeholder is the group's name, EMERGENCY, which is not translated."
                     )
                     .font(.body.weight(.semibold))
                     Text(
-                        "This channel is not encrypted and your identity will be made public.",
-                        comment: "The warning before the first message sent on the EMERGENCY channel: what sending there gives away."
+                        "This group is not encrypted and your identity will be made public.",
+                        comment: "The warning before the first message sent on the EMERGENCY group: what sending there gives away."
                     )
                     .font(.body.weight(.semibold))
                 }
@@ -1875,9 +2076,9 @@ private struct EmergencyWarningSheet: View {
                 Button(action: certify) {
                     Group {
                         if sends {
-                            Text("Certify and Send", comment: "Button: certify that a message on the EMERGENCY channel is about a genuine emergency, and send it.")
+                            Text("Certify and Send", comment: "Button: certify that a message on the EMERGENCY group is about a genuine emergency, and send it.")
                         } else {
-                            Text("Certify", comment: "Button: certify that an action on the EMERGENCY channel, such as a reaction or a request for a missing message, concerns a genuine emergency, and go on with it.")
+                            Text("Certify", comment: "Button: certify that an action on the EMERGENCY group, such as a reaction or a request for a missing message, concerns a genuine emergency, and go on with it.")
                         }
                     }
                         .font(.headline.bold())
@@ -1903,5 +2104,77 @@ private struct EmergencyWarningSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Color.red)
+    }
+}
+
+/// Where a transcript is shown.
+enum ConversationThreadPlacement {
+    /// Pushed over the conversation list, as on iPhone: a back button, and
+    /// the tab bar hidden.
+    case pushed
+    /// Beside the conversation list where the width is regular.
+    case splitDetail
+    /// Alone in a window of its own.
+    case window
+}
+
+/// How a transcript shows who it is with, and the bar that goes with it.
+///
+/// Pushed, as on iPhone, the peer or group is a sheet over the transcript.
+/// Anywhere else it is an inspector beside it, toggled from the bar, and the
+/// bar carries the radio: beside the list the transcript is the detail
+/// column's root, and alone in a window it is the window's.
+private struct ConversationInfoPresentation<Sheet: View, Inspector: View>: ViewModifier {
+    let placement: ConversationThreadPlacement
+    @Binding var isPresented: Bool
+    @ViewBuilder let sheet: () -> Sheet
+    @ViewBuilder let inspector: () -> Inspector
+
+    func body(content: Content) -> some View {
+        if placement == .pushed {
+            content
+                .sheet(isPresented: $isPresented, content: sheet)
+        } else {
+            content
+                // The header already names the conversation; the title stays
+                // for the window and the app switcher.
+                .toolbar(removing: .title)
+                .modifier(InspectorOrSheet(isPresented: $isPresented, sheet: sheet, inspector: inspector))
+                // Outside the inspector: toolbar items declared inside it do
+                // not reach the bar.
+                .radioToolbar()
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            isPresented.toggle()
+                        } label: {
+                            Label {
+                                Text("Info", comment: "Toolbar button beside a conversation: show or hide the peer or group it is with.")
+                            } icon: {
+                                Image(systemName: "sidebar.trailing")
+                            }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+/// `inspector` beside the content where it fits, and `sheet` over it where
+/// it does not; see `EnvironmentValues.inspectorFits`.
+struct InspectorOrSheet<Sheet: View, Inspector: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder let sheet: () -> Sheet
+    @ViewBuilder let inspector: () -> Inspector
+    @Environment(\.inspectorFits) private var fits
+
+    func body(content: Content) -> some View {
+        if fits {
+            content.inspector(isPresented: $isPresented, content: inspector)
+        } else {
+            content.sheet(isPresented: $isPresented) {
+                sheet().presentationSizing(.form)
+            }
+        }
     }
 }

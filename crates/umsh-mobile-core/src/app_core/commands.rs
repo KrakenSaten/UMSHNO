@@ -9,17 +9,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::mapping::{self, PeerIndex};
+use super::ping_path::{MobileAppPingPathRecord, ping_path};
 use super::pipeline::carries_this_phone;
 use super::policy::MANAGEMENT_BACKSTOP_MS;
 use super::records::MobileAppRepeaterListingRecord;
-use super::routes::{checked_address, rendered_hints};
+use super::routes::checked_address;
 use super::worker::Worker;
 use super::{MobileAppCore, MobileAppError, mesh_error};
-use crate::RepeaterHintRecord;
 use crate::meet::MobileMeetExchange;
 use crate::mobile_mesh::{
     MobileMeshExplicitPath, MobileMeshPeerRepeatersPageRecord, MobileMeshPingOutcome,
-    MobileMeshSession, MobileTraceSignalRecord,
+    MobileMeshSession,
 };
 use crate::radio_driver::MobileRadioPhase;
 use crate::store::{MobileStoredPeerRepeaterEntryRecord, MobileStoredPeerRepeaterListingRecord};
@@ -40,26 +40,13 @@ pub enum MobileAppPingResult {
 pub struct MobileAppPingReplyRecord {
     pub round_trip_ms: Option<u64>,
     pub hop_count: Option<u8>,
-    /// The path the reply took, rendered. A hint that does not render is
-    /// left out.
-    pub route_hints: Vec<RepeaterHintRecord>,
-    pub trace_signal: Vec<MobileTraceSignalRecord>,
     pub rssi_dbm: Option<i16>,
     pub snr_centibels: Option<i16>,
     pub lqi: Option<u8>,
     /// Only the ping's Route Retry was answered: the route it held failed.
     pub via_route_retry: bool,
-    /// Repeaters the reply crossed that `route_hints` does not name:
-    /// `None` when the hop count is unknown.
-    #[uniffi(default)]
-    pub unnamed_hops: Option<u8>,
-}
-
-/// Repeaters a reply crossed beyond those its route names: a hop count of
-/// one is the peer itself.
-pub(super) fn unnamed_hops(hop_count: Option<u8>, named: usize) -> Option<u8> {
-    let named = u8::try_from(named).unwrap_or(u8::MAX);
-    hop_count.map(|hops| hops.saturating_sub(1).saturating_sub(named))
+    /// Both ways the ping crossed, laid out.
+    pub path: MobileAppPingPathRecord,
 }
 
 impl Worker {
@@ -130,18 +117,16 @@ impl Worker {
         match event.outcome {
             MobileMeshPingOutcome::Reply => {
                 self.answered(&address);
-                let route_hints = rendered_hints(&event.route_hints);
+                let path = ping_path(event.back_leg(), event.forward.clone());
                 Ok(MobileAppPingResult::Reply {
                     reply: MobileAppPingReplyRecord {
                         round_trip_ms: event.round_trip_milliseconds,
                         hop_count: event.hop_count,
-                        unnamed_hops: unnamed_hops(event.hop_count, route_hints.len()),
-                        route_hints,
-                        trace_signal: event.trace_signal,
                         rssi_dbm: event.rssi_dbm,
                         snr_centibels: event.snr_centibels,
                         lqi: event.lqi,
                         via_route_retry: event.via_route_retry,
+                        path,
                     },
                 })
             }
@@ -220,28 +205,11 @@ impl Worker {
             .map(|meet| meet.exchange.clone())
     }
 
-    async fn answer_exchange(&self, accept: bool) -> Result<(), MobileAppError> {
-        if !matches!(self.meet_exchange(), Some(MobileMeetExchange::Asked { .. })) {
-            return Ok(());
-        }
-        let session = self.radio_session()?;
-        let answered = session.answer_exchange(accept).await.map_err(mesh_error);
-        if accept {
-            return answered;
-        }
-        // Declined: a fresh key whether or not the answer went out.
-        if let Err(error) = answered {
-            log::debug!(error:? = error; "the exchange was not declined");
-        }
-        self.reopen_meet().await
-    }
-
     async fn back_out_of_exchange(&self) -> Result<(), MobileAppError> {
         let under_way = matches!(
             self.meet_exchange(),
             Some(
-                MobileMeetExchange::Asking { .. }
-                    | MobileMeetExchange::Accepted { .. }
+                MobileMeetExchange::Accepted { .. }
                     | MobileMeetExchange::Comparing { .. }
                     | MobileMeetExchange::Ended { .. }
             )
@@ -343,7 +311,9 @@ impl MobileAppCore {
         .await
     }
 
-    /// Ask a nearby device to exchange. Whether the ask went out.
+    /// Accept a nearby device's ask, or else ask it to exchange,
+    /// withdrawing this phone's earlier ask. Whether it is now asked or
+    /// accepted.
     pub async fn ask_to_exchange(&self, device: u32) -> Result<bool, MobileAppError> {
         self.command(move |worker| async move {
             let session = worker.radio_session()?;
@@ -352,11 +322,24 @@ impl MobileAppCore {
         .await
     }
 
-    /// Answer the device that asked. Declining opens the meet again under
-    /// a fresh key. Does nothing unless a device is asking.
-    pub async fn answer_exchange(&self, accept: bool) -> Result<(), MobileAppError> {
-        self.command(move |worker| async move { worker.answer_exchange(accept).await })
-            .await
+    /// Decline a nearby device's ask. Whether it had one. The meet stays
+    /// open under the same key.
+    pub async fn decline_exchange(&self, device: u32) -> Result<bool, MobileAppError> {
+        self.command(move |worker| async move {
+            let session = worker.radio_session()?;
+            session.decline_exchange(device).await.map_err(mesh_error)
+        })
+        .await
+    }
+
+    /// Withdraw this phone's own ask. Whether one was out. The meet stays
+    /// open under the same key.
+    pub async fn withdraw_ask(&self) -> Result<bool, MobileAppError> {
+        self.command(|worker| async move {
+            let session = worker.radio_session()?;
+            session.withdraw_ask().await.map_err(mesh_error)
+        })
+        .await
     }
 
     /// Whether both screens show the same code.
@@ -368,8 +351,8 @@ impl MobileAppCore {
         .await
     }
 
-    /// Leave an exchange under way and open the meet again under a fresh
-    /// key. Does nothing unless one is under way.
+    /// Leave an exchange that has begun, or one that ended, and open the
+    /// meet again under a fresh key. Does nothing otherwise.
     pub async fn back_out_of_exchange(&self) -> Result<(), MobileAppError> {
         self.command(|worker| async move { worker.back_out_of_exchange().await })
             .await

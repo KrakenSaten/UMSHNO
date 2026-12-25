@@ -12,7 +12,7 @@ import com.voria.umsh.app.AppRuntime
 import com.voria.umsh.app.PartsOutcome
 import com.voria.umsh.app.ResendOutcome
 import com.voria.umsh.app.SendOutcome
-import com.voria.umsh.models.ChannelConversationSummary
+import com.voria.umsh.models.GroupConversationSummary
 import com.voria.umsh.models.ChatMessage
 import com.voria.umsh.models.ConversationSummary
 import com.voria.umsh.models.MessageRef
@@ -129,6 +129,11 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
     /** The message whose long-press menu is open. */
     val menuFor: StateFlow<ChatMessage?> = _menuFor.asStateFlow()
 
+    private val _reactingTo = MutableStateFlow<ChatMessage?>(null)
+
+    /** The message an emoji is being picked for. */
+    val reactingTo: StateFlow<ChatMessage?> = _reactingTo.asStateFlow()
+
     private val _resendPrompt = MutableStateFlow<ResendPrompt?>(null)
     val resendPrompt: StateFlow<ResendPrompt?> = _resendPrompt.asStateFlow()
 
@@ -149,7 +154,7 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
 
     private val _member = MutableStateFlow<MemberRef?>(null)
 
-    /** The channel member whose sheet is open, from their avatar (`conversation-info.svg` 6). */
+    /** The group member whose sheet is open, from their avatar (`conversation-info.svg` 6). */
     val member: StateFlow<MemberRef?> = _member.asStateFlow()
 
     private val _memberRequested = MutableStateFlow(false)
@@ -199,11 +204,11 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
         // undoes an agreement given here, as on iOS.
         viewModelScope.launch {
             conversation
-                .map { (it as? ChannelConversationSummary)?.needsEmergencyAgreement }
+                .map { (it as? GroupConversationSummary)?.needsEmergencyAgreement }
                 .distinctUntilChanged()
                 .collect { needs -> if (needs == true) agreedHere = false }
         }
-        // A row whose revise window passes offers less: read it again then.
+        // A row offers less once its `reviseUntilMs` passes: read it again then.
         viewModelScope.launch {
             _transcript.map { it.window.messages }.distinctUntilChanged().collect(::armReviseTimer)
         }
@@ -307,7 +312,7 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
 
     /** Whether a transmission here waits for `EMERGENCY`'s warning: the core's word, until agreed here. */
     private fun needsCertification(): Boolean =
-        (conversation.value as? ChannelConversationSummary)?.needsEmergencyAgreement == true && !agreedHere
+        (conversation.value as? GroupConversationSummary)?.needsEmergencyAgreement == true && !agreedHere
 
     /** Run [action] now, or once the user agrees to `EMERGENCY`'s warning. */
     private fun afterCertified(action: () -> Unit) {
@@ -350,9 +355,9 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
         if (sends) leaves.trySend(Unit)
     }
 
-    /** The composer forwards under forward secrecy: a session held, or the draft begun under one. Null on a channel. */
+    /** The composer forwards under forward secrecy: a session held, or the draft begun under one. Null on a group. */
     private fun forwardSecret(): Boolean? =
-        if (conversation.value is ChannelConversationSummary) null else address in runtime.forwardSecretConversations.value || _secretDraft.value
+        if (conversation.value is GroupConversationSummary) null else address in runtime.forwardSecretConversations.value || _secretDraft.value
 
     /** Send what the composer holds: a new message, a reply, or an edit's words. */
     fun send() {
@@ -508,6 +513,26 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
         afterCertified { reactionCommand { runtime.toggleReaction(address, message.ref, kind).await() } }
     }
 
+    /** The menu's More reactions: any emoji, from the picker. */
+    fun pickReaction(message: ChatMessage) {
+        _menuFor.value = null
+        _reactingTo.value = message
+    }
+
+    fun closeReactionPicker() {
+        _reactingTo.value = null
+    }
+
+    /**
+     * An emoji picked: it goes as itself, even one that reads as one of
+     * the palette's, and never withdraws one of mine that reads the same.
+     */
+    fun reactWith(message: ChatMessage, emoji: String) {
+        _menuFor.value = null
+        _reactingTo.value = null
+        afterCertified { reactionCommand { runtime.react(address, message.ref, ReactionKind.Other(emoji)).await() } }
+    }
+
     /** A chip tapped: mine withdrawn, another's added as mine. */
     fun tapChip(message: ChatMessage, chip: ReactionChip) {
         if (!message.actions.react) return
@@ -648,7 +673,7 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
     /** [message]'s sender's sheet; nothing for a message that claims no hint. */
     fun openMember(message: ChatMessage) {
         val hint = message.senderHint ?: return
-        if (conversation.value !is ChannelConversationSummary || message.isOutbound) return
+        if (conversation.value !is GroupConversationSummary || message.isOutbound) return
         _memberRequested.value = false
         _member.value = MemberRef(hint, message.senderNodeHint)
     }
@@ -659,7 +684,7 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
     }
 
     /**
-     * Request identity, over the channel. On `EMERGENCY` it waits for the
+     * Request identity, over the group. On `EMERGENCY` it waits for the
      * warning, which the sheet steps aside for, as on iOS. Once per
      * opening of the sheet.
      */
@@ -707,7 +732,7 @@ class ThreadViewModel(private val runtime: AppRuntime, val address: String) : Vi
         _alert.value = null
     }
 
-    /** Read the window again once the soonest revise window among its rows has passed. */
+    /** Read the window again once the soonest [ChatMessage.reviseUntilMs] among its rows has passed. */
     private fun armReviseTimer(messages: List<ChatMessage>) {
         reviseTimer?.cancel()
         val now = System.currentTimeMillis()

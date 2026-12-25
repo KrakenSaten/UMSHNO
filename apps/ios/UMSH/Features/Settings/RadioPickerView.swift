@@ -154,7 +154,7 @@ struct RadioAccessoryActions: View {
             }
         } footer: {
             Text(removalProblem ?? accessories.inventory.problem
-                 ?? "Keep the radio nearby and open its pairing window. iOS will ask you to allow access.")
+                 ?? String(localized: "Keep the radio nearby and open its pairing window. iOS will ask you to allow access.", comment: "Footer under the button that adds a companion radio through the system accessory picker."))
         }
         .confirmationDialog("Forget the Previous Radio?", isPresented: $confirmsForget, titleVisibility: .visible) {
             Button("Forget Previous Radio", role: .destructive) {
@@ -175,6 +175,8 @@ struct RadioAccessoryActions: View {
 struct RadioAccessoryPickerButton: View {
     let migrationOnly: Bool
     let onFinished: (UUID) async throws -> Void
+    /// Replaces the usual label, for a page that names the step its own way.
+    var title: LocalizedStringResource? = nil
 
     @State private var accessories = RadioAccessories.shared
     @State private var busy = false
@@ -196,6 +198,8 @@ struct RadioAccessoryPickerButton: View {
         } label: {
             if busy {
                 Label("Setting Up…", systemImage: "hourglass")
+            } else if let title {
+                Text(title)
             } else {
                 Label(migrationOnly ? "Finish Radio Setup"
                       : accessories.inventory.needsRadioSetup ? "Add Radio…" : "Add Another Radio…",

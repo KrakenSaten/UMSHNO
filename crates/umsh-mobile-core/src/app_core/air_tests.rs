@@ -170,7 +170,7 @@ async fn a_direct_message_notifies_and_names_its_transcript() {
             changes.transcripts.contains(&speaker)
                 && changes.notifications.iter().any(|event| {
                     matches!(event, MobileNotificationEventRecord::Message {
-                        conversation, body, channel_id: None, ..
+                        conversation, body, group_record_id: None, ..
                     } if conversation == &speaker && body == "Trailhead at noon?")
                 })
         })
@@ -274,6 +274,81 @@ async fn an_unsolicited_direct_message_waits_for_its_sender_to_be_stored() {
     );
 }
 
+/// A message from a sender the phone never accepted is a request: told of
+/// once, with nothing of what it says, and listed apart. Answering it
+/// accepts the sender, and the request becomes their conversation.
+#[tokio::test]
+async fn an_unsolicited_message_is_a_request_until_answered() {
+    let (core, air, _air_dir, owner) = unseeded().await;
+    let speaker = staged_speaker_address();
+    let started = tokio::time::Instant::now();
+    loop {
+        match air.peer_says("Selling keys".to_owned(), false).await {
+            Err(MobileStagingAirError::NoPhone) => {}
+            answer => {
+                answer.unwrap();
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the speaker never learned the phone"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut seen = MobileAppChangesRecord::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while core.core.message_request_count().unwrap() == 0 {
+        seen.merge(core.core.poll_changes());
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    seen.merge(core.core.poll_changes());
+    assert_eq!(
+        seen.notifications,
+        vec![MobileNotificationEventRecord::Requests { count: 1 }]
+    );
+    let requests = core.core.message_requests().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].conversation_address, speaker);
+    assert!(!requests[0].via_group);
+    assert!(
+        core.core
+            .state(true)
+            .unwrap()
+            .direct_conversations
+            .is_empty()
+    );
+
+    core.core
+        .send_chat(
+            speaker.clone(),
+            super::MobileAppChatRequest::Typed {
+                text: "No thanks".to_owned(),
+                forward_secret: Some(false),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(core.core.message_request_count(), Ok(0));
+    let state = core.core.state(true).unwrap();
+    assert_eq!(state.direct_conversations.len(), 1);
+    let bodies: Vec<_> = core
+        .store
+        .chat_message_page_newest(owner, speaker, 10)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|message| message.body)
+        .collect();
+    assert_eq!(bodies, ["Selling keys", "No thanks"]);
+}
+
 #[tokio::test]
 async fn a_muted_conversation_stores_the_message_and_says_nothing() {
     let staged = Staged::new().await;
@@ -315,7 +390,7 @@ async fn a_muted_conversation_stores_the_message_and_says_nothing() {
 }
 
 #[tokio::test]
-async fn a_channel_message_notifies_under_its_channel() {
+async fn a_group_message_notifies_under_its_group() {
     let staged = Staged::new().await;
     staged.reset();
     staged
@@ -324,10 +399,10 @@ async fn a_channel_message_notifies_under_its_channel() {
         .await
         .unwrap();
     staged
-        .until("the channel message's notification", |changes| {
+        .until("the group message's notification", |changes| {
             changes.notifications.iter().any(|event| {
                 matches!(event, MobileNotificationEventRecord::Message {
-                    channel_id: Some(_), body, ..
+                    group_record_id: Some(_), body, ..
                 } if body == "Anyone on the ridge?")
             })
         })
@@ -335,7 +410,7 @@ async fn a_channel_message_notifies_under_its_channel() {
 }
 
 /// How many receive filters the staged radio holds: it filters, rather
-/// than holding host keys, so each phone-joined channel is one.
+/// than holding host keys, so each phone-joined group is one.
 fn radio_filters(staged: &Staged) -> Option<u32> {
     staged
         .air
@@ -346,7 +421,7 @@ fn radio_filters(staged: &Staged) -> Option<u32> {
 }
 
 #[tokio::test]
-async fn a_locked_vault_holds_the_channels_back_until_it_opens() {
+async fn a_locked_vault_holds_the_groups_back_until_it_opens() {
     let staged = Staged::locked().await;
     // Nothing is sent while the keys cannot be read.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -355,11 +430,11 @@ async fn a_locked_vault_holds_the_channels_back_until_it_opens() {
     staged.core.vault.set_locked(false);
     staged.core.core.resumed();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    // Public, EMERGENCY, and the two staged channels.
+    // Public, EMERGENCY, and the two staged groups.
     while radio_filters(&staged) != Some(4) {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the radio never got the channels: {:?}",
+            "the radio never got the groups: {:?}",
             radio_filters(&staged)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -378,12 +453,144 @@ async fn until_filters(staged: &Staged, wanted: u32, what: &str) {
     }
 }
 
-/// Claiming a radio resets its host tables, so every session with it,
-/// a radio with no device identity included, writes the channels again.
+/// How many times the radio's state changes over half a second: none, once
+/// the policy is done with it.
+async fn radio_changes(staged: &Staged) -> usize {
+    staged.reset();
+    let mut changes = 0;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        changes += usize::from(staged.core.core.poll_changes().radio.is_some());
+    }
+    changes
+}
+
+async fn join_groups(staged: &Staged, count: usize) {
+    let names: Vec<String> = (0..count).map(|index| format!("Camp {index}")).collect();
+    join_groups_named(staged, &names).await;
+}
+
+async fn join_groups_named(staged: &Staged, names: &[impl AsRef<str>]) {
+    for name in names {
+        staged
+            .core
+            .core
+            .join_group(name.as_ref().to_owned(), None, false)
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
-async fn a_radio_with_no_identity_gets_its_channels_on_every_attach() {
+async fn more_groups_than_the_radio_holds_fill_it_and_leave_it_alone() {
+    let staged = Staged::new().await;
+    until_filters(&staged, 4, "the first attach").await;
+    join_groups(&staged, 16).await;
+    let room = umsh_ulcp_device::MAX_RX_FILTERS as u32;
+    until_filters(&staged, room, "twenty groups").await;
+    assert_eq!(radio_changes(&staged).await, 0, "the radio is settled");
+}
+
+/// Filters the core did not count on leave less room than it thought. The
+/// radio's refusal is its answer, not something to ask again about.
+#[tokio::test]
+async fn a_radio_with_less_room_than_expected_is_not_asked_over_and_over() {
+    let staged = Staged::new().await;
+    until_filters(&staged, 4, "the first attach").await;
+    let others = (0..10).map(|n| vec![n; 3]).collect();
+    staged
+        .air
+        .radio()
+        .reconcile_host_destination_hints(others)
+        .await
+        .unwrap();
+    until_filters(&staged, 14, "the others").await;
+    join_groups(&staged, 4).await;
+    until_filters(&staged, 16, "the groups that fit").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(radio_changes(&staged).await, 0, "the radio is settled");
+}
+
+/// A group whose key is gone leaves its place to the next one.
+#[tokio::test]
+async fn a_group_without_a_key_takes_no_room_on_the_radio() {
+    let staged = Staged::new().await;
+    until_filters(&staged, 4, "the first attach").await;
+    let room = umsh_ulcp_device::MAX_RX_FILTERS;
+    join_groups(&staged, room - 2).await;
+    until_filters(&staged, room as u32, "two groups too many").await;
+    let rows = staged.core.store.groups(staged.owner.clone()).unwrap();
+    let first = rows
+        .into_iter()
+        .find(|row| row.kind == crate::store::MobileStoredGroupKind::Builtin)
+        .unwrap();
+    crate::secret_vault::SecretVault::delete(&*staged.core.vault, first.id).unwrap();
+
+    // Another group has the radio's list worked out again.
+    join_groups_named(&staged, &["Late"]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(radio_filters(&staged), Some(room as u32));
+}
+
+/// A forward-secret address the radio had no room for goes to it once the
+/// groups have made some.
+#[tokio::test]
+async fn a_destination_the_radio_refused_is_sent_once_there_is_room() {
+    let staged = Staged::new().await;
+    until_filters(&staged, 4, "the first attach").await;
+    let room = umsh_ulcp_device::MAX_RX_FILTERS;
+    join_groups(&staged, room).await;
+    until_filters(&staged, room as u32, "a full table").await;
+
+    // The locked vault keeps the groups as they are.
+    let hint = vec![0xE1, 0xE2, 0xE3];
+    staged.core.vault.set_locked(true);
+    let hints = vec![hint.clone()];
+    staged
+        .core
+        .core
+        .on_worker(|worker| async move {
+            worker.set_destination_hints(hints);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!filters_hold(&staged, &hint).await);
+
+    staged.core.vault.set_locked(false);
+    staged.core.core.resumed();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !filters_hold(&staged, &hint).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the address was never sent"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(radio_filters(&staged), Some(room as u32));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(radio_changes(&staged).await, 0, "the radio is settled");
+}
+
+/// Whether the radio's filter table has an entry for `hint`.
+async fn filters_hold(staged: &Staged, hint: &[u8]) -> bool {
+    let table = staged
+        .air
+        .radio()
+        .fetch_properties(vec![umsh_ulcp::ids::prop::HOST_RX_FILTERS])
+        .await
+        .unwrap();
+    let value = table.answers.into_iter().next().unwrap().value.unwrap();
+    umsh_ulcp::items::prefixed_items(&value).any(|item| item.unwrap().ends_with(hint))
+}
+
+/// Claiming a radio resets its host tables, so every session with it,
+/// a radio with no device identity included, writes the groups again.
+#[tokio::test]
+async fn a_radio_with_no_identity_gets_its_groups_on_every_attach() {
     let staged = Staged::without_device_identity().await;
-    // Public, EMERGENCY, and the two staged channels.
+    // Public, EMERGENCY, and the two staged groups.
     until_filters(&staged, 4, "the first attach").await;
 
     // As the app's Disconnect: release the host key, withdraw the driver,
@@ -441,13 +648,13 @@ async fn a_ping_to_a_staged_peer_is_answered() {
 }
 
 #[tokio::test]
-async fn a_locked_vault_never_sheds_the_channels_a_radio_holds() {
+async fn a_locked_vault_never_sheds_the_groups_a_radio_holds() {
     let staged = Staged::new().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while radio_filters(&staged) != Some(4) {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the radio never got the channels"
+            "the radio never got the groups"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -742,6 +949,73 @@ async fn mesh_bond_clearing_is_refused_as_not_permitted() {
     );
 }
 
+/// Limits across the mesh: the level is a draft like any other, and the
+/// PIN is taken on a status alone. Neither limits an administrator.
+#[tokio::test]
+async fn mesh_limits_are_set_by_an_administrator() {
+    use crate::ulcp::UlcpManageCategory;
+    use crate::{
+        MobileAppError, MobileApplyResult, MobileDraftKind, MobileManagementDraft,
+        MobileManagementOutcome, MobileManagementProblem,
+    };
+    let staged = Staged::new().await;
+    let device = managed_repeater(&staged).await;
+    let level = |device: &crate::MobileManagedDevice| {
+        device
+            .snapshot()
+            .readings
+            .into_iter()
+            .find(|reading| reading.category == UlcpManageCategory::Limits)
+            .and_then(|reading| reading.properties.limits)
+    };
+
+    // A PIN the device would refuse is never sent.
+    assert_eq!(
+        device.set_limits_pin("12a".to_owned()).await,
+        Err(MobileAppError::InvalidRequest)
+    );
+    assert_eq!(
+        device.set_limits_pin("2468".to_owned()).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+
+    assert_eq!(
+        device.refresh_category(UlcpManageCategory::Limits).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+    assert_eq!(level(&device), Some(0));
+    let Some(MobileManagementDraft::DeviceLimits { mut draft }) =
+        device.draft(MobileDraftKind::DeviceLimits)
+    else {
+        panic!("no Limits draft");
+    };
+    draft.level.value = Some(2);
+    let applied = device
+        .apply(MobileManagementDraft::DeviceLimits { draft })
+        .await
+        .unwrap();
+    assert_eq!(applied.result, MobileApplyResult::Applied);
+    assert_eq!(
+        device.refresh_category(UlcpManageCategory::Limits).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+    assert_eq!(level(&device), Some(2));
+
+    // Removing the PIN is the administrator's to do, limited or not.
+    assert_eq!(
+        device.set_limits_pin(String::new()).await,
+        Ok(MobileManagementOutcome::Done)
+    );
+
+    staged.air.set_remote_device_reachable(false);
+    assert_eq!(
+        device.set_limits_pin("1357".to_owned()).await,
+        Ok(MobileManagementOutcome::Failed {
+            problem: MobileManagementProblem::Unreachable
+        })
+    );
+}
+
 /// The managed repeater through the managed-device engine: read, applied
 /// and saved, opened again from the cache without asking, scanned by
 /// polling, joined to a network, and unreachable.
@@ -932,28 +1206,28 @@ async fn the_managed_repeater_is_managed_across_the_mesh() {
     );
 }
 
-/// The staged named channel's ID and conversation address.
+/// The staged Public Group's record ID and conversation address.
 fn trail_crew(staged: &Staged) -> (String, String) {
-    let key = crate::inspect_channel_name("Trail Crew".to_owned())
+    let key = crate::inspect_group_name("Trail Crew".to_owned())
         .unwrap()
         .key;
     let id = staged
         .core
         .store
-        .channel(staged.owner.clone(), crate::channel_key_digest(key.clone()))
+        .group(staged.owner.clone(), crate::group_key_digest(key.clone()))
         .unwrap()
         .expect("staging joins Trail Crew")
         .id;
-    (id, crate::channel_conversation_address(key).unwrap())
+    (id, crate::group_conversation_address(key).unwrap())
 }
 
 #[tokio::test]
-async fn a_left_channel_is_no_longer_heard_and_keeps_no_row() {
+async fn a_left_group_is_no_longer_heard_and_keeps_no_row() {
     let staged = Staged::new().await;
     let (id, address) = trail_crew(&staged);
     let owner = staged.owner.clone();
-    staged.core.core.leave_channel(id.clone()).await.unwrap();
-    assert_eq!(staged.core.store.channel_by_id(&owner, &id).unwrap(), None);
+    staged.core.core.leave_group(id.clone()).await.unwrap();
+    assert_eq!(staged.core.store.group_by_id(&owner, &id).unwrap(), None);
     assert!(!staged.core.vault.accounts().contains(&id));
     assert_eq!(
         staged
@@ -969,7 +1243,7 @@ async fn a_left_channel_is_no_longer_heard_and_keeps_no_row() {
         .peer_says("Anyone on the ridge?".to_owned(), true)
         .await
         .unwrap();
-    // A direct message after it, so the channel's had its chance.
+    // A direct message after it, so the group's had its chance.
     let speaker = staged_speaker_address();
     staged
         .air
@@ -1054,7 +1328,7 @@ async fn a_staged_node_answers_identify_and_discover() {
 }
 
 #[tokio::test]
-async fn a_channel_member_answers_by_its_hint() {
+async fn a_group_member_answers_by_its_hint() {
     let staged = Staged::new().await;
     let speaker = staged_speaker_address();
     staged.core.clock.advance(1_000);
@@ -1196,6 +1470,49 @@ async fn a_phone_message_reaches_a_peer_and_its_answers_name_each_other() {
         .unwrap();
     assert_eq!(answered.reactions, [Some(MobileReaction::Heart)]);
     assert!(answered.stored.reactions[0].outbound);
+}
+
+/// Frames that went out are sent, though their counters were not saved:
+/// recorded as never sent, the message would be offered again to peers
+/// that have it.
+#[tokio::test]
+async fn a_send_whose_counters_were_not_saved_counts_as_sent() {
+    use super::MobileAppChatRequest;
+    let staged = Staged::new().await;
+    let speaker = staged_speaker_address();
+    staged
+        .core
+        .session()
+        .await
+        .unwrap()
+        .chat_faults()
+        .unwrap()
+        .counters_unsaved
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    staged
+        .core
+        .core
+        .send_chat(
+            speaker.clone(),
+            MobileAppChatRequest::Typed {
+                text: "hello".into(),
+                forward_secret: Some(false),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    until_stored(&staged, &speaker, "the message sent", |message| {
+        message.outbound
+            && matches!(
+                message.delivery_state,
+                Some(
+                    crate::MobileStoredChatDeliveryState::Sent
+                        | crate::MobileStoredChatDeliveryState::Acknowledged
+                )
+            )
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1350,20 +1667,20 @@ fn emergency(staged: &Staged) -> String {
     let id = staged
         .core
         .store
-        .channels(staged.owner.clone())
+        .groups(staged.owner.clone())
         .unwrap()
         .into_iter()
-        .find(|channel| channel.canonical_name.as_deref() == Some("emergency"))
+        .find(|group| group.canonical_name.as_deref() == Some("emergency"))
         .unwrap()
         .id;
-    let key = crate::inspect_channel_name("emergency".to_owned())
+    let key = crate::inspect_group_name("emergency".to_owned())
         .unwrap()
         .key;
-    let address = crate::channel_conversation_address(key).unwrap();
+    let address = crate::group_conversation_address(key).unwrap();
     staged
         .core
         .store
-        .ensure_channel_conversation(staged.owner.clone(), id, address.clone(), NOW_MS)
+        .ensure_group_conversation(staged.owner.clone(), id, address.clone(), NOW_MS)
         .unwrap();
     staged.core.core.certify_emergency().unwrap();
     address
@@ -1452,7 +1769,7 @@ async fn a_repair_asked_on_emergency_keeps_it_another_day() {
 }
 
 #[tokio::test]
-async fn a_lost_channel_message_is_asked_for_and_arrives() {
+async fn a_lost_group_message_is_asked_for_and_arrives() {
     let staged = Staged::new().await;
     staged.reset();
     staged
@@ -1461,14 +1778,14 @@ async fn a_lost_channel_message_is_asked_for_and_arrives() {
         .await
         .unwrap();
     staged
-        .until("the channel's transcript", |changes| {
+        .until("the group's transcript", |changes| {
             changes
                 .transcripts
                 .iter()
                 .any(|address| address.starts_with("ch:"))
         })
         .await;
-    let channel = staged
+    let group = staged
         .seen
         .borrow()
         .transcripts
@@ -1476,17 +1793,17 @@ async fn a_lost_channel_message_is_asked_for_and_arrives() {
         .find(|address| address.starts_with("ch:"))
         .unwrap()
         .clone();
-    let gap = until_stored(&staged, &channel, "the gap", |message| {
+    let gap = until_stored(&staged, &group, "the gap", |message| {
         message.presence == crate::mobile_chat::MobileChatPresence::GapIdle
     })
     .await;
     staged
         .core
         .core
-        .request_missing(channel.clone(), vec![gap.reference])
+        .request_missing(group.clone(), vec![gap.reference])
         .await
         .unwrap();
-    until_stored(&staged, &channel, "the lost message", |message| {
+    until_stored(&staged, &group, "the lost message", |message| {
         message.body == "Lost"
     })
     .await;
@@ -1514,8 +1831,9 @@ async fn the_phone_s_first_message_continues_the_staged_stream() {
         message.outbound && message.body == "Back at the trailhead"
     })
     .await;
-    // The staged messages of ours end at 255; no Sequence Reset between.
-    assert_eq!((sent.wire_id, sent.epoch), (Some(0), Some(0)));
+    // The staged messages of ours end at 255, so this begins the next
+    // generation; no Sequence Reset between.
+    assert_eq!((sent.wire_id, sent.epoch), (Some(0), Some(1)));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while staged.air.peer_reacts("+1".to_owned()).await
         == Err(MobileStagingAirError::NothingToAnswer)
@@ -1537,9 +1855,9 @@ async fn staged_messages_are_answered_edited_and_taken_back() {
     let trail_crew = core
         .state(true)
         .unwrap()
-        .channel_conversations
+        .group_conversations
         .into_iter()
-        .find(|conversation| conversation.channel.name.as_deref() == Some("Trail Crew"))
+        .find(|conversation| conversation.group.name.as_deref() == Some("Trail Crew"))
         .unwrap()
         .conversation_address;
     let direct = stored_messages(&staged, &speaker);

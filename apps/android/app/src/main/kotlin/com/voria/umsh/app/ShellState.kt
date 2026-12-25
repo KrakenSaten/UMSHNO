@@ -20,7 +20,8 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.voria.umsh.R
 import com.voria.umsh.core.UlcpManageCategory
-import com.voria.umsh.features.channels.ChannelKeyText
+import com.voria.umsh.features.groups.GroupKeyText
+import com.voria.umsh.features.peers.nodepicker.NodePickerRequest
 import com.voria.umsh.features.regions.RegionRequest
 import com.voria.umsh.features.regions.RegionsOutcome
 import com.voria.umsh.features.remotemanagement.ManageTarget
@@ -74,8 +75,8 @@ class ShellState(
      * What a page above another handed back (a scanned code, a chosen place
      * or zone), until the page it is for takes it ([takeScan],
      * [takeResult]). Saved with the stacks, so a result handed back just
-     * before process death still reaches its page; a channel invitation's
-     * key stays in this process ([ChannelKeyText]), so that one does not.
+     * before process death still reaches its page; a group invitation's
+     * key stays in this process ([GroupKeyText]), so that one does not.
      */
     var pendingResult by pendingResult
         private set
@@ -133,11 +134,12 @@ class ShellState(
     /**
      * Whether [key] is a page shown on [destination] right now: the top of
      * the selected destination, or its root beside it when [twoPane]. A page
-     * drawn only behind a back preview is not, so it neither marks read nor
+     * drawn only behind a back preview, or beneath a page above the shell
+     * (drawn beside the rail, D23), is not, so it neither marks read nor
      * takes focus (and the keyboard with it).
      */
     fun isShown(destination: Destination, key: UmshKey, twoPane: Boolean): Boolean {
-        if (destination != selected) return false
+        if (destination != selected || appStack.size > 1) return false
         val stack = stacks.getValue(destination)
         return stack.lastOrNull() == key || (twoPane && stack.firstOrNull() == key)
     }
@@ -210,7 +212,7 @@ class ShellState(
     }
 
     /**
-     * Every page on a stack that a place, zone or region list can go back
+     * Every page on a stack that a place, zone, region list or nodes can go back
      * to: a management page by its [resultOrigin], Regions for this place
      * by its picker's origin.
      */
@@ -230,6 +232,7 @@ class ShellState(
     private fun orphaned(key: NavKey, live: Set<String>): Boolean = when (key) {
         is UmshKey.PlacePicker -> key.origin !in live
         is UmshKey.RegionSuggestion -> key.origin !in live
+        is UmshKey.NodePicker -> key.origin !in live
         else -> false
     }
 
@@ -272,6 +275,18 @@ class ShellState(
         closeFrom(appStack, suggestion)
     }
 
+    /** Choose nodes above the shell, for the list [origin]'s page shows; once. */
+    fun openNodePicker(origin: String, use: NodePickerUse, request: NodePickerRequest) = pushOnce(
+        appStack,
+        UmshKey.NodePicker(origin, use, request.chosen.toList(), request.excluded.toList(), request.limit),
+    )
+
+    /** [picker]'s nodes were chosen: it closes, and they wait for the page that opened it. */
+    fun deliverNodes(picker: UmshKey.NodePicker, addresses: List<String>) {
+        pendingResult = PendingResult.Nodes(picker.origin, picker.use, addresses)
+        closeFrom(appStack, picker)
+    }
+
     /** Choose a radio is done: closed, back to whatever opened it. */
     fun closeRadioPicker() {
         appStack.removeAll { it == UmshKey.RadioPicker }
@@ -286,6 +301,13 @@ class ShellState(
         while (appStack.size > 1) appStack.removeAt(appStack.lastIndex)
         selected = Destination.Conversations
         openDetail(Destination.Conversations, UmshKey.Thread(address))
+    }
+
+    /** Message requests: Conversations selected, Requests open above its list, no app-level page over it. */
+    fun openMessageRequests() {
+        while (appStack.size > 1) appStack.removeAt(appStack.lastIndex)
+        selected = Destination.Conversations
+        openDetail(Destination.Conversations, UmshKey.MessageRequests)
     }
 
     /**
@@ -335,6 +357,12 @@ class ShellState(
 
     /** The manual path editor for [address]: above the shell, over whatever stack the Route page is on. */
     fun openManualPath(address: String) = pushOnce(appStack, UmshKey.ManualPath(address))
+
+    /** The PFS session page from [page]: pushed on the stack the page is on (D12), above the shell with it. */
+    fun openPfs(page: UmshKey.PeerPage) {
+        val key = UmshKey.PfsSession(page.address, page.destination)
+        pushOnce(page.destination?.let(stacks::getValue) ?: appStack, key)
+    }
 
     /** Neighbors from [page]: pushed on the stack the page is on (D12), above the shell with it. */
     fun openNeighbors(page: UmshKey.PeerPage) {
@@ -410,8 +438,8 @@ class ShellState(
     /**
      * The setup flow let its device go, or holds none (a key restored after
      * process death): every page naming [ManageTarget.Setup] closes, with
-     * whatever is above it, and so does Regions for this place over the
-     * form. The flow itself stays.
+     * whatever is above it, and so do Regions for this place and a node
+     * picker over the form. The flow itself stays.
      */
     fun closeSetupPages() {
         val stale = { key: NavKey ->
@@ -423,6 +451,7 @@ class ShellState(
                 is UmshKey.ManageTimeZones -> key.target == ManageTarget.Setup
                 is UmshKey.ManageMeshCore -> key.target == ManageTarget.Setup
                 is UmshKey.RegionSuggestion -> key.origin == SETUP_FORM_ORIGIN
+                is UmshKey.NodePicker -> key.origin == SETUP_FORM_ORIGIN
                 else -> false
             }
         }
@@ -444,6 +473,15 @@ class ShellState(
 
     /** Add peer on [destination]'s stack, as its list's one detail page (D11 for Conversations). */
     fun openAddPeer(destination: Destination) = openDetail(destination, UmshKey.AddPeer(destination))
+
+    /**
+     * Enter address over [addPeer], prefilled with [prefill] (a scanned
+     * link, previewed at once) or empty. Add peer's exits close both
+     * ([leaveAddPeerForPage] and the rest), since they close Add peer and
+     * whatever is above it.
+     */
+    fun openEnterAddress(addPeer: UmshKey.AddPeer, prefill: String?) =
+        push(addPeer.destination, UmshKey.EnterAddress(addPeer.destination, prefill?.let(GroupKeyText::seal)))
 
     /**
      * Add peer is done with a node: [address]'s page takes its place on the
@@ -485,26 +523,27 @@ class ShellState(
 
     /**
      * The shown destination's pages follow Add peer's exchange
-     * (`nearby-exchange.svg`): an attempt under way pushes the exchange page
-     * over Add peer; one that is over (left, declined, closed, or never
-     * there, as after process death) closes it; contacts crossed replace
-     * Add peer and the exchange with the new peer's page (board 6), so Back
-     * leads to the list, not to the code. The exchange is open only while
-     * Add peer or the exchange is the shown top page, so other stacks never
-     * need following until they are shown, nor this one while an app-level
-     * page is over the shell.
+     * (`nearby-exchange.svg`): codes to compare push the code page over
+     * Add peer; anything else (back to the radar, ended, closed, or never
+     * there, as after process death) closes it, so an ending shows its
+     * notice on the radar; contacts crossed replace Add peer and the code
+     * page with the new peer's page (board 6), so Back leads to the list,
+     * not to the code. The exchange is open only while Add peer or the code
+     * page is the shown top page, so other stacks never need following
+     * until they are shown, nor this one while an app-level page is over
+     * the shell.
      */
     fun followMeet(step: MeetStep) {
         if (appStack.size > 1) return
         val stack = currentStack
         when (val top = stack.lastOrNull()) {
             is UmshKey.AddPeer -> when (step) {
-                MeetStep.UnderWay -> pushOnce(stack, UmshKey.Exchange(top.destination))
+                MeetStep.Comparing -> pushOnce(stack, UmshKey.Exchange(top.destination))
                 is MeetStep.Exchanged -> leaveAddPeerForPage(top, step.peerAddress)
                 MeetStep.None -> Unit
             }
             is UmshKey.Exchange -> when (step) {
-                MeetStep.UnderWay -> Unit
+                MeetStep.Comparing -> Unit
                 is MeetStep.Exchanged -> leaveAddPeerForPage(UmshKey.AddPeer(top.destination), step.peerAddress)
                 MeetStep.None -> stack.removeAt(stack.lastIndex)
             }
@@ -618,6 +657,14 @@ class ShellState(
         while (stack.size > index) stack.removeAt(stack.lastIndex)
     }
 
+    /** Close [thread] and whatever is above it: the request is gone, accepted or deleted, here or anywhere. */
+    fun closeRequestThread(thread: UmshKey.RequestThread) {
+        val stack = stacks.getValue(Destination.Conversations)
+        val index = stack.indexOf(thread)
+        if (index < 1) return
+        while (stack.size > index) stack.removeAt(stack.lastIndex)
+    }
+
     /**
      * Open [key] as the destination's one detail page: what a list row
      * does. Beside a list it replaces the page shown, rather than stacking.
@@ -656,40 +703,40 @@ class ShellState(
     }
 
     /**
-     * Close every channel page whose channel is not among [joined] (this
-     * phone's joined channels' IDs), with whatever is above it: the channel
+     * Close every group page whose group is not among [joined] (this
+     * phone's joined groups' record IDs), with whatever is above it: the group
      * was left here or anywhere else, or erased.
      */
-    fun closeChannelPagesNotIn(joined: Set<String>) {
-        val gone = { key: NavKey -> key is UmshKey.ChannelPage && key.id !in joined }
+    fun closeGroupPagesNotIn(joined: Set<String>) {
+        val gone = { key: NavKey -> key is UmshKey.GroupPage && key.id !in joined }
         (stacks.values + listOf(appStack)).forEach { stack ->
             val index = stack.indexOfFirst(gone)
             if (index >= 1) while (stack.size > index) stack.removeAt(stack.lastIndex)
         }
     }
 
-    /** Settings › Channels, as the Settings list's one detail page. */
-    fun openChannels() = openDetail(Destination.Settings, UmshKey.Channels)
+    /** Settings › Groups, as the Settings list's one detail page. */
+    fun openGroups() = openDetail(Destination.Settings, UmshKey.Groups)
 
-    /** A channel's page, above Channels in Settings; once. */
-    fun openChannelPage(id: String) {
+    /** A group's page, above Groups in Settings; once. */
+    fun openGroupPage(id: String) {
         val stack = stacks.getValue(Destination.Settings)
-        if (UmshKey.Channels !in stack) openChannels()
-        pushOnce(stack, UmshKey.ChannelPage(id))
+        if (UmshKey.Groups !in stack) openGroups()
+        pushOnce(stack, UmshKey.GroupPage(id))
     }
 
-    /** A channel conversation's Conversation info, above its thread on Conversations; once. */
+    /** A group conversation's Conversation info, above its thread on Conversations; once. */
     fun openConversationInfo(address: String) = push(Destination.Conversations, UmshKey.ConversationInfo(address))
 
-    /** A channel's page from Conversation info's header: on the Conversations stack, above it; once. */
-    fun openChannelPageFromInfo(id: String) = push(Destination.Conversations, UmshKey.ChannelPage(id, Destination.Conversations))
+    /** A group's page from Conversation info's header: on the Conversations stack, above it; once. */
+    fun openGroupPageFromInfo(id: String) = push(Destination.Conversations, UmshKey.GroupPage(id, Destination.Conversations))
 
     /**
-     * The channel page's Conversation: back to the thread beneath it when
+     * The group page's Conversation: back to the thread beneath it when
      * [page] is on Conversations above that conversation's thread, else
      * [conversation] opened on Conversations.
      */
-    fun openConversationFrom(page: UmshKey.ChannelPage, conversation: String) {
+    fun openConversationFrom(page: UmshKey.GroupPage, conversation: String) {
         val stack = stacks.getValue(page.destination)
         val thread = stack.indexOf(UmshKey.Thread(conversation))
         if (page.destination == Destination.Conversations && thread >= 1 && thread < stack.lastIndexOf(page)) {
@@ -700,40 +747,40 @@ class ShellState(
         openConversation(conversation)
     }
 
-    /** Join channel above the shell ([UmshKey.ChannelJoin]); once. */
-    fun openChannelJoin(input: String? = null, forChat: Boolean = false) =
-        pushOnce(appStack, UmshKey.ChannelJoin(input?.let(ChannelKeyText::seal), forChat))
+    /** Join group above the shell ([UmshKey.GroupJoin]); once. */
+    fun openGroupJoin(input: String? = null, forChat: Boolean = false) =
+        pushOnce(appStack, UmshKey.GroupJoin(input?.let(GroupKeyText::seal), forChat))
 
-    /** New private channel above the shell; once. */
-    fun openChannelCreate() = pushOnce(appStack, UmshKey.ChannelCreate)
+    /** New private group above the shell; once. */
+    fun openGroupCreate() = pushOnce(appStack, UmshKey.GroupCreate)
 
     /**
-     * An opened channel link (product-structure, "Deep links" 1): Settings
-     * selected at Channels, and Join channel over it with the link filled
+     * An opened group link (product-structure, "Deep links" 1): Settings
+     * selected at Groups, and Join group over it with the link filled
      * in, in place of any page above the shell. Each opening is a new
      * page, even of the link already shown: one the user edited is not kept.
      */
-    fun openChannelLink(uri: String) {
-        val opening = appStack.maxOf { (it as? UmshKey.ChannelJoin)?.opening ?: 0L } + 1
+    fun openGroupLink(uri: String) {
+        val opening = appStack.maxOf { (it as? UmshKey.GroupJoin)?.opening ?: 0L } + 1
         while (appStack.size > 1) appStack.removeAt(appStack.lastIndex)
         selected = Destination.Settings
-        openChannels()
-        appStack.add(UmshKey.ChannelJoin(ChannelKeyText.seal(uri), opening = opening))
+        openGroups()
+        appStack.add(UmshKey.GroupJoin(GroupKeyText.seal(uri), opening = opening))
     }
 
-    /** New private channel made [id]: the dialog closes on its page, where Share holds the invitation (board 4). */
-    fun leaveChannelCreate(id: String) {
-        appStack.removeAll { it == UmshKey.ChannelCreate }
+    /** New private group made [id]: the dialog closes on its page, where Share holds the invitation (board 4). */
+    fun leaveGroupCreate(id: String) {
+        appStack.removeAll { it == UmshKey.GroupCreate }
         selected = Destination.Settings
-        openChannelPage(id)
+        openGroupPage(id)
     }
 
     /**
-     * [join] is done: it closes, and when the join opened the channel's
-     * conversation ([conversation]: New channel chat's), that opens on
-     * Conversations; otherwise the page beneath (Channels) shows the channel.
+     * [join] is done: it closes, and when the join opened the group's
+     * conversation ([conversation]: New group chat's), that opens on
+     * Conversations; otherwise the page beneath (Groups) shows the group.
      */
-    fun leaveChannelJoin(join: UmshKey.ChannelJoin, conversation: String?) {
+    fun leaveGroupJoin(join: UmshKey.GroupJoin, conversation: String?) {
         appStack.removeAll { it == join }
         if (conversation != null) openConversation(conversation)
     }
@@ -776,13 +823,13 @@ fun rememberShellState(): ShellState {
 
 /**
  * A waiting result as strings, for the saved state: its kind, then its
- * fields. A scan holding a channel key is gone after process death.
+ * fields. A scan holding a group key is gone after process death.
  */
 private val PendingResultSaver: Saver<PendingResult?, Any> = Saver(
     save = { result ->
         when (result) {
             null -> null
-            is PendingResult.Scan -> arrayListOf(SCAN, result.target.name, result.destination.name, ChannelKeyText.seal(result.text))
+            is PendingResult.Scan -> arrayListOf(SCAN, result.target.name, result.destination.name, GroupKeyText.seal(result.text))
             is PendingResult.Place -> arrayListOf(
                 PLACE,
                 result.origin,
@@ -792,13 +839,14 @@ private val PendingResultSaver: Saver<PendingResult?, Any> = Saver(
             )
             is PendingResult.Zone -> arrayListOf(ZONE, result.origin, result.rule)
             is PendingResult.Regions -> arrayListOf(REGIONS, result.origin, Json.encodeToString(RegionsOutcome.serializer(), result.outcome))
+            is PendingResult.Nodes -> arrayListOf(NODES, result.origin, result.use.name).apply { addAll(result.addresses) }
         }
     },
     restore = { saved ->
         @Suppress("UNCHECKED_CAST")
         val parts = saved as List<String>
         when (parts.first()) {
-            SCAN -> ChannelKeyText.open(parts[3])?.let { text ->
+            SCAN -> GroupKeyText.open(parts[3])?.let { text ->
                 PendingResult.Scan(ScanTarget.valueOf(parts[1]), Destination.valueOf(parts[2]), text)
             }
             PLACE -> PendingResult.Place(parts[1], parts[2].toDouble(), parts[3].toDouble(), parts[4].toIntOrNull())
@@ -806,6 +854,7 @@ private val PendingResultSaver: Saver<PendingResult?, Any> = Saver(
             REGIONS -> runCatching { Json.decodeFromString(RegionsOutcome.serializer(), parts[2]) }.getOrNull()?.let {
                 PendingResult.Regions(parts[1], it)
             }
+            NODES -> NodePickerUse.entries.firstOrNull { it.name == parts[2] }?.let { PendingResult.Nodes(parts[1], it, parts.drop(3)) }
             else -> null
         }
     },
@@ -815,6 +864,7 @@ private const val SCAN = "scan"
 private const val PLACE = "place"
 private const val ZONE = "zone"
 private const val REGIONS = "regions"
+private const val NODES = "nodes"
 
 /**
  * Where a management page's results go back to: the page itself, by its
@@ -824,7 +874,7 @@ private const val REGIONS = "regions"
 val UmshKey.ManageCategory.resultOrigin: String
     get() = "manage/${destination?.name ?: "app"}/${target.originKey}/${category.name}"
 
-/** Where Regions for this place hands its list back to the setup flow's form. */
+/** Where Regions for this place and a node picker hand back to the setup flow's form. */
 const val SETUP_FORM_ORIGIN = "setup/form"
 
 private val ManageTarget.originKey: String
