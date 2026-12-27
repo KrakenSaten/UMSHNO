@@ -1,5 +1,5 @@
 [versions]
-agp = "9.5.1"
+agp = "9.5.3"
 # AGP 9 compiles Kotlin itself and depends on an older Kotlin Gradle plugin;
 # the root build script's classpath raises it to this. The Compose compiler
 # and serialization plugins ride the same version.
