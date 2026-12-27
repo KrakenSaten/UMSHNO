@@ -43,7 +43,7 @@ androidxTestExtJunit = "1.3.0"
 # maplibre-compose, which is pre-1.0 on its own pre-1.0 native binding and
 # brings a second Compose toolchain. `libmaplibre.so` is 16 KB page aligned
 # from 11.5 on; CI's alignment job checks it with every other `.so`.
-maplibre = "13.7.1"
+maplibre = "13.8.1"
 # MapLibre's own network client (a runtime dependency of the SDK); named
 # here so `MapNetwork` can build the client it hands MapLibre.
 okhttp = "4.12.0"
