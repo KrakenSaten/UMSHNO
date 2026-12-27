@@ -922,7 +922,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[cfg(feature = "software-crypto")]
 pub mod software {
-    use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+    use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
     use curve25519_dalek::{
         edwards::{CompressedEdwardsY, EdwardsPoint},
         montgomery::MontgomeryPoint,
@@ -939,11 +939,11 @@ pub mod software {
 
     impl AesCipher for SoftwareAesCipher {
         fn encrypt_block(&self, block: &mut [u8; 16]) {
-            self.0.encrypt_block(GenericArray::from_mut_slice(block));
+            self.0.encrypt_block(block.into());
         }
 
         fn decrypt_block(&self, block: &mut [u8; 16]) {
-            self.0.decrypt_block(GenericArray::from_mut_slice(block));
+            self.0.decrypt_block(block.into());
         }
     }
 
@@ -951,7 +951,7 @@ pub mod software {
         type Cipher = SoftwareAesCipher;
 
         fn new_cipher(&self, key: &[u8; 32]) -> Self::Cipher {
-            SoftwareAesCipher(aes::Aes256::new(GenericArray::from_slice(key)))
+            SoftwareAesCipher(aes::Aes256::new(key.into()))
         }
     }
 
@@ -1412,28 +1412,20 @@ mod tests {
     impl Aes128TestCipher {
         fn new(key: &[u8; 16]) -> Self {
             use aes::cipher::KeyInit;
-            Self(aes::Aes128::new(
-                aes::cipher::generic_array::GenericArray::from_slice(key),
-            ))
+            Self(aes::Aes128::new(key.into()))
         }
     }
 
     #[cfg(feature = "software-crypto")]
     impl AesCipher for Aes128TestCipher {
         fn encrypt_block(&self, block: &mut [u8; 16]) {
-            use aes::cipher::BlockEncrypt;
-            self.0
-                .encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
-                    block,
-                ));
+            use aes::cipher::BlockCipherEncrypt;
+            self.0.encrypt_block(block.into());
         }
 
         fn decrypt_block(&self, block: &mut [u8; 16]) {
-            use aes::cipher::BlockDecrypt;
-            self.0
-                .decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
-                    block,
-                ));
+            use aes::cipher::BlockCipherDecrypt;
+            self.0.decrypt_block(block.into());
         }
     }
 
