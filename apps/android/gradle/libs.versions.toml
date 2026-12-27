@@ -3,7 +3,7 @@ agp = "9.5.1"
 # AGP 9 compiles Kotlin itself and depends on an older Kotlin Gradle plugin;
 # the root build script's classpath raises it to this. The Compose compiler
 # and serialization plugins ride the same version.
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 # 16 KB page alignment: the NDK aligns by default from r28.
 ndk = "28.2.13676358"
 compileSdk = "37"
