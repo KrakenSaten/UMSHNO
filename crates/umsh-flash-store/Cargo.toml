@@ -17,7 +17,7 @@ repository.workspace = true
 
 [dependencies]
 umsh-hal = { path = "../umsh-hal", default-features = false, features = ["embassy"] }
-embassy-sync = { version = "0.8", default-features = false }
+embassy-sync = { version = "0.9", default-features = false }
 sequential-storage = { version = "7.2", default-features = false, features = ["heapless"] }
 embedded-storage-async = "0.4"
 heapless = { workspace = true }

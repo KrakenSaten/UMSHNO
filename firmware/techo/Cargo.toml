@@ -156,7 +156,7 @@ heapless09 = { package = "heapless", version = "0.9", default-features = false }
 # Ungated (host-buildable) so the crate parses on the developer's host;
 # the target firmware module uses them. Versions match embassy-nrf 0.11.
 embassy-futures = { version = "0.1", default-features = false }
-embassy-sync = { version = "0.8", default-features = false }
+embassy-sync = { version = "0.9", default-features = false }
 # Optional (ble-debug only) logging facade so foreign crates' `log`
 # records can be captured and forwarded to the USB-serial debug channel.
 log = { version = "0.4", default-features = false, optional = true }

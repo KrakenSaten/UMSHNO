@@ -102,7 +102,7 @@ heapless = { version = "0.8", default-features = false }
 heapless09 = { package = "heapless", version = "0.9", default-features = false }
 # Ungated (host-buildable) because the shared radio_mux module uses them.
 embassy-futures = { version = "0.1", default-features = false }
-embassy-sync = { version = "0.8", default-features = false }
+embassy-sync = { version = "0.9", default-features = false }
 # Optional (ble-debug only) logging facade so foreign crates' `log`
 # records can be captured and forwarded to the USB-serial debug channel.
 log = { version = "0.4", default-features = false, optional = true }

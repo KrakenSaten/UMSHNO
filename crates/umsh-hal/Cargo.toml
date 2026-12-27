@@ -15,7 +15,7 @@ embassy = ["dep:embassy-time", "dep:embassy-sync"]
 
 [dependencies]
 embassy-time = { version = "0.5", optional = true, default-features = false }
-embassy-sync = { version = "0.8", optional = true, default-features = false }
+embassy-sync = { version = "0.9", optional = true, default-features = false }
 
 [dev-dependencies]
 jiff = "0.2.38"

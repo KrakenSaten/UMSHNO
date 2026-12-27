@@ -51,7 +51,7 @@ umsh-ux-display-tracker = { path = "../../crates/umsh-ux-display-tracker", optio
 heapless = "0.9"
 # The group the device transmits on, and the node's frame counters.
 umsh = { path = "../../umsh", default-features = false, features = ["std", "software-crypto", "tokio-support"] }
-embassy-sync = "0.8"
+embassy-sync = "0.9"
 # The runtime keeps its time on embassy-time; this binary is its driver
 # (`board::time`), so `embassy-time/std` is never enabled for anyone else.
 embassy-time = "0.5"

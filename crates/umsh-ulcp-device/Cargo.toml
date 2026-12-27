@@ -54,7 +54,7 @@ umsh-core = { path = "../umsh-core", default-features = false, features = ["regi
 umsh-crypto = { path = "../umsh-crypto", default-features = false }
 umsh-hal = { path = "../umsh-hal", default-features = false }
 umsh-text = { path = "../umsh-text", default-features = false }
-embassy-sync = { version = "0.8", default-features = false }
+embassy-sync = { version = "0.9", default-features = false }
 heapless.workspace = true
 sha2 = { workspace = true, optional = true }
 

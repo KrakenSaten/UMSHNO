@@ -70,7 +70,7 @@ umsh-ulcp-admin = { path = "../umsh-ulcp-admin", optional = true }
 umsh-node = { path = "../umsh-node", default-features = false, optional = true }
 umsh-mac = { path = "../umsh-mac", default-features = false, optional = true }
 umsh-uri = { path = "../umsh-uri", default-features = false, features = ["alloc"], optional = true }
-embassy-sync = { version = "0.8", default-features = false, optional = true }
+embassy-sync = { version = "0.9", default-features = false, optional = true }
 embassy-futures = { version = "0.1", default-features = false, optional = true }
 umsh-crypto = { path = "../umsh-crypto", default-features = false, optional = true }
 sequential-storage = { version = "7.2", default-features = false, features = ["alloc"], optional = true }

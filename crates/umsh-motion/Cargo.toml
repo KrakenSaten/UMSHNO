@@ -10,7 +10,7 @@ repository.workspace = true
 service = ["dep:embassy-sync"]
 
 [dependencies]
-embassy-sync = { version = "0.8", optional = true }
+embassy-sync = { version = "0.9", optional = true }
 
 [dev-dependencies]
 critical-section = { version = "1", features = ["std"] }
