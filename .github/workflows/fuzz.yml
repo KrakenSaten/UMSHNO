@@ -39,7 +39,7 @@ jobs:
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install
@@ -63,7 +63,7 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.list.outputs.targets) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install

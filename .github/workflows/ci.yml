@@ -50,7 +50,7 @@ jobs:
       android_app: ${{ steps.select.outputs.android_app }}
       regions: ${{ steps.select.outputs.regions }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -73,7 +73,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -193,7 +193,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install mdbook
         uses: peaceiris/actions-mdbook@v2
@@ -211,7 +211,7 @@ jobs:
     if: needs.changes.outputs.dissector == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # run_tests.lua needs Lua 5.3+ and stubs the Wireshark API, so no
       # Wireshark install is required. The crypto section self-skips when
@@ -246,7 +246,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -265,7 +265,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install
@@ -292,7 +292,7 @@ jobs:
     if: needs.changes.outputs.regions == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -358,7 +358,7 @@ jobs:
           - board: thinknode-m6
             make_target: build-thinknode-m6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -400,7 +400,7 @@ jobs:
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -498,7 +498,7 @@ jobs:
     if: needs.changes.outputs.android_core == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -543,7 +543,7 @@ jobs:
     if: needs.changes.outputs.android_app == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -621,7 +621,7 @@ jobs:
             build-tdeck-keyboard,
           ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The UMSHNO engine of RIFT's dual-mesh T-Deck links RIFT 2's interface
       # from the pinned RIFT revision, and its target writes the app image
