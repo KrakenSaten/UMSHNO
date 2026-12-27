@@ -46,7 +46,7 @@ androidxTestExtJunit = "1.3.0"
 maplibre = "13.8.1"
 # MapLibre's own network client (a runtime dependency of the SDK); named
 # here so `MapNetwork` can build the client it hands MapLibre.
-okhttp = "4.12.0"
+okhttp = "5.5.1"
 # Drives the system dialogs (companion device, pairing) in the gated Bluetooth runs.
 uiautomator = "2.4.1"
 
