@@ -40,4 +40,4 @@ umsh-core = { path = "../umsh-core", default-features = false }
 # Host-test cross-check that the construction is byte-for-byte RFC 5297
 # AEAD_AES_SIV_CMAC_512. Not usable as the runtime implementation: it
 # requires alloc and has no truncated-tag support.
-aes-siv = "0.7"
+aes-siv = "0.8"
