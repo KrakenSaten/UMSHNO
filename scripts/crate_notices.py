@@ -143,7 +143,7 @@ def notices(build):
     for directory, arguments in build.trees:
         for name, _, source, license in linked(build, directory, arguments):
             # A path source is this repository's own.
-            if source.startswith("/"):
+            if Path(source).is_absolute():
                 continue
             license = license or LICENSE_FILES.get(name)
             if not license:
@@ -160,13 +160,14 @@ def notices(build):
 RULE = "=" * 79
 
 # Of a choice, the license a crate is used under: the first whose text it ships.
-PREFERRED = ("MIT", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "MPL-2.0")
+PREFERRED = ("MIT", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "MPL-2.0", "Zlib")
 
 # A license's own text, and the words that show a file is it.
 TEXT_FILES = {
     "MIT": (re.compile(r"(?i)^licen[cs]e(-mit)?(\.(md|txt))?$"), "Permission is hereby granted"),
     "BSD-2-Clause": (re.compile(r"(?i)^licen[cs]e(-bsd)?(\.(md|txt))?$"), "Redistribution and use"),
     "BSD-3-Clause": (re.compile(r"(?i)^licen[cs]e(-bsd)?(\.(md|txt))?$"), "Redistribution and use"),
+    "Zlib": (re.compile(r"(?i)^licen[cs]e(-zlib)?(\.(md|txt))?$"), "This software is provided 'as-is'"),
 }
 
 APACHE_NOTE = "Used under the Apache License, Version 2.0, reproduced in the notices above."
@@ -224,7 +225,7 @@ def texts(build):
     for directory, arguments in build.trees:
         index = packages(directory, build.target)
         for name, version, source, license in linked(build, directory, arguments):
-            if source.startswith("/"):
+            if Path(source).is_absolute():
                 continue
             license = license or LICENSE_FILES.get(name)
             if not license:

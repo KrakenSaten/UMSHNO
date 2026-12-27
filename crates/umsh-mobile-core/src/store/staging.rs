@@ -230,7 +230,7 @@ impl MobileAppStore {
                         message.handle,
                         torn.body,
                         torn.present,
-                        message.pieces.len(),
+                        message.pieces.len() as i64,
                         torn.finalized,
                         gaps::column(&torn.gaps),
                     ],
