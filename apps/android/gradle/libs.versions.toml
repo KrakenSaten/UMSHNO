@@ -48,7 +48,7 @@ maplibre = "13.7.1"
 # here so `MapNetwork` can build the client it hands MapLibre.
 okhttp = "4.12.0"
 # Drives the system dialogs (companion device, pairing) in the gated Bluetooth runs.
-uiautomator = "2.3.0"
+uiautomator = "2.4.1"
 
 [libraries]
 kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
