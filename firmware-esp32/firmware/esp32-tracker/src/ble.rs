@@ -1595,7 +1595,7 @@ async fn gatt_connection<C: Controller, P: PacketPool>(
                                 // connection failed to deliver what it
                                 // exists to deliver, so the session ends
                                 // with it (spec §Sessions).
-                                Err(()) => {
+                                Err(_) => {
                                     debug_log(format_args!(
                                         "gatt frame-in complete staging=FAILED len={}; disconnecting",
                                         frame.len()

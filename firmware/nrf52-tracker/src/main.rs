@@ -3542,7 +3542,7 @@ mod firmware {
                                         ));
                                         (InEvent::Frame(Transport::Ble, value), None)
                                     }
-                                    Err(()) => {
+                                    Err(_) => {
                                         debug_log(format_args!(
                                             "gatt frame-in complete staging=FAILED len={}; disconnecting",
                                             frame.len()
