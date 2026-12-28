@@ -32,7 +32,7 @@ screen = ["dep:embedded-graphics", "dep:heapless", "dep:umsh-grapheme", "dep:u8g
 [dependencies]
 umsh-ux-tracker = { path = "../umsh-ux-tracker" }
 embedded-graphics = { version = "0.8", default-features = false, optional = true }
-heapless = { version = "0.8", default-features = false, optional = true }
+heapless = { version = "0.9", default-features = false, optional = true }
 umsh-grapheme = { path = "../umsh-grapheme", optional = true }
 # Proportional faces. Each board links only the ones its `screen::Layout`
 # reaches, so the faces are chosen per panel rather than per crate.

@@ -18,7 +18,7 @@ pub mod fragment;
 pub mod repair;
 pub mod sequence;
 
-use heapless::{Deque, FnvIndexMap};
+use heapless::{Deque, index_map::FnvIndexMap};
 use umsh_core::PublicKey;
 
 use crate::ParseError;
