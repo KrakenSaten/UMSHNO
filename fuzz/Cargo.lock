@@ -1450,7 +1450,7 @@ dependencies = [
  "ed25519-dalek",
  "embedded-io-async",
  "embedded-tls",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_core 0.6.4",
  "sha2",
  "signature",
@@ -1473,7 +1473,7 @@ dependencies = [
  "aes 0.9.4",
  "curve25519-dalek",
  "ed25519-dalek",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_core 0.6.4",
  "sha2",
  "umsh-core",
@@ -1538,7 +1538,7 @@ version = "0.1.0"
 name = "umsh-lan-bearer"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "socket2",
  "tokio",
  "umsh-core",
@@ -1551,7 +1551,7 @@ version = "0.1.0"
 dependencies = [
  "embedded-hal-async",
  "hamaddr",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand",
  "umsh-core",
  "umsh-crypto",
@@ -1563,7 +1563,7 @@ dependencies = [
 name = "umsh-meshcore-forwarder"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-crypto",
  "umsh-hal",
@@ -1604,7 +1604,7 @@ name = "umsh-node"
 version = "0.1.0"
 dependencies = [
  "bitflags",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-crypto",
  "umsh-hal",
@@ -1641,7 +1641,7 @@ dependencies = [
 name = "umsh-text"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-grapheme",
  "umsh-mac",
@@ -1665,7 +1665,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "embassy-sync",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sha2",
  "umsh-core",
  "umsh-crypto",
