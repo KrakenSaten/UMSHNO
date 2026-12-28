@@ -10,7 +10,7 @@
 #   scripts/ios/export-localizations.sh [output-dir] [language...]
 #
 # The default output is target/ios-localizations, in English only, which is
-# the check CI runs: extraction failing is how a broken catalog shows up.
+# enough for a check: extraction failing is how a broken catalog shows up.
 # Send the .xcloc files to translators; bring them back with
 #   xcodebuild -importLocalizations -project apps/ios/UMSH.xcodeproj \
 #       -localizationPath <file>.xcloc
