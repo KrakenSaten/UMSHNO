@@ -56,7 +56,7 @@ pub const MAX_KEY_LEN: usize = 64;
 pub const SCRATCH_LEN: usize = 512;
 
 /// Heapless `Vec` used as the in-memory key representation, with the
-/// `sequential-storage` `Key` impl provided by the `heapless` feature.
+/// `sequential-storage` `Key` impl provided by the `heapless-09` feature.
 type StoreKey = Vec<u8, MAX_KEY_LEN>;
 
 /// Errors surfaced by this module, generic over the flash driver's own

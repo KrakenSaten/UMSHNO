@@ -289,13 +289,13 @@ struct UlcpService {
         write_without_response,
         permissions(write = encrypted)
     )]
-    frame_in: heapless09::Vec<u8, BLE_VALUE_MAX>,
+    frame_in: heapless::Vec<u8, BLE_VALUE_MAX>,
     #[characteristic(
         uuid = "21eb6b15-0003-4ccf-92e4-a079171bec97",
         notify,
         permissions(cccd = encrypted)
     )]
-    frame_out: heapless09::Vec<u8, BLE_VALUE_MAX>,
+    frame_out: heapless::Vec<u8, BLE_VALUE_MAX>,
 }
 
 type BleStoreMutex = Mutex<CriticalSectionRawMutex, BleStore>;
@@ -305,7 +305,7 @@ static BOOT_SETTINGS_READY: Watch<CriticalSectionRawMutex, (), 1> = Watch::new()
 static DEVICE_NAME_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// GAP's own bound on the Device Name value, shorter than the ULCP limit.
-type GapDeviceName = heapless09::Vec<u8, { gap::DEVICE_NAME_MAX_LENGTH }>;
+type GapDeviceName = heapless::Vec<u8, { gap::DEVICE_NAME_MAX_LENGTH }>;
 
 /// A link-level signal the connection loop reacts to, other than a GATT
 /// event or an outbound frame.
@@ -971,8 +971,8 @@ async fn pairing_config_task<C: Controller, P: PacketPool>(
                 debug_log(format_args!("security wipe requested"));
                 let wiped = wipe_ble_security(store, reply_over_ble).await;
                 if wiped {
-                    let mut identities: heapless09::Vec<Identity, { store::MAX_BONDS }> =
-                        heapless09::Vec::new();
+                    let mut identities: heapless::Vec<Identity, { store::MAX_BONDS }> =
+                        heapless::Vec::new();
                     stack.with_bond_information(|bonds| {
                         for bond in bonds {
                             let _ = identities.push(bond.identity);
@@ -1117,7 +1117,7 @@ async fn send_ble_frame(
     );
     let mut segments = segments.peekable();
     while let Some(segment) = segments.next() {
-        let mut value: heapless09::Vec<u8, BLE_VALUE_MAX> = heapless09::Vec::new();
+        let mut value: heapless::Vec<u8, BLE_VALUE_MAX> = heapless::Vec::new();
         value
             .push(segment.header())
             .map_err(|_| trouble_host::Error::InsufficientSpace)?;
@@ -1528,7 +1528,7 @@ async fn gatt_connection<C: Controller, P: PacketPool>(
                 } else {
                     !protected
                 };
-                let mut inbound: heapless09::Vec<u8, BLE_VALUE_MAX> = heapless09::Vec::new();
+                let mut inbound: heapless::Vec<u8, BLE_VALUE_MAX> = heapless::Vec::new();
                 if frame_in {
                     if let GattEvent::Write(write) = &event {
                         write.with_data(|_, data| {
