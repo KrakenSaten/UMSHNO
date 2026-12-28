@@ -752,7 +752,7 @@ ios-mobile-core:
 
 # Bring the string catalogs up to date with the code, with no need to open
 # Xcode. Run it after changing any text in the app, and commit the catalogs
-# with the change; CI fails on one that is out of date. The core is built only
+# with the change; CI does not build iOS to catch a stale one. The core is built only
 # if it never was, since the strings come from the Swift sources.
 ios-strings:
 	@test -d packages/UMSHMobileCore/Artifacts/UMSHMobileCoreFFI.xcframework || \

@@ -437,11 +437,11 @@ fn radio_profile() -> &'static umsh_radio_loraphy::RadioProfile {
 /// identity address is built from—so factory-fresh radios are
 /// tellable apart in scan lists and on multi-board benches.
 fn default_device_name() -> &'static str {
-    static NAME: OnceLock<heapless09::String<24>> = OnceLock::new();
+    static NAME: OnceLock<heapless::String<24>> = OnceLock::new();
     NAME.get_or_init(|| {
         let mac = base_mac_bytes();
         let suffix = u16::from_be_bytes([mac[4], mac[5]]);
-        let mut name = heapless09::String::new();
+        let mut name = heapless::String::new();
         let _ = write!(name, "{DEFAULT_DEVICE_NAME} {suffix:04X}");
         name
     })

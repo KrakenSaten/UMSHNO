@@ -58,6 +58,10 @@ Importing upstream work:
    `git log upstream/main..HEAD` stays an accurate list of UMSHNO divergence.
 3. Cherry-pick only when a single upstream fix is needed ahead of a full sync.
 4. Run the checks for the areas the sync touched, then merge the sync branch by pull request.
+   CI does not build iOS. When the sync touches `apps/ios/`, `packages/`, or
+   `crates/umsh-mobile-core/`, run `make ios-mobile-core` on a Mac, confirm that it leaves the
+   committed Swift bindings unchanged, and run the `scripts/ios/verify-*.sh` scripts and the
+   `UMSH` scheme's tests in Xcode.
 
 Work worth sending back to UMSH (bug fixes, security fixes, board support) goes as a pull
 request branched from `upstream/main`, so it carries no UMSHNO branding. The old fork,

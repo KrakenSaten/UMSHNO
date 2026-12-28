@@ -64,18 +64,6 @@ COMPONENTS: dict[str, list[str]] = {
     # ESP32 firmware on a pull request only when its own tree changes; the
     # full matrix runs on dispatch, tags, and the weekly schedule.
     "esp32": ["firmware-esp32/*", "scripts/check_xtensa_stack.py", ".gitmodules"],
-    # The Rust mobile core, built for iOS and tested on the host there.
-    "ios": [
-        "Cargo.toml",
-        "Cargo.lock",
-        "crates/*",
-        "umsh/*",
-        "packages/*",
-        "apps/ios/*",
-        "scripts/ios/*",
-        "tools/uniffi-bindgen/*",
-        "docs/hardware/boards.json",
-    ],
     # The Rust mobile core cross-built for Android.
     "android_core": ["Cargo.toml", "Cargo.lock", "crates/*", "umsh/*"],
     # Upstream's Android application, kept building but not maintained.

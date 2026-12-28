@@ -49,7 +49,8 @@ pub async fn update(stack: Stack<'static>, settings: &Settings, linked: bool) {
             }),
             Method::Auto => {
                 let mut dhcp = embassy_net::DhcpConfig::default();
-                dhcp.hostname = Some(settings.hostname.clone());
+                // embassy-net's own heapless version, at the same capacity.
+                dhcp.hostname = settings.hostname.as_str().try_into().ok();
                 ConfigV4::Dhcp(dhcp)
             }
         };

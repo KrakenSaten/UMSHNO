@@ -441,11 +441,11 @@ mod firmware {
     /// tellable apart in scan lists and on multi-board benches.
     fn default_device_name() -> &'static str {
         use core::fmt::Write as _;
-        static NAME: embassy_sync::once_lock::OnceLock<heapless09::String<24>> =
+        static NAME: embassy_sync::once_lock::OnceLock<heapless::String<24>> =
             embassy_sync::once_lock::OnceLock::new();
         NAME.get_or_init(|| {
             let suffix = embassy_nrf::pac::FICR.deviceaddr(0).read() & 0xFFFF;
-            let mut name = heapless09::String::new();
+            let mut name = heapless::String::new();
             let _ = write!(name, "{DEFAULT_DEVICE_NAME} {suffix:04X}");
             name
         })
@@ -465,13 +465,13 @@ mod firmware {
             write_without_response,
             permissions(write = encrypted)
         )]
-        frame_in: heapless09::Vec<u8, BLE_VALUE_MAX>,
+        frame_in: heapless::Vec<u8, BLE_VALUE_MAX>,
         #[characteristic(
             uuid = "21eb6b15-0003-4ccf-92e4-a079171bec97",
             notify,
             permissions(cccd = encrypted)
         )]
-        frame_out: heapless09::Vec<u8, BLE_VALUE_MAX>,
+        frame_out: heapless::Vec<u8, BLE_VALUE_MAX>,
     }
 
     /// `PROP_DEV_VERSION`: the stack name and the release version from the
@@ -542,8 +542,8 @@ mod firmware {
             (19, "NFC"),
             (20, "VBUS"),
         ];
-        static DETAIL: StaticCell<heapless09::String<64>> = StaticCell::new();
-        let detail = DETAIL.init(heapless09::String::new());
+        static DETAIL: StaticCell<heapless::String<64>> = StaticCell::new();
+        let detail = DETAIL.init(heapless::String::new());
         let _ = write!(detail, "{resetreas:#010x}");
         for (bit, name) in BITS {
             if resetreas & (1 << bit) != 0 {
@@ -1222,7 +1222,7 @@ mod firmware {
 
     /// GAP's own bound on the Device Name value, which is shorter than the
     /// ULCP device-name limit.
-    type GapDeviceName = heapless09::Vec<u8, { gap::DEVICE_NAME_MAX_LENGTH }>;
+    type GapDeviceName = heapless::Vec<u8, { gap::DEVICE_NAME_MAX_LENGTH }>;
 
     /// The platform battery source behind `Effect::SampleBattery`: one
     /// async sample operation per board profile, returning the fields
@@ -2787,7 +2787,7 @@ mod firmware {
             {
                 return Ok(());
             }
-            let mut value: heapless09::Vec<u8, BLE_VALUE_MAX> = heapless09::Vec::new();
+            let mut value: heapless::Vec<u8, BLE_VALUE_MAX> = heapless::Vec::new();
             value
                 .push(segment.header())
                 .map_err(|_| trouble_host::Error::InsufficientSpace)?;
@@ -3484,7 +3484,7 @@ mod firmware {
                             conn.raw().security_level(),
                         ));
                     }
-                    let mut inbound: heapless09::Vec<u8, BLE_VALUE_MAX> = heapless09::Vec::new();
+                    let mut inbound: heapless::Vec<u8, BLE_VALUE_MAX> = heapless::Vec::new();
                     if frame_in {
                         if let GattEvent::Write(write) = &event {
                             write.with_data(|_, data| {
@@ -3542,7 +3542,7 @@ mod firmware {
                                         ));
                                         (InEvent::Frame(Transport::Ble, value), None)
                                     }
-                                    Err(()) => {
+                                    Err(_) => {
                                         debug_log(format_args!(
                                             "gatt frame-in complete staging=FAILED len={}; disconnecting",
                                             frame.len()
@@ -6756,8 +6756,8 @@ mod firmware {
         // watchdog capture for the ASCII dump on the first USB connect.
         let wdt_report: Option<&'static str> = wdt_capture.map(|capture| {
             use core::fmt::Write as _;
-            static REPORT: StaticCell<heapless09::String<2048>> = StaticCell::new();
-            let report = REPORT.init(heapless09::String::new());
+            static REPORT: StaticCell<heapless::String<2048>> = StaticCell::new();
+            let report = REPORT.init(heapless::String::new());
             let _ = write!(report, "\r\n=== WDT CAPTURE (previous boot) ===\r\n");
             PREV_WDT_PC.store(capture.pc, Ordering::Release);
             PREV_WDT_LR.store(capture.lr, Ordering::Release);
@@ -6977,14 +6977,14 @@ mod firmware {
         // report that as the reset reason and keep the message text for
         // the first-USB-reader dump. The slot is cleared either way.
         let mut panic_report: Option<&'static str> = None;
-        static PANIC_MESSAGE: StaticCell<heapless09::String<128>> = StaticCell::new();
-        let panic_message = PANIC_MESSAGE.init(heapless09::String::new());
+        static PANIC_MESSAGE: StaticCell<heapless::String<128>> = StaticCell::new();
+        let panic_message = PANIC_MESSAGE.init(heapless::String::new());
         let boot_reason = {
             let mut slot = PanicSlot::new(super::panic::panic_region());
             if let Some(message) = slot.read() {
                 use core::fmt::Write as _;
-                static PANIC_REPORT: StaticCell<heapless09::String<1100>> = StaticCell::new();
-                let text = PANIC_REPORT.init(heapless09::String::new());
+                static PANIC_REPORT: StaticCell<heapless::String<1100>> = StaticCell::new();
+                let text = PANIC_REPORT.init(heapless::String::new());
                 let _ = write!(text, "\r\n=== PANIC (previous boot) ===\r\n");
                 for byte in message.iter().take(1000) {
                     let c = *byte as char;
