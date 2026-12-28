@@ -146,7 +146,7 @@ collect field diagnostics from users.
 
 - CI: rustfmt in three workspaces, `cargo test --locked`, feature-matrix tests, clippy
   `-D warnings`, mdBook builds, dissector tests, fuzz builds, region database, nRF52840
-  release builds, iOS, and Android. ESP32 builds run on `main` only, not on pull requests.
+  release builds, and Android. ESP32 builds run on `main` only, not on pull requests.
 - Fuzzing: nine targets, run nightly, with seeds replayed by `cargo test`.
 - **Gaps:** no hardware-in-the-loop; board BSPs largely untested; Android instrumented tests
   and ESP32 builds do not gate pull requests; no multi-node simulation; no on-air

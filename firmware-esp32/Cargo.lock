@@ -25,8 +25,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.4.4",
  "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.3",
+ "cpubits",
+ "cpufeatures 0.3.1",
 ]
 
 [[package]]
@@ -36,8 +47,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
 dependencies = [
  "aead",
- "aes",
- "cipher",
+ "aes 0.8.4",
+ "cipher 0.4.4",
  "ctr",
  "ghash",
  "subtle",
@@ -265,7 +276,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
- "inout",
+ "inout 0.1.4",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -274,7 +295,7 @@ version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8543454e3c3f5126effff9cd44d562af4e31fb8ce1cc0d3dcd8f084515dbc1aa"
 dependencies = [
- "cipher",
+ "cipher 0.4.4",
  "dbl",
  "digest 0.10.7",
 ]
@@ -309,6 +330,12 @@ dependencies = [
  "loom",
  "tracing",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -380,7 +407,7 @@ version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
 dependencies = [
- "cipher",
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -1631,7 +1658,6 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "esp-storage",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -1689,7 +1715,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -1747,7 +1772,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -1805,7 +1829,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -1871,7 +1894,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -1953,7 +1975,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -2016,7 +2037,6 @@ dependencies = [
  "esp-rtos",
  "esp-storage",
  "esp-wifi-sys-esp32s3",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.2",
@@ -2328,6 +2348,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -3136,7 +3165,7 @@ checksum = "574e5a379bf43653079b34cb4cf32958404b5f42e0ed5b5adcdff02c2de04d4d"
 dependencies = [
  "defmt",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -3650,7 +3679,7 @@ name = "trouble-host"
 version = "0.7.0"
 source = "git+https://github.com/darconeous/trouble.git?rev=bd44f6ec51ed022546338ebbe0293267e453b68b#bd44f6ec51ed022546338ebbe0293267e453b68b"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "bt-hci",
  "cmac",
  "embassy-futures",
@@ -3717,7 +3746,7 @@ dependencies = [
  "ed25519-dalek",
  "embedded-io-async 0.7.0",
  "embedded-tls",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "signature",
@@ -3887,7 +3916,7 @@ dependencies = [
  "embassy-futures",
  "embassy-sync 0.8.0",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sequential-storage",
  "umsh-core",
  "umsh-crypto",
@@ -3914,10 +3943,10 @@ dependencies = [
 name = "umsh-crypto"
 version = "0.1.0"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "curve25519-dalek",
  "ed25519-dalek",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "umsh-core",
@@ -3970,7 +3999,7 @@ version = "0.1.0"
 dependencies = [
  "embassy-sync 0.8.0",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sequential-storage",
  "umsh-hal",
 ]
@@ -4003,14 +4032,14 @@ dependencies = [
 name = "umsh-journal-store"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
 ]
 
 [[package]]
 name = "umsh-lan-bearer"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
 ]
 
@@ -4020,7 +4049,7 @@ version = "0.1.0"
 dependencies = [
  "embedded-hal-async",
  "hamaddr",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.2",
  "umsh-core",
  "umsh-crypto",
@@ -4040,7 +4069,7 @@ dependencies = [
 name = "umsh-meshcore-forwarder"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-crypto",
  "umsh-hal",
@@ -4058,7 +4087,7 @@ name = "umsh-node"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-crypto",
  "umsh-hal",
@@ -4100,7 +4129,7 @@ dependencies = [
  "embassy-sync 0.8.0",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "lora-phy",
  "umsh-hal",
  "umsh-ulcp",
@@ -4156,7 +4185,7 @@ dependencies = [
 name = "umsh-text"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-grapheme",
  "umsh-mac",
@@ -4182,7 +4211,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "embassy-sync 0.8.0",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sha2 0.10.9",
  "umsh-core",
  "umsh-crypto",
@@ -4202,7 +4231,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.2",
  "rand_chacha",
  "rand_core 0.6.4",
@@ -4258,7 +4287,7 @@ name = "umsh-ux-display-tracker"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "u8g2-fonts",
  "umsh-grapheme",
  "umsh-ux-tracker",

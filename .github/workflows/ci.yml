@@ -13,10 +13,12 @@ name: CI
 #   needed. Upstream's Android application is built and tested, but its
 #   result does not gate: UMSHNO will have its own app. The Rust mobile
 #   core is still built for Android and tested on the host.
+# - Nothing here builds or tests the iOS application or its Swift bindings.
+#   A change that affects them is checked on a Mac; UPSTREAM.md lists how.
 #
 # The nRF52840 firmware jobs build in release because dev builds overflow
 # flash (see AGENTS.md); they are also what catches a flash-budget
-# regression. macOS runner minutes are free for this public repository.
+# regression.
 
 on:
   push:
@@ -45,12 +47,11 @@ jobs:
       docs: ${{ steps.select.outputs.docs }}
       nrf: ${{ steps.select.outputs.nrf }}
       esp32: ${{ steps.select.outputs.esp32 }}
-      ios: ${{ steps.select.outputs.ios }}
       android_core: ${{ steps.select.outputs.android_core }}
       android_app: ${{ steps.select.outputs.android_app }}
       regions: ${{ steps.select.outputs.regions }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -73,7 +74,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -193,7 +194,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install mdbook
         uses: peaceiris/actions-mdbook@v2
@@ -211,7 +212,7 @@ jobs:
     if: needs.changes.outputs.dissector == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # run_tests.lua needs Lua 5.3+ and stubs the Wireshark API, so no
       # Wireshark install is required. The crypto section self-skips when
@@ -246,7 +247,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -265,7 +266,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install
@@ -292,13 +293,13 @@ jobs:
     if: needs.changes.outputs.regions == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: tools/regiondb-build/uv.lock
@@ -358,7 +359,7 @@ jobs:
           - board: thinknode-m6
             make_target: build-thinknode-m6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -394,101 +395,6 @@ jobs:
       - name: Build (release)
         run: make ${{ matrix.make_target }}
 
-  apple:
-    name: iOS / mobile-core
-    needs: changes
-    if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build mobile-core xcframework + Swift bindings
-        run: ./scripts/ios/build-mobile-core.sh
-
-      # The Swift bindings are committed; regenerating them must change
-      # nothing, or the app builds against an interface the core no longer
-      # exports.
-      - name: Check the committed Swift bindings are current
-        run: git diff --exit-code packages/UMSHMobileCore/Sources/UMSHMobileCore/UMSHMobileCore.swift
-
-      - name: Test persistence and radio boundaries on the host
-        run: |
-          export CLANG_MODULE_CACHE_PATH="$RUNNER_TEMP/umsh-swift-module-cache"
-          scripts/ios/verify-mobile-core-swift.sh
-          scripts/ios/verify-ios-persistence.sh
-          scripts/ios/verify-device-management.sh
-          scripts/ios/verify-radio-accessories.sh
-          scripts/ios/verify-radio-host-state.sh
-          scripts/ios/verify-radio-recovery.sh
-
-      # GitHub rotates the simulators in its macOS images, so pinning a device
-      # name is a standing breakage: the image this first ran on had no
-      # "iPhone 16" at all (its oldest iPhone was 16e). Resolve a concrete
-      # simulator UDID at run time instead—newest iOS runtime, any iPhone.
-      - name: Select an iOS simulator
-        id: sim
-        run: |
-          udid=$(xcrun simctl list devices available --json | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)["devices"]
-          best = None
-          for runtime, devices in data.items():
-              if "SimRuntime.iOS-" not in runtime:
-                  continue
-              version = tuple(int(p) for p in runtime.split("iOS-")[1].split("-"))
-              for device in devices:
-                  if device["name"].startswith("iPhone"):
-                      if best is None or version > best[0]:
-                          best = (version, device["udid"], device["name"])
-                      break
-          if best is None:
-              sys.exit("no available iPhone simulator found")
-          print(best[1])
-          print("selected:", best[2], best[0], file=sys.stderr)
-          ')
-          echo "udid=$udid" >> "$GITHUB_OUTPUT"
-
-      # The package pins .iOS(.v18), so `swift test` on the macOS host can't
-      # run it—a simulator destination is required. xcodebuild derives the
-      # UMSHMobileCore scheme from Package.swift (no checked-in .xcscheme).
-      - name: Test UMSHMobileCore Swift package
-        run: |
-          cd packages/UMSHMobileCore
-          xcodebuild test \
-            -scheme UMSHMobileCore \
-            -destination "id=${{ steps.sim.outputs.udid }}" \
-            CODE_SIGNING_ALLOWED=NO
-
-      - name: Test UMSH application and UI
-        run: |
-          xcodebuild test \
-            -project apps/ios/UMSH.xcodeproj \
-            -scheme UMSH \
-            -destination "id=${{ steps.sim.outputs.udid }}" \
-            CODE_SIGNING_ALLOWED=NO
-
-      - name: Build UMSH app (device)
-        run: |
-          xcodebuild build \
-            -project apps/ios/UMSH.xcodeproj \
-            -scheme UMSH \
-            -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO
-
-      # The export updates the string catalogs in the checkout, so it also
-      # shows whether the committed ones were current.
-      - name: Export strings for translation
-        run: scripts/ios/export-localizations.sh
-
-      - name: Check the committed string catalogs are current
-        run: scripts/ios/check-string-catalogs.py
-
   # The Rust mobile core cross-built for Android exactly as the app's
   # Gradle build does it, with the 16 KB page alignment Play requires of
   # its native code.
@@ -498,7 +404,7 @@ jobs:
     if: needs.changes.outputs.android_core == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -543,7 +449,7 @@ jobs:
     if: needs.changes.outputs.android_app == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -554,12 +460,12 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       # The image ships the Android SDK but not necessarily the pinned NDK,
       # and AGP fetches an NDK only for externalNativeBuild.
@@ -621,7 +527,7 @@ jobs:
             build-tdeck-keyboard,
           ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The UMSHNO engine of RIFT's dual-mesh T-Deck links RIFT 2's interface
       # from the pinned RIFT revision, and its target writes the app image
@@ -676,7 +582,6 @@ jobs:
       - fuzz-build
       - regions
       - firmware-nrf52840
-      - apple
       - android-core
       - esp32
     runs-on: ubuntu-latest

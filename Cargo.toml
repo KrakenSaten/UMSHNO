@@ -185,13 +185,13 @@ nrf-sdc         = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe4
 nrf-mpsl        = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe49d22ebfc85fae134eb082fbfddf752016a55" }
 
 [workspace.dependencies]
-aes = { version = "0.8", default-features = false }
+aes = { version = "0.9", default-features = false }
 bitflags = { version = "2", default-features = false }
 embedded-hal-async = { version = "1", default-features = false }
 curve25519-dalek = { version = "4", default-features = false }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["rand_core", "zeroize"] }
 hamaddr = { version = "0.1.0", default-features = false }
-heapless = { version = "0.8", default-features = false }
+heapless = { version = "0.9", default-features = false }
 # Pre-release version specifier is required so cargo will accept the patched
 # `lora-phy = "3.0.2-alpha"` from ../lora-rs. The patch is rejected as "unused"
 # under a plain `^3` requirement because Cargo excludes pre-releases by default.

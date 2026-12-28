@@ -39,7 +39,7 @@ jobs:
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install
@@ -63,7 +63,7 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.list.outputs.targets) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned nightly
         run: rustup show active-toolchain || rustup toolchain install
@@ -79,7 +79,7 @@ jobs:
       # The evolved corpus. Losing it costs regrowth only: seeds and
       # regressions are committed.
       - name: Restore corpus
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -104,7 +104,7 @@ jobs:
 
       - name: Upload the crash
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

@@ -331,7 +331,7 @@ pub mod driver {
 
     impl<M: RawMutex + 'static> LocalPort for DriverPort<M> {
         fn send(&mut self, frame: &[u8]) -> Result<(), PortBusy> {
-            let frame = FrameBuf::from_slice(frame).map_err(|()| PortBusy)?;
+            let frame = FrameBuf::from_slice(frame).map_err(|_| PortBusy)?;
             self.input
                 .try_send(InEvent::Device(frame))
                 .map_err(|_| PortBusy)

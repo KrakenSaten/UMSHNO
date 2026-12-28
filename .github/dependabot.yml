@@ -5,6 +5,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # embassy-embedded-hal's shared-bus `I2cDevice` and embassy-nrf still
+      # require embassy-sync 0.8, and their mutex types must match ours.
+      # Remove this once both have releases that take 0.9.
+      - dependency-name: "embassy-sync"
+        versions: [">=0.9.0, <0.10.0"]
   - package-ecosystem: "gradle"
     directory: "/apps/android"
     schedule:
