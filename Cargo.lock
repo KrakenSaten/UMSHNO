@@ -1743,7 +1743,6 @@ dependencies = [
  "embassy-usb",
  "embedded-alloc",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -1787,7 +1786,6 @@ dependencies = [
  "embassy-usb",
  "embedded-alloc",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -1833,7 +1831,6 @@ dependencies = [
  "embedded-alloc",
  "embedded-graphics",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -1880,7 +1877,6 @@ dependencies = [
  "embassy-usb",
  "embedded-alloc",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -1926,7 +1922,6 @@ dependencies = [
  "embedded-alloc",
  "embedded-graphics",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -1971,7 +1966,6 @@ dependencies = [
  "embassy-usb",
  "embedded-alloc",
  "embedded-hal-bus",
- "heapless 0.8.0",
  "heapless 0.9.3",
  "log",
  "lora-phy",
@@ -3823,7 +3817,7 @@ checksum = "574e5a379bf43653079b34cb4cf32958404b5f42e0ed5b5adcdff02c2de04d4d"
 dependencies = [
  "defmt 1.1.0",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -4540,7 +4534,7 @@ dependencies = [
  "embedded-hal-async",
  "futures-util",
  "hamaddr",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.1",
  "rand_core 0.6.4",
  "tokio",
@@ -4610,7 +4604,7 @@ dependencies = [
  "ed25519-dalek",
  "embedded-io-async 0.7.0",
  "embedded-tls",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_chacha",
  "rand_core 0.6.4",
  "sha2",
@@ -4632,7 +4626,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-storage",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.1",
  "umsh-flash-store",
  "umsh-hal",
@@ -4786,7 +4780,7 @@ dependencies = [
  "embassy-futures",
  "embassy-sync",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.1",
  "sequential-storage",
  "tokio",
@@ -4824,7 +4818,7 @@ dependencies = [
  "aes-siv",
  "curve25519-dalek",
  "ed25519-dalek",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand_core 0.6.4",
  "sha2",
  "umsh-core",
@@ -4880,7 +4874,7 @@ version = "0.1.0"
 dependencies = [
  "embassy-sync",
  "embedded-storage-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sequential-storage",
  "umsh-hal",
 ]
@@ -4917,7 +4911,7 @@ dependencies = [
  "embassy-futures",
  "embedded-hal-async",
  "embedded-io-async 0.7.0",
- "heapless 0.8.0",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -4940,14 +4934,14 @@ dependencies = [
 name = "umsh-journal-store"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
 ]
 
 [[package]]
 name = "umsh-lan-bearer"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "mdns-sd",
  "socket2",
  "tokio",
@@ -4961,7 +4955,7 @@ version = "0.1.0"
 dependencies = [
  "embedded-hal-async",
  "hamaddr",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.1",
  "umsh-core",
  "umsh-crypto",
@@ -4981,7 +4975,7 @@ dependencies = [
 name = "umsh-meshcore-forwarder"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "serde_json",
  "umsh-core",
  "umsh-crypto",
@@ -5033,7 +5027,7 @@ name = "umsh-node"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "rand 0.10.1",
  "umsh-core",
  "umsh-crypto",
@@ -5085,7 +5079,7 @@ dependencies = [
  "embassy-sync",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "lora-phy",
  "umsh-hal",
  "umsh-ulcp",
@@ -5159,7 +5153,7 @@ dependencies = [
 name = "umsh-text"
 version = "0.1.0"
 dependencies = [
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "umsh-core",
  "umsh-crypto",
  "umsh-grapheme",
@@ -5194,7 +5188,7 @@ dependencies = [
  "critical-section",
  "ed25519-dalek",
  "embassy-sync",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "sha2",
  "umsh-core",
  "umsh-crypto",
@@ -5216,7 +5210,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "lora-phy",
  "rand 0.10.1",
  "rand_chacha",
@@ -5311,7 +5305,7 @@ name = "umsh-ux-display-tracker"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
- "heapless 0.8.0",
+ "heapless 0.9.3",
  "u8g2-fonts",
  "umsh-grapheme",
  "umsh-ux-tracker",

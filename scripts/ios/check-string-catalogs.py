@@ -6,8 +6,8 @@ hold ones the code no longer uses.
 
 The export brings the catalogs in the working tree up to date with the code;
 this compares them with the ones in HEAD. It compares the strings rather than
-the files because Xcode versions write the same catalog differently, and CI's
-Xcode is not necessarily the one that wrote the commit.
+the files because Xcode versions write the same catalog differently, and the
+Xcode running this is not necessarily the one that wrote the commit.
 """
 
 import json

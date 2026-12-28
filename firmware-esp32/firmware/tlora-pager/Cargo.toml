@@ -353,10 +353,7 @@ umsh-node = { path = "../../../crates/umsh-node", default-features = false, feat
 umsh-sync = { path = "../../../crates/umsh-sync", default-features = false }
 
 bt-hci = { version = "0.9", default-features = false, optional = true }
-# 0.8 matches the shared driver's FrameBuf and the journal payload types;
-# the trouble 0.7 GATT server characteristics are built on 0.9.
-heapless = { version = "0.8", default-features = false }
-heapless09 = { package = "heapless", version = "0.9", default-features = false }
+heapless = { version = "0.9", default-features = false }
 # 0.6 for the 0.8-embassy-sync shared-bus `I2cDevice`; see the BSP's
 # manifest for why the older line does not work here.
 embassy-embedded-hal = { version = "0.6", default-features = false }
