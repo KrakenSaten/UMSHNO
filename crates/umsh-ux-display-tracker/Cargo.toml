@@ -36,4 +36,4 @@ heapless = { version = "0.9", default-features = false, optional = true }
 umsh-grapheme = { path = "../umsh-grapheme", optional = true }
 # Proportional faces. Each board links only the ones its `screen::Layout`
 # reaches, so the faces are chosen per panel rather than per crate.
-u8g2-fonts = { version = "0.8", default-features = false, optional = true }
+u8g2-fonts = { version = "0.9", default-features = false, optional = true }
