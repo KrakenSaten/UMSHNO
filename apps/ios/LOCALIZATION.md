@@ -17,7 +17,8 @@ make ios-strings
 and commit the catalogs with the code. It adds the strings the code gained and
 drops the ones it lost, and leaves plural variants and translations alone.
 Building in the Xcode app does the same; `xcodebuild` from the command line
-does not. CI fails when a committed catalog is out of date.
+does not. CI does not build the iOS app, so check a committed catalog with
+`scripts/ios/export-localizations.sh && scripts/ios/check-string-catalogs.py`.
 
 ## Handing strings to translators
 
@@ -34,8 +35,8 @@ xcodebuild -importLocalizations -project apps/ios/UMSH.xcodeproj \
     -localizationPath target/ios-localizations/de.xcloc
 ```
 
-CI runs the English export on every build, so a string that fails to extract
-fails there instead of in a translator's hands.
+CI does not run the export, so run it before handing strings over: a string that
+fails to extract fails there instead of in a translator's hands.
 
 ## Rules for new and changed code
 
