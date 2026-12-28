@@ -8800,6 +8800,9 @@ mod tests {
             .await
             .unwrap();
 
+        // The session publishes presence and the advertisement one after the
+        // other, so a poll can land between them.
+        let mut heard = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             for frame in alice.poll_update().outbound_frames {
@@ -8822,7 +8825,7 @@ mod tests {
             // Presence is reported for the same frame, independently of what
             // it carried: this is the only signal a payload-free beacon
             // produces, so it must not be conditional on a payload.
-            let heard = bob_update.peer_heard_events;
+            heard.extend(bob_update.peer_heard_events);
             if let Some(event) = bob_update.advertisement_events.into_iter().next() {
                 assert_eq!(
                     heard.iter().find_map(|record| record.peer_address.clone()),
