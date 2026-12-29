@@ -1,5 +1,5 @@
 //! TLS proof of possession uses the device's Ed25519 identity, without PKI trust.
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use embedded_tls::{
     Aes128GcmSha256, Certificate, CertificateRef, CertificateVerifyRef, CryptoProvider,
     SignatureScheme, TlsError, TlsVerifier,
@@ -7,7 +7,6 @@ use embedded_tls::{
 use heapless::Vec;
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
-use signature::Signer;
 
 /// Classify authentication refusals when the TLS library preserves their cause.
 /// Post-handshake alerts collapsed into InternalError remain TLS failures.
@@ -107,7 +106,11 @@ struct DeviceSigner<'a> {
 
 impl signature::SignerMut<[u8; 64]> for DeviceSigner<'_> {
     fn try_sign(&mut self, message: &[u8]) -> Result<[u8; 64], signature::Error> {
-        let signature: Signature = self.key.try_sign(message)?;
+        // The TLS library and the key each have their own `signature` version.
+        let signature: Signature = self
+            .key
+            .try_sign(message)
+            .map_err(|_| signature::Error::new())?;
         *self.signed = true;
         Ok(signature.to_bytes())
     }

@@ -21,9 +21,12 @@ software-crypto = [
 # SHA-2 as a rolled loop, for every user of `sha2` in the build (Ed25519's
 # SHA-512 included). A fraction of the unrolled form's flash, and slower: by
 # how much has not been measured on a board, but hashing is a small part of an
-# Ed25519 operation beside the curve arithmetic. For flash-bound firmware
-# only: on a host it also displaces the CPU's own SHA instructions.
-compact-sha2 = ["sha2?/force-soft-compact"]
+# Ed25519 operation beside the curve arithmetic. For flash-bound firmware only.
+#
+# `sha2` takes this from `--cfg sha2_backend_soft="compact"`, which only the
+# image's `.cargo/config.toml` can pass. With the feature on, a firmware
+# build without it fails, so an image cannot lose it unnoticed.
+compact-sha2 = []
 
 [dependencies]
 heapless.workspace = true
@@ -41,3 +44,6 @@ umsh-core = { path = "../umsh-core", default-features = false }
 # AEAD_AES_SIV_CMAC_512. Not usable as the runtime implementation: it
 # requires alloc and has no truncated-tag support.
 aes-siv = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sha2_backend_soft, values("compact"))'] }

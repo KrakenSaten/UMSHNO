@@ -32,6 +32,16 @@ use umsh_core::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+// Firmware only: documentation builds turn on every feature for the host.
+#[cfg(all(
+    feature = "compact-sha2",
+    target_os = "none",
+    not(sha2_backend_soft = "compact")
+))]
+compile_error!(
+    "`compact-sha2` needs `--cfg sha2_backend_soft=\"compact\"`: build from the firmware's directory"
+);
+
 pub mod budget;
 pub mod pool;
 pub mod replay;
@@ -1182,12 +1192,12 @@ mod tests {
     /// The X25519 scalar and the raw shared secret are wiped when dropped,
     /// as UEP-0009 requires of a forward-secret session's ephemeral keys.
     /// Both types do so only with `x25519-dalek`'s `zeroize` feature, which
-    /// derives `Zeroize` and a wiping `Drop` together, so this fails to
-    /// compile if the feature is ever dropped.
+    /// also marks them `ZeroizeOnDrop`, so this fails to compile if the
+    /// feature is ever dropped.
     #[cfg(feature = "software-crypto")]
     #[test]
     fn x25519_secrets_are_wiped_on_drop() {
-        fn wiped_on_drop<T: zeroize::Zeroize>() {}
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         wiped_on_drop::<x25519_dalek::StaticSecret>();
         wiped_on_drop::<x25519_dalek::SharedSecret>();
     }
@@ -1959,6 +1969,51 @@ mod tests {
             &src.0
         );
         assert_eq!(&wire[range], b"hello");
+    }
+
+    /// What a seed's address, agreement, and signature are, as OpenSSL
+    /// computes them. Devices in the field hold these seeds, so no update of
+    /// the curve crates may move any of the three.
+    #[cfg(feature = "software-crypto")]
+    #[test]
+    fn identity_operations_match_openssl() {
+        let alice = SoftwareIdentity::from_secret_bytes(&[0x11; 32]);
+        let bob = SoftwareIdentity::from_secret_bytes(&[0x22; 32]);
+        assert_eq!(
+            alice.public_key().0,
+            hex_32("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737")
+        );
+        assert_eq!(
+            bob.public_key().0,
+            hex_32("a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0")
+        );
+
+        let shared = hex_32("e4f89e666efa723bce776c3df12d9313a2416965d9acc2279388230b8a136262");
+        assert_eq!(
+            alice.shared_secret_with(bob.public_key()).unwrap().0,
+            shared
+        );
+        assert_eq!(
+            bob.shared_secret_with(alice.public_key()).unwrap().0,
+            shared
+        );
+
+        let signature: [u8; 64] = hex_vec(
+            "d75ae4865ca77142a7b3e3d83c06597eca51b00c3ab4362ec0685c7dc98d465d\
+             e091079ac2d4aaa4e21b1be9b60860914c4400a539934abb8b653d672f902904",
+        )
+        .try_into()
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        assert_eq!(
+            ed25519_dalek::Signer::sign(&key, b"mayday").to_bytes(),
+            signature
+        );
+        assert!(verify_ed25519_signature(
+            alice.public_key(),
+            b"mayday",
+            &signature
+        ));
     }
 
     #[cfg(feature = "software-crypto")]
