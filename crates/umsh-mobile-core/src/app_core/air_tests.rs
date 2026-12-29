@@ -453,6 +453,26 @@ async fn until_filters(staged: &Staged, wanted: u32, what: &str) {
     }
 }
 
+/// Wait until the policy has written the radio's destination filter, which
+/// it does after the groups. Writing it removes the destinations the core
+/// does not know of.
+async fn until_destinations_written(staged: &Staged) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !staged
+        .core
+        .core
+        .on_worker(|worker| async move { Ok(worker.destinations_written()) })
+        .await
+        .unwrap()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the destinations were never written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// How many times the radio's state changes over half a second: none, once
 /// the policy is done with it.
 async fn radio_changes(staged: &Staged) -> usize {
@@ -497,6 +517,7 @@ async fn more_groups_than_the_radio_holds_fill_it_and_leave_it_alone() {
 async fn a_radio_with_less_room_than_expected_is_not_asked_over_and_over() {
     let staged = Staged::new().await;
     until_filters(&staged, 4, "the first attach").await;
+    until_destinations_written(&staged).await;
     let others = (0..10).map(|n| vec![n; 3]).collect();
     staged
         .air
