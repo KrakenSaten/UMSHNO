@@ -453,7 +453,7 @@ pub struct Style {
 /// A face that skips what it cannot draw rather than failing the frame.
 /// Nothing reaches a face unfiltered anyway—see [`draw_text`]—but a
 /// digits-only face handed a letter should drop it, not the line.
-const fn face<F: u8g2_fonts::Font>() -> FontRenderer {
+const fn face<F: u8g2_fonts::Font<FontDataType = &'static [u8]>>() -> FontRenderer {
     FontRenderer::new::<F>().with_ignore_unknown_chars(true)
 }
 
