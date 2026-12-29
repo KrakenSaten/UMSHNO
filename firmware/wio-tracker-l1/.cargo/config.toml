@@ -20,4 +20,6 @@ rustflags = [
   # so statics stay distinct. `--icf=safe` folds nothing here: rustc
   # emits no address-significance table for this target.
   "-C", "link-arg=--icf=all",
+  # SHA-2 as a rolled loop: see `compact-sha2` in `umsh-crypto`.
+  "--cfg", "sha2_backend_soft=\"compact\"",
 ]

@@ -12,7 +12,9 @@ embedded-io-async = "0.7"
 ed25519-dalek = { workspace = true }
 heapless.workspace = true
 rand_core.workspace = true
-sha2.workspace = true
+# The hash in `embedded-tls`'s interface, so its version and not the
+# workspace's. Nothing but the TLS client uses it.
+sha2 = { version = "0.10.9", default-features = false, features = ["force-soft-compact"] }
 signature = { version = "2", default-features = false }
 umsh-ulcp = { path = "../umsh-ulcp" }
 

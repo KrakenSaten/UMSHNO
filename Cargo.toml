@@ -144,7 +144,8 @@ resolver = "2"
 # beneficiary is `sha2`, whose fully unrolled `compress512` drops from 27,746
 # bytes to 10,544; it is reached only through Ed25519 sign/verify, where the
 # curve arithmetic dominates. The nRF52840 images go further with
-# `umsh-crypto`'s `compact-sha2`, which rolls it into a loop of under 1 KB.
+# `sha2_backend_soft="compact"` in their `.cargo/config.toml`, which rolls it
+# into a loop of under 1 KB.
 # Everything else runs at LoRa packet rates or slower. A per-package
 # `opt-level` override is available if that ever stops being true, but note it
 # does not propagate to that package's dependencies.
@@ -188,8 +189,9 @@ nrf-mpsl        = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe4
 aes = { version = "0.9", default-features = false }
 bitflags = { version = "2", default-features = false }
 embedded-hal-async = { version = "1", default-features = false }
-curve25519-dalek = { version = "4", default-features = false }
-ed25519-dalek = { version = "2.1", default-features = false, features = ["rand_core", "zeroize"] }
+# The three dalek crates move together, so an image links one copy of the curve.
+curve25519-dalek = { version = "5.1.1", default-features = false }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 hamaddr = { version = "0.1.0", default-features = false }
 heapless = { version = "0.9", default-features = false }
 # Pre-release version specifier is required so cargo will accept the patched
@@ -199,8 +201,7 @@ lora-phy = { version = "3.0.2-alpha", default-features = false }
 lwuri = { version = "0.1.1", default-features = false }
 rand = { version = "0.10.1", default-features = false }
 rand_core = { version = "0.6", default-features = false }
-# 0.10.9 is the first with `force-soft-compact`, which `umsh-crypto`'s
-# `compact-sha2` turns on.
-sha2 = { version = "0.10.9", default-features = false }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+# The version `ed25519-dalek` uses, so an image links one SHA-2.
+sha2 = { version = "0.11", default-features = false }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
