@@ -70,8 +70,8 @@ fn deployment(dir: &Path, extra_limits: &str) -> Deployment {
         .public_key()
         .to_string();
 
-    let server_port = free_port();
-    let client_port = free_port();
+    let server_port = free_udp_port();
+    let client_port = free_udp_port();
     let d = dir.display();
 
     Deployment {
@@ -89,12 +89,16 @@ fn deployment(dir: &Path, extra_limits: &str) -> Deployment {
     }
 }
 
-/// A port nothing is listening on, by asking the OS for one and letting
+/// A UDP port nothing is bound to, by asking the OS for one and letting
 /// it go again. Only for the radios' ports: every listener binds port 0
 /// and reports what it got, which no other test can be handed meanwhile.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    listener.local_addr().unwrap().port()
+///
+/// Asked for as UDP because that is what the radios bind: Windows
+/// reserves port ranges for each protocol separately, so a port free for
+/// TCP can still be refused to a UDP socket.
+fn free_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    socket.local_addr().unwrap().port()
 }
 
 fn parse(text: &str) -> Config {

@@ -254,6 +254,12 @@ impl Worker {
         self.policy_triggered();
     }
 
+    /// Whether the destination filter has been written this session.
+    #[cfg(test)]
+    pub(super) fn destinations_written(&self) -> bool {
+        self.policy.borrow().destinations.is_some()
+    }
+
     /// The pass task, for the worker's whole life.
     pub(super) async fn run_policy(self: Rc<Self>) {
         loop {
