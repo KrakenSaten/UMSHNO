@@ -45,7 +45,7 @@ rand = { workspace = true, features = ["std", "thread_rng", "sys_rng"] }
 # system's library, whose version follows the OS.
 rusqlite = { version = "0.40", default-features = false, features = ["cache"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
-uniffi = "=0.32.0"
+uniffi = "=0.33.0"
 zeroize.workspace = true
 
 # The app core's schedules read a clock that keeps counting while the phone
